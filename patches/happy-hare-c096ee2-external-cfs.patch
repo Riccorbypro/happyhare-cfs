@@ -1,0 +1,14 @@
+diff --git a/extras/mmu/commands/mmu_change_tool.py b/extras/mmu/commands/mmu_change_tool.py
+--- a/extras/mmu/commands/mmu_change_tool.py
++++ b/extras/mmu/commands/mmu_change_tool.py
+@@ -64,6 +64,10 @@ class MmuChangeToolCommand(BaseCommand):
+         # Note: BaseCommand wrapper already logs commandline + handles HELP=1.
+         mmu = self.mmu
+ 
++        external_cfs = getattr(mmu, "external_cfs_toolchange", None)
++        if external_cfs is not None:
++            return external_cfs.run(gcmd)
++
+         if self.check_if_disabled(): return
+         if self.check_if_bypass(): return
+ 

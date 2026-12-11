@@ -1,0 +1,14 @@
+{
+  "profile": "Published K1C / original-CFS framing examples, not a capture from Johnny",
+  "source": "https://github.com/tomaspakosta/k1c-cfs-klipper/blob/127ed025d8e53ba3fbeeab8c7f4a1e0b3c60466e/tests/test_protocol.py",
+  "provenance": "First three examples attributed upstream to ityshchenko/klipper-cfs interceptty captures. Last four from the upstream K1C testing. GPL-3.0-only.",
+  "frames": [
+    {"address": 1, "status": 0, "function": 163, "data": "", "wire": "f7010300a3dd"},
+    {"address": 1, "status": 255, "function": 4, "data": "0001", "wire": "f70105ff04000190"},
+    {"address": 1, "status": 0, "function": 162, "data": "", "wire": "f7010300a2da"},
+    {"address": 254, "status": 0, "function": 161, "data": "fefe", "wire": "f7fe0500a1fefef8"},
+    {"address": 1, "status": 255, "function": 7, "data": "01", "wire": "f70104ff07011f"},
+    {"address": 1, "status": 255, "function": 15, "data": "01", "wire": "f70104ff0f01b7"},
+    {"address": 1, "status": 255, "function": 17, "data": "0100", "wire": "f70105ff110100e0"}
+  ]
+}

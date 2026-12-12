@@ -995,6 +995,172 @@ class NativeCommandTests(unittest.TestCase):
         self.assertEqual((self.moves, self.writes, self.heat), ([], [], []))
         self.assertTrue(self.status()["motion_locked"])
 
+    def test_native_flowguard_settings_and_passive_status(self):
+        self.assertTrue(self.status()["flowguard"]["enabled"])
+        self.assertFalse(self.status()["flowguard"]["active"])
+        for cmd in ("MMU_FLOWGUARD", "MMU_FLOWGUARD ENABLE=0 UNIT=ALL",
+                    "MMU_SYNC_FEEDBACK UNIT=cfs", "MMU_FLOWGUARD UNIT=0"):
+            self.run_code(cmd)
+        self.assertFalse(self.status()["flowguard"]["enabled"])
+        self.run_code("MMU_FLOWGUARD ENABLE=1")
+        self.rejected("MMU_FLOWGUARD ENABLE=2", "MMU_FLOWGUARD UNIT=1", "MMU_FLOWGUARD RESET=1",
+                      "MMU_FLOWGUARD ENABLE=1 ENABLE=0", "MMU_FLOWGUARD UNIT=1 UNIT=0 ENABLE=0",
+                      "MMU_SYNC_FEEDBACK ENABLE=1", "MMU_SYNC_FEEDBACK RELEASE=1",
+                      "MMU_SYNC_FEEDBACK AUTOTUNE=1", "MMU_SYNC_FEEDBACK ADJUST_TENSION=1",
+                      "MMU_SYNC_GEAR_MOTOR SYNC=1", "MMU_CALIBRATE_ENCODER")
+        self.assertTrue(self.status()["flowguard"]["enabled"])
+        self.assertIsNone(self.status()["sync_feedback_enabled"])
+        self.assertIsNone(self.status()["encoder"])
+        self.assertIsNone(self.status()["sync_feedback_flow_rate"])
+        self.assertEqual((self.moves, self.port.frames, self.heat), ([], [], []))
+        self.p.vsd.current_file = "printing"
+        self.rejected("MMU_FLOWGUARD ENABLE=0")
+        self.assertTrue(self.status()["flowguard"]["enabled"])
+        with self.assertRaisesRegex(configfile.error, "requires native_gates"):
+            FixturePrinter(unit_options="flowguard_enabled: True")
+        p = FixturePrinter(pinned=True, unit_options=self.layout + "native_gates: 2\nflowguard_enabled: 0")
+        self.assertFalse(p.mmu.get_status(0)["flowguard"]["enabled"])
+        self.assertEqual(p.endpoint.opened, 0)
+
+    def test_flowguard_stream_uses_pinned_extruder_step_history(self):
+        from klippy.kinematics.extruder import PrinterExtruder, ExtruderStepper
+        from klippy.extras.cfs_happy_hare.flowguard import PrintStream
+        stamps = []
+        ext = PrinterExtruder.__new__(PrinterExtruder)
+        ext.trapq = object()
+        ext.extruder_stepper = ExtruderStepper.__new__(ExtruderStepper)
+        ext.extruder_stepper.stepper = SimpleNamespace(
+            get_trapq=lambda: ext.trapq,
+            get_past_mcu_position=lambda t: stamps.append(t) or int(round(t*1000)),
+            mcu_to_commanded_position=lambda pos: pos/100.)
+        head = SimpleNamespace(get_extruder=lambda: ext)
+        mcu = SimpleNamespace(estimated_print_time=lambda now: now+3.)
+        self.pc14(True)
+        stream = PrintStream(2, 15, head, mcu, self.p.mmu.cfs_inputs["toolhead_runout_pin"])
+        for now in (1., 1.1, 1.2):
+            stream.sample(now, started=now-.05, mode=2, hub=4, inlets=15, buffer=0, wheel=-10.)
+        self.assertEqual(stamps, [4., 4.1, 4.2])
+        self.assertEqual(stream.draw, 2.)
+        self.assertEqual((self.moves, self.port.frames, self.heat), ([], [], []))
+
+    def test_native_flowguard_has_no_bus_writes_or_extra_polling(self):
+        traces = []
+        for enabled in (False, True):
+            self.setup_printer()
+            if not enabled:
+                self.run_code("MMU_FLOWGUARD ENABLE=0")
+            readings = []
+            original = self.port.respond
+
+            def observe(frame):
+                if self.box.print_enabled:
+                    readings.append(self.status())
+                return original(frame)
+
+            self.port.respond = observe
+            self.loaded()
+            self.clean()
+            traces.append(list(self.port.frames))
+            self.assertTrue(readings)
+            self.assertEqual(any(s["flowguard"]["active"] for s in readings), enabled)
+            if enabled:
+                live = [s for s in readings if s["flowguard"]["active"]]
+                self.assertTrue(all(s["action"] == "Purging" for s in live))
+                self.assertIn("compressed", [s["sync_feedback_state"] for s in live])
+                self.assertIn("neutral", [s["sync_feedback_state"] for s in live])
+                self.assertEqual(self.status()["cfs_flowguard"]["refills"], 5)
+                self.assertEqual(self.status()["cfs_flowguard"]["gate"], 2)
+                self.assertGreater(self.status()["flowguard"]["max_clog"], 0.)
+            self.assertFalse(self.status()["flowguard"]["active"])
+            self.assertFalse(self.status()["flowguard"]["trigger"])
+        self.assertEqual(traces[0], traces[1])
+
+    def test_native_flowguard_faults_latch_and_idle_without_auto_recovery(self):
+        for failure, trigger in (("starved", "tangle"), ("compressed", "clog"), ("missing", "fault"),
+                                 ("route", "fault"), ("switch", "fault"), ("overfeed", "fault"),
+                                 ("disabled", "")):
+            with self.subTest(failure=failure):
+                self.setup_printer()
+                if failure == "disabled":
+                    self.run_code("MMU_FLOWGUARD ENABLE=0")
+                self.empty()
+                original = self.move
+                attempted = []
+
+                def stalled(target, speed):
+                    original(target, speed)
+                    if not self.box.print_enabled:
+                        return
+                    draw = self.pos[3] - self.start_e
+                    attempted.append(draw)
+                    if failure == "compressed" and draw >= 27:
+                        self.box.buffer_state = 1
+                    if failure in ("starved", "missing", "disabled"):
+                        self.box.wheel_position = self.start_wheel
+                        self.box.buffer_state = int(draw >= 26 and failure != "missing") * 2
+                    if failure == "route":
+                        self.box.connected_mask = 8
+                    if failure == "switch":
+                        self.pc14(False)
+                    if failure == "overfeed" and draw >= 27:
+                        self.box.wheel_position = self.start_wheel - 37.
+
+                self.p.objects["toolhead"].manual_move = stalled
+                self.rejected("MMU_LOAD TOOL=0")
+                s = self.status()
+                self.assertEqual(s["flowguard"]["trigger"], trigger)
+                self.assertEqual(s["sync_feedback_state"], "inactive" if trigger else "disabled")
+                self.assertFalse(s["flowguard"]["active"])
+                self.assertTrue(s["cfs_faulted"] and s["motion_locked"] and s["is_paused"])
+                self.assertEqual(s["filament"], "Unknown")
+                self.assertEqual([w for w in self.writes if w[0] == Command.BOX_MODE],
+                                 [(4, 4, 0), (4, 0, 1)])
+                self.assertEqual(attempted[-1], {"starved": 26, "disabled": 26, "missing": 32,
+                                                 "compressed": 33, "overfeed": 27}.get(failure, 2))
+                self.assertEqual(self.pos[:3], [188., 303.5, 40.])
+                self.clean()
+                before = (list(self.moves), list(self.port.frames))
+                self.run_code("MMU_FLOWGUARD")
+                self.rejected("MMU_FLOWGUARD ENABLE=0", "RESUME", "T0", "MMU_LOAD")
+                self.assertEqual((self.moves, self.port.frames), before)
+                self.assertEqual(self.status()["flowguard"], s["flowguard"])
+
+    def test_native_flowguard_does_not_retry_mode_writes_on_link_fault(self):
+        for failure in ("lost_print", "lost_idle", "drifting_idle", "lost_wheel"):
+            with self.subTest(failure=failure):
+                self.setup_printer()
+                self.empty()
+                original = self.port.respond
+
+                def fault(frame):
+                    reply = original(frame)
+                    if frame.function == Command.BOX_MODE:
+                        if self.box.print_enabled and failure == "lost_print":
+                            return None
+                        if not self.box.print_enabled:
+                            if failure == "lost_idle":
+                                return None
+                            self.box.wheel_position -= 1.
+                    if (frame.function == Command.MEASURING_WHEEL and self.box.print_enabled
+                            and failure == "lost_wheel"):
+                        return None
+                    return reply
+
+                self.port.respond = fault
+                self.rejected("MMU_LOAD TOOL=0")
+                s = self.status()
+                self.assertEqual(s["flowguard"]["trigger"], "fault")
+                self.assertFalse(s["flowguard"]["active"])
+                self.assertTrue(s["is_paused"] and s["motion_locked"] and s["cfs_faulted"])
+                self.assertFalse(s["cfs_serial_open"])
+                self.assertEqual(self.hot["target"], 0.)
+                expected = [(4, 4, 0)]
+                if failure in ("lost_idle", "drifting_idle"):
+                    expected.append((4, 0, 1))
+                self.assertEqual([w for w in self.writes if w[0] == Command.BOX_MODE], expected)
+                # A lost reply cannot establish mode or stop, even on a quiet wheel.
+                self.assertEqual(self.pos[:3], [188., 303.5, 40.])
+
     def test_native_cancel_during_active_feed(self):
         self.empty()
         queued = []

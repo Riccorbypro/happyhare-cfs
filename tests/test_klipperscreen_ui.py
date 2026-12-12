@@ -94,6 +94,23 @@ class TouchscreenTests(unittest.TestCase):
         _, _, _, callback, *args = self.screen.gtk.Dialog.call_args.args
         callback(self.screen.gtk.Dialog.return_value, response, *args)
 
+    def test_cfs_flowguard_gauge_uses_dual_switch_state_without_flow_rate(self):
+        from klippy.extras.cfs_happy_hare.flowguard import FlowGuard, RefillWatch
+        guard = FlowGuard(True)
+        watch = RefillWatch({}, 0, fresh_load=True)
+        panel = self.panel("main", "update_flowguard")
+        gauge = panel.labels["flowguard_gauge"]
+        guard.begin(watch)
+        watch.observe(dict(t=0., e=0., buffer=0, forward_mm=0.))
+        watch.observe(dict(t=14., e=27., buffer=2, forward_mm=0.))
+        watch.observe(dict(t=14.2, e=27., buffer=2, forward_mm=0.))
+        self.mmu.update(guard.status())
+        panel.update_flowguard()
+        gauge.update.assert_called_once_with(self.mmu["flowguard"], None)
+        self.assertLess(self.mmu["flowguard"]["level"], 0.)
+        panel.labels["flowguard_frame"].set_sensitive.assert_called_once_with(True)
+        self.assertFalse(self.scripts)
+
     def test_native_gate_checks_status_and_stats_menu(self):
         menus = ConfigParser(allow_no_value=True, interpolation=None)
         menus.read_string(_verified("happy_hare/menus.conf"))

@@ -262,6 +262,7 @@ class _NativeMove(AttendedLoad):
     def __init__(self, native, operation, old, tool, target):
         super().__init__(native.host)
         self.native, self.operation = native, operation
+        self.flowguard = self.host.flowguard
         self.destination, self.target = tool, target
         self.expected_map = tuple(self.host.ttg_map)
         self.head = self.host.hardware.toolhead_adapter.toolhead

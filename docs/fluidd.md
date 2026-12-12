@@ -115,6 +115,7 @@ qualify a load or unload.
 | Recover | `MMU_RECOVER` | Refresh sensors and report the path. No motor, state override, unlock or resume. |
 | Touchscreen pause | `MMU_PAUSE FORCE_IN_PRINT=1` | Lock the path through native pause without parking, restoring position or syncing a gear. A queued software command cannot replace a physical stop. |
 | Console status | `MMU_STATUS` | Report the cached reading and age without opening the port |
+| [FlowGuard](flowguard.md) | `MMU_FLOWGUARD` or `MMU_SYNC_FEEDBACK` | Report the last stock refill observation and any latched fault. The native gauge is active only during a supervised native purge. |
 
 ### Touchscreen differences
 

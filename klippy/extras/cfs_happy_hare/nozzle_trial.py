@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Single-gate K1 Max nozzle prime after an attended, measured grip."""
 
+from contextlib import nullcontext
 import json
 import time
 from itertools import groupby
@@ -8,6 +9,7 @@ from math import isfinite
 
 from .arrival_trial import _READS
 from .driver import Command, Driver
+from .flowguard import REFILL_LIMIT, RefillWatch as _RefillWatch
 from .protocol import CfsError, Frame, LinkError, REQUEST, slot_mask
 from .read_first import ADDRESS, SerialIO
 from .slot3_rewind import MAX_SAMPLE_GAP, QUIET_SECONDS, STOPPED_SPAN_MM
@@ -198,74 +200,6 @@ class NozzleDriver(Driver):
 SENSOR_TO_NOZZLE = 72
 WITNESS_PRIME = 10
 PRIME_TOTAL = 150
-REFILL_LIMIT = 6
-
-
-class _RefillWatch:
-    """Count only refills with signed travel, compression and an end to forward travel."""
-
-    def __init__(self, report, start_buffer=1, *, fresh_load=False, gate=2):
-        self.report = report
-        self.slot = gate + 1
-        self.start_buffer = start_buffer
-        self.fresh_load = fresh_load
-        report.update(refill_count=0 if fresh_load else 1, refills=[], start_buffer=start_buffer)
-        self.origin = self.peak = 0.
-        # A late demand is charged to the completed draw, never added to E.
-        self.last_e = -26 if start_buffer == 2 else 0
-        self.hold = None
-        self.released = start_buffer == 2
-        self.waiting = start_buffer == 2
-
-    def next_step(self, e):
-        return 1 if (self.start_buffer == 2 or self.fresh_load) and e - self.last_e >= 24 else 2
-
-    def observe(self, sample):
-        e, wheel = sample["e"], sample["forward_mm"]
-        state, now = sample["buffer"], sample["t"]
-        draw, delta = e - self.last_e, wheel - self.origin
-        if e == 0 and self.start_buffer != 2 and (state != self.start_buffer or abs(delta) > STOPPED_SPAN_MM):
-            raise CfsError("Unexpected movement or buffer change on entering PRINT")
-        # The larger attended draw requires a measured initial refill.
-        # Beyond 24 mm use single millimetres with a fresh neutral check.
-        allowance = 26 if self.last_e == 0 and self.start_buffer == 0 else 28
-        if self.start_buffer == 2 or self.fresh_load:
-            allowance = 32
-        if draw > allowance or delta > 35 or delta - draw > 25 or wheel < self.peak - .25:
-            raise CfsError(f"Unexpected slot {self.slot} wheel travel during refill")
-        self.peak = max(wheel, self.peak)
-        if state != 1:
-            self.released = True
-        if state == 2 or delta >= 1.:
-            self.waiting = True
-        if delta < 1. and self.hold is None:
-            if state == 1 and (self.released or draw > 5):
-                raise CfsError("Unexpected compression without measured replenishment")
-            return not self.waiting and draw < allowance
-        if not self.released or delta > draw + 5.:
-            raise CfsError("Refill without prior buffer release or demand")
-        if state != 1:
-            if self.hold is not None:
-                raise CfsError("Compression lost during refill observation")
-            return False
-        if self.hold is None:
-            self.hold = now, wheel
-            return False
-        # The wheel backed off 0.065 mm after the observed burst. Reject
-        # continued forward drive. Require a separate full dwell in IDLE.
-        if wheel > self.hold[1] + STOPPED_SPAN_MM:
-            raise CfsError("CFS continued to advance into compression")
-        if now - self.hold[0] < .5:
-            return False
-        if abs(delta - draw) > 5. or self.report["refill_count"] >= REFILL_LIMIT:
-            raise CfsError("Unexpected refill distance or too many refills")
-        if self.last_e < 0 and not 24. <= delta <= 28.:
-            raise CfsError("Initial refill did not match the prior 26 mm draw")
-        self.report["refill_count"] += 1
-        self.report["refills"].append(dict(e=e, forward_mm=delta, peak_mm=self.peak - self.origin))
-        self.origin, self.last_e, self.hold, self.released = wheel, e, None, False
-        self.waiting = False
-        return True
 
 
 def prime(supervisor, driver, serial, adapter, heater, deadline):
@@ -279,6 +213,7 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
     report["previous_mm"] = previous
     watch = (_RefillWatch(report, supervisor.start_buffer, fresh_load=previous == 0, gate=gate)
              if supervisor.refilled else None)
+    guard = getattr(supervisor, "flowguard", None)
     total = PRIME_TOTAL if watch else SENSOR_TO_NOZZLE + WITNESS_PRIME
     budget = total - supervisor.grip["extruded_mm"] - previous
     best = 0.
@@ -300,10 +235,9 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
             if watch:
                 if not 0 <= now - last <= MAX_SAMPLE_GAP:
                     raise CfsError(f"Gap in slot {gate + 1} refill observations")
-                if now - start >= 1.8:
-                    raise CfsError(f"No qualifying slot {gate + 1} refill within the observation window")
+                supervisor._active()
                 last = now
-                if watch.observe(report["samples"][-1]):
+                if watch.observe(report["samples"][-1], window_start=start):
                     return
                 clock.sleep(.05)
                 continue
@@ -343,37 +277,40 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
     if supervisor._observe(driver, allow_tension=supervisor.start_buffer == 2) != supervisor.start_buffer:
         raise CfsError("Nozzle test starting buffer changed")
     hot()
-    serial.phase = "armed"
-    supervisor.trace.motion_attempted = True
-    try:
-        driver.print_gate(gate)
-        observe(first_refill=supervisor.start_buffer == 2)
-        while report["commanded_mm"] < budget:
-            if watch and (report["refill_count"] >= REFILL_LIMIT or supervisor.output_seen):
-                break
-            if clock.now() + 5. >= deadline:
-                raise CfsError("Insufficient time for another nozzle step")
-            remaining = budget - report["commanded_mm"]
-            step = min(watch.next_step(report["commanded_mm"]) if watch else 2, remaining)
-            report["last_temperature"] = hot()
-            adapter.execute(Action.CAPTURE_SECOND, Extrusion(step, 2.), deadline)
-            report["commanded_mm"] += step
-            observe()
-        if not watch or report["refill_count"] < REFILL_LIMIT:
-            clock.sleep(.35)
-            observe()
-    finally:
-        if serial.phase == "active" and driver.session.ready:
-            driver.idle()
-            report["idle_ack"] = True
-    driver.mode(0)
-    report["idle_verified"] = True
-    # Allow the brake to settle, then check a full quiet window on the same
-    # stream before releasing the adapter or allowing any XY travel.
-    if watch:
-        report["output_seen"] = supervisor.output_seen
-        _idle_window(supervisor, driver, origin, watch.peak, gate=gate)
-        return
+    with guard.monitor(watch) if guard is not None else nullcontext():
+        serial.phase = "armed"
+        supervisor.trace.motion_attempted = True
+        try:
+            driver.print_gate(gate)
+            observe(first_refill=supervisor.start_buffer == 2)
+            while report["commanded_mm"] < budget:
+                if watch and (report["refill_count"] >= REFILL_LIMIT or supervisor.output_seen):
+                    break
+                if clock.now() + 5. >= deadline:
+                    raise CfsError("Insufficient time for another nozzle step")
+                remaining = budget - report["commanded_mm"]
+                step = min(watch.next_step(report["commanded_mm"]) if watch else 2, remaining)
+                report["last_temperature"] = hot()
+                adapter.execute(Action.CAPTURE_SECOND, Extrusion(step, 2.), deadline)
+                report["commanded_mm"] += step
+                observe()
+            if not watch or report["refill_count"] < REFILL_LIMIT:
+                clock.sleep(.35)
+                observe()
+        finally:
+            if watch:
+                watch.phase = "idle_check"
+            if serial.phase == "active" and driver.session.ready:
+                driver.idle()
+                report["idle_ack"] = True
+        driver.mode(0)
+        report["idle_verified"] = True
+        # Allow the brake to settle, then check a full quiet window on the same
+        # stream before releasing the adapter or allowing any XY travel.
+        if watch:
+            report["output_seen"] = supervisor.output_seen
+            _idle_window(supervisor, driver, origin, watch.peak, gate=gate)
+            return
     clock.sleep(.25)
     supervisor.low = supervisor.high = driver.wheel_position()
     for _ in range(11):

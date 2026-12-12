@@ -6,7 +6,8 @@
 
 | Capability | Validation |
 | --- | --- |
-| [Normal manual Happy Hare commands](docs/native-commands.md) | Opt-in K1 mode tested offline through Kalico. After setup, use Load, Unload, Change Tool and `T0` through `T3` on explicitly enabled PETG gates. No per-move session. Live validation is pending. |
+| [Normal manual Happy Hare commands](docs/native-commands.md) | Opt-in K1 mode for explicitly enabled gates with material profiles. Supervised slot 3 unload succeeded. Reload paused at arrival. Cross-gate changes are tested offline. |
+| [FlowGuard and stock bang-bang refills](docs/flowguard.md) | The native purge monitor and UI status are tested offline, including a recorded PETG trace. Continuous-print monitoring is simulation-only. |
 | Identity and status reads | Verified on Johnny, the K1 Max test printer. `CFS_READ` closes the port after one diagnostic. |
 | [Fluidd MMU panel](docs/fluidd.md) | Johnny verified a live Check Gate, gate 2 selection and a saved PETG profile. These controls leave the heaters and drives off. |
 | [Native Happy Hare controls in Fluidd and KlipperScreen Happy Hare Edition](docs/fluidd.md#native-happy-hare-controls) | Johnny's first check of `8b1601a` confirmed a successful gate read and the touchscreen MMU menu before the separate CFS button was removed. Tool mapping, session counters, recovery checks and touchscreen profile edits have offline coverage. |

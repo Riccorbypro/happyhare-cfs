@@ -1,0 +1,160 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""CFS burst evidence, historical extrusion demand and offline print traces."""
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+
+from klippy.extras.cfs_happy_hare.flowguard import FlowGuard, PrintStream, RefillWatch
+from klippy.extras.cfs_happy_hare.protocol import CfsError
+
+
+class FlowGuardTests(unittest.TestCase):
+    def test_measured_prime_does_not_false_trigger(self):
+        path = Path(__file__).parent / "fixtures/k1_max_prime_observations.json"
+        points = json.loads(path.read_text(encoding="utf-8"))["samples"]
+        fg = FlowGuard(True)
+        watch = RefillWatch({}, 2)
+        with fg.monitor(watch):
+            for t, e, state, forward in points:
+                watch.observe(dict(t=t, e=e, buffer=state, forward_mm=forward))
+                self.assertFalse(fg.status()["flowguard"]["trigger"])
+        self.assertEqual([s["e"] for s in watch.report["refills"]], [0, 27, 55, 82])
+        self.assertFalse(fg.active)
+
+    def test_fault_attribution_needs_uninterrupted_tension_and_no_burst(self):
+        for code, mm, trigger in ((2, 0., "tangle"), (2, 26., "fault"), (0, 0., "fault"), (0, 26., "fault")):
+            with self.subTest(code=code, mm=mm):
+                fg = FlowGuard(True)
+                watch = RefillWatch({}, 0, fresh_load=True)
+                with self.assertRaises(CfsError), fg.monitor(watch):
+                    watch.observe(dict(t=0., e=0, buffer=0, forward_mm=0.))
+                    watch.observe(dict(t=14., e=26, buffer=2, forward_mm=0.))
+                    for i in range(1, 21):
+                        watch.observe(dict(t=14.+i*.1, e=26, buffer=code, forward_mm=mm))
+                meter = fg.status()["flowguard"]
+                self.assertEqual(meter["trigger"], trigger)
+                self.assertEqual(meter["level"], -1. if trigger == "tangle" else 0.)
+                self.assertFalse(meter["active"])
+                with self.assertRaises(CfsError):
+                    fg.configure(False)
+                with self.assertRaises(CfsError):
+                    watch.observe(dict(t=18., e=26, buffer=1, forward_mm=26.))
+                self.assertEqual(fg.status()["flowguard"], meter)
+
+    def test_invalid_samples_and_reversed_purge(self):
+        for update in (dict(e=float("inf")), dict(buffer=True), dict(t=0.), dict(e=-1.),
+                       dict(forward_mm=float("nan")), dict(buffer=3)):
+            with self.subTest(update=update):
+                watch = RefillWatch({}, 0, fresh_load=True)
+                point = dict(t=0., e=0, buffer=0, forward_mm=0.)
+                watch.observe(point)
+                with self.assertRaises(CfsError):
+                    watch.observe(dict(point, t=.05) | update)
+                self.assertEqual(watch.trigger, "fault")
+
+    def test_rebound_may_relax_but_cannot_advance_into_compression(self):
+        watch = RefillWatch({}, 0, fresh_load=True)
+        for t, e, state, mm in [(0., 0, 0, 0.), (10., 20, 0, 0.),
+                                (14., 27, 1, 27.), (14.6, 27, 1, 26.95)]:
+            watch.observe(dict(t=t, e=e, buffer=state, forward_mm=mm))
+        self.assertTrue(watch.observe(dict(t=15., e=28, buffer=1, forward_mm=26.94)))
+        with self.assertRaisesRegex(CfsError, "continued to advance"):
+            watch.observe(dict(t=16., e=29, buffer=1, forward_mm=26.98))
+
+
+class StreamTests(unittest.TestCase):
+    def source(self, gate=2):
+        self.tick, self.e, self.changed = 0, 0., False
+        self.gate = gate
+        self.queue = object()
+        self.mcu = SimpleNamespace(estimated_print_time=lambda now: now+100.)
+        self.sensor = SimpleNamespace(level=True, checkpoint=lambda: 42, edges_after=lambda n: self.changed)
+        self.stepper = SimpleNamespace(get_trapq=lambda: self.queue)
+
+        def history(stamp):
+            self.assertAlmostEqual(stamp, 100.+self.tick*.1)
+            return 94.75 + self.e
+
+        self.extruder = SimpleNamespace(extruder_stepper=SimpleNamespace(stepper=self.stepper),
+                                        get_trapq=lambda: self.queue, find_past_position=history)
+        self.head = SimpleNamespace(get_extruder=lambda: self.extruder)
+        self.watch = PrintStream(gate, 15, self.head, self.mcu, self.sensor)
+        self.sample(0., 0, 0.)
+
+    def sample(self, e, state, forward, **overrides):
+        self.e = e
+        self.tick += 1
+        now = self.tick*.1
+        sample = dict(started=now-.03, mode=2, hub=1 << self.gate, inlets=15,
+                      buffer=state, wheel=300.-forward)
+        self.watch.sample(now, **(sample | overrides))
+
+    def test_four_gates_burst_retraction_unretraction_and_bounded_history(self):
+        for gate in range(4):
+            self.source(gate)
+            for cycle in range(40):
+                base = 27.*cycle
+                for i in range(1, 27):
+                    self.sample(base+i, 0, base)
+                self.sample(base+24, 0, base)
+                self.sample(base+26, 0, base)
+                self.assertEqual(self.watch.draw, 26.)
+                self.sample(base+27, 2, base)
+                self.sample(base+27, 0, base+12)
+                for i in range(8):
+                    self.sample(base+27, 1, base+27.2 if not i else base+27)
+            self.assertEqual(self.watch.report["refill_count"], 40)
+            self.assertFalse(self.watch.report["refills"])
+            self.assertFalse(self.watch.trigger)
+
+    def test_uninterrupted_extrusion_during_bursts(self):
+        self.source()
+        for i in range(1, 27*5*8+1):
+            e = i/5.
+            count, rem = divmod(e, 27.)
+            self.sample(e, int(count > 0 and rem < 2.), 27.*count)
+        self.assertEqual(self.watch.report["refill_count"], 7)  # Eighth burst still settling
+        self.assertEqual(self.watch.phase, "settling")
+        self.assertEqual(self.watch.draw, 27.)
+        self.assertFalse(self.watch.trigger)
+
+    def test_stalled_tension_gives_negative_level_and_latches(self):
+        self.source()
+        self.sample(26., 2, 0.)
+        self.sample(26., 2, 0.)
+        self.assertLess(self.watch.level, 0.)
+        with self.assertRaisesRegex(CfsError, "tangle"):
+            for _ in range(20):
+                self.sample(26., 2, 0.)
+        self.assertEqual(self.watch.max_tangle, -1.)
+
+    def test_stale_stream_route_or_queue_loss_is_never_a_tangle(self):
+        for failure in ("queue", "stepper", "switch", "edge", "time", "gap", "stale", "backward",
+                        "wrong_hub", "wrong_mode", "tail", "wheel"):
+            with self.subTest(failure=failure):
+                self.source()
+                extras = {"wrong_mode": dict(mode=0), "wrong_hub": dict(hub=5), "tail": dict(inlets=11),
+                          "wheel": dict(wheel=float("nan")), "stale": dict(started=-.2)}
+                if failure == "queue":
+                    self.stepper.get_trapq = lambda: object()
+                elif failure == "stepper":
+                    self.extruder.extruder_stepper = None
+                elif failure == "switch":
+                    self.sensor.level = False
+                elif failure == "edge":
+                    self.changed = True
+                elif failure == "time":
+                    self.mcu.estimated_print_time = lambda now: float("nan")
+                elif failure == "gap":
+                    self.tick += 4
+                elif failure == "backward":
+                    self.mcu.estimated_print_time = lambda now: 99.
+                with self.assertRaises(CfsError):
+                    self.sample(12., 0, 0., **extras.get(failure, {}))
+                self.assertEqual(self.watch.trigger, "fault")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -13,6 +13,7 @@ from ..mmu.mmu_gate_maps import MmuGateMaps
 from ..mmu.mmu_print_state_machine import MmuPrintStateMachine
 from .gate_ui import COMMANDS as GATE_COMMANDS, GatePanel
 from .fluidd_cycle import CONFIRM, FluiddOperation
+from .flowguard import FlowGuard
 from .happy_hare import ExternalFilamentCommands, ExternalToolChange, FILAMENT_COMMANDS
 from .klippy_backend import KlippyHardwareBackend
 from .load_operator import AttendedLoad
@@ -85,6 +86,9 @@ class CfsReadOnlyUnit:
             if len(set(self.native_gates)) != len(self.native_gates):
                 raise config.error("Duplicate gate in native_gates")
         self.native_profiles = read_native_profiles(config, self.native_gates)
+        self.flowguard_enabled = config.getboolean("flowguard_enabled", bool(self.native_gates))
+        if self.flowguard_enabled and not self.native_gates:
+            raise config.error("CFS FlowGuard requires native_gates")
         self.legacy_inputs = {}
         # Keep established Klippy pin owners, including existing status monitors.
         sections = {section.get_name().casefold(): section for section in config.get_prefix_sections("")}
@@ -161,6 +165,7 @@ class CfsReadOnlyController:
         self._selection = Selection(Path.UNKNOWN)
         self._motion = None
         self.native = None
+        self.flowguard = FlowGuard(unit.flowguard_enabled)
         self._filament_commands = None
         self._pending_filament = None
         if any(not 0 <= gate < self.num_gates for gate in self.ttg_map):
@@ -527,6 +532,7 @@ class CfsReadOnlyController:
         gcmd.respond_info(f"{label}; link={self.cfs.state}; "
                           f"print_state={self.psm.print_state}; tool_to_gate_map={self.ttg_map}")
         if self.panel and self._motion is None:
+            gcmd.respond_info(self.flowguard.describe())
             gcmd.respond_info(self.panel.route())
             gcmd.respond_info(self.panel.describe(self.reactor.monotonic()))
 
@@ -547,6 +553,7 @@ class CfsReadOnlyController:
         return {
             **self.gate_maps.get_status(eventtime),
             **panel,
+            **self.flowguard.status(),
             # Kalico fixes the keys of an all-fields subscription on first read.
             **(self._fluidd.ui_status() if self._fluidd else {
                 "action": "Idle" if self.panel and self._slot3_trial.state == "unavailable" else "Unknown",

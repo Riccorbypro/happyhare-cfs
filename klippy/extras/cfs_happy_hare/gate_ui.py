@@ -8,6 +8,7 @@ from ..mmu.mmu_constants import GATE_AVAILABLE, GATE_EMPTY, GATE_UNKNOWN, TOOL_G
 from ..mmu.mmu_utils import MmuColorUtils
 from .gate_profiles import load_mapping, load_profiles, parse_map, save_mapping, save_profiles, screen_profile
 from .gate_snapshot import read_gates
+from .flowguard import BUFFER_NAMES
 from .protocol import CfsError
 from .unit import Path as FilamentPath, Selection
 
@@ -22,6 +23,8 @@ COMMANDS = {
     "MMU_ENDLESS_SPOOL": "Save gate groups with the Fluidd map, without automatic substitution",
     "MMU_STATS": "Report MMU checks and supervised command counts since startup",
     "MMU_PAUSE": "Lock the CFS path without parking or automatic recovery",
+    "MMU_FLOWGUARD": "Show or enable CFS bang-bang monitoring for native purge",
+    "MMU_SYNC_FEEDBACK": "Show stock CFS dual-switch feedback without moving the drive",
 }
 MAP_COMMANDS = ("MMU_SLICER_TOOL_MAP", "MMU_TTG_MAP", "MMU_ENDLESS_SPOOL")
 SNAPSHOT_SECONDS = 120.
@@ -160,6 +163,27 @@ class GatePanel:
         try:
             command = gcmd.get_command()
             keys = set(gcmd.get_command_parameters())
+            if command in ("MMU_FLOWGUARD", "MMU_SYNC_FEEDBACK"):
+                if re.split(r"[;#]", gcmd.get_commandline(), maxsplit=1)[0].count("=") != len(keys):
+                    raise CfsError("Specify each FlowGuard option only once")
+                if "UNIT" in keys:
+                    unit = gcmd.get("UNIT").lower()
+                    if unit not in ("0", "all", self.host.mmu_machine.units[0].name.lower()):
+                        raise CfsError("Unknown CFS unit")
+                    keys.remove("UNIT")
+                if keys:
+                    if command != "MMU_FLOWGUARD" or keys != {"ENABLE"} or gcmd.get("ENABLE") not in ("0", "1"):
+                        raise CfsError("Only MMU_FLOWGUARD ENABLE=0 or ENABLE=1 is supported")
+                    self._require_idle()
+                    native = self.host.native
+                    if not native or native.current or native.failed:
+                        raise CfsError("FlowGuard settings require an idle, healthy native CFS controller")
+                    self.host.flowguard.configure(gcmd.get("ENABLE") == "1")
+                if command == "MMU_SYNC_FEEDBACK":
+                    state = self.status(self.host.reactor.monotonic())["sync_feedback_state"]
+                    gcmd.respond_info(f"CFS dual switches: {state or 'no fresh sample'}. Stock drive, no gear sync.")
+                gcmd.respond_info(self.host.flowguard.describe())
+                return
             if command == "MMU_PAUSE":
                 if keys and (keys != {"FORCE_IN_PRINT"} or gcmd.get("FORCE_IN_PRINT") != "1"):
                     raise CfsError("Use MMU_PAUSE without arguments")
@@ -337,15 +361,22 @@ class GatePanel:
         if "toolhead_runout_pin" in self.host.cfs_inputs:
             sensors["toolhead"] = self.host.cfs_inputs["toolhead_runout_pin"].level
         feedback = None
+        if self.host.native:
+            feedback = "inactive" if self.host.flowguard.enabled else "disabled"
         if current:
             if gate in range(4):
                 sensors["mmu_pre_gate"] = current["inlet_present"][gate]
             sensors.update(mmu_gate=bool(current["hub_mask"]), filament_compression=current["buffer"] == 1,
                            filament_tension=current["buffer"] == 2)
-            feedback = ("neutral", "compressed", "tension")[current["buffer"]]
+            feedback = BUFFER_NAMES[current["buffer"]]
+        monitor = self.host.flowguard
+        if monitor.active and monitor.watch.phase != "idle_check" and monitor.watch.buffer is not None:
+            state = monitor.watch.buffer
+            sensors.update(filament_compression=state == 1, filament_tension=state == 2)
+            feedback = BUFFER_NAMES[state]
         # v4 KlipperScreen and Fluidd use different names for the same switches.
         sensors.update(mmu_entry=sensors["mmu_pre_gate"], mmu_shared_exit=sensors["mmu_gate"],
                        mmu_exit=bool(current["hub_mask"] & (1 << gate)) if current and gate in range(4) else None)
         return {"gate_status": gates, "cfs_gates": current or {}, "cfs_selected_gate": self.target,
                 "sensors": sensors, "sync_feedback_state": feedback, "spoolman_support": "off",
-                "clog_detection_enabled": 0, "cfs_counts": self.counts.copy()}
+                "cfs_counts": self.counts.copy()}

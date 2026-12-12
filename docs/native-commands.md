@@ -132,6 +132,7 @@ Check **MMU Status** and the physical result after each action.
 | Action | Console equivalent | Behavior |
 | --- | --- | --- |
 | Check all gates | `MMU_CHECK_GATES` | Refresh the pinned inlet, hub, buffer and wheel snapshot. |
+| Check [FlowGuard](flowguard.md) | `MMU_FLOWGUARD` | Report native purge monitoring, last draw, refill count and any latched cause. |
 | Select while empty | `MMU_SELECT GATE=2` or `MMU_SELECT TOOL=2` | Choose a mapped target without motion. An explicit tool preserves its identity if several tools share a gate. |
 | Load | `MMU_LOAD` or `MMU_LOAD TOOL=2` | Park, feed to a fresh arrival, verify gear capture, purge and exit. |
 | Unload | `MMU_UNLOAD` | Cut, release and rewind the confirmed source, verify clearance, exit straight forward and retain the tool for reloading. |

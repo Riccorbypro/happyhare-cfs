@@ -105,10 +105,15 @@ class RefillTests(unittest.TestCase):
         self.assertEqual(self.report["refill_count"], 2)
 
     def test_no_continued_drive_release_or_large_reverse_on_compression(self):
-        self.assertFalse(self.sample(26, 1, 26., 13.))
-        for state, wheel in [(1, 26.01), (1, 25.74), (0, 26.)]:
-            with self.subTest(state=state, wheel=wheel), self.assertRaises(CfsError):
-                self.sample(26, state, wheel, 13.2)
+        for state, wheel, reason in [(1, 26.01, "continued to advance"), (1, 25.74, "wheel travel"),
+                                     (0, 26., "Compression lost")]:
+            with self.subTest(state=state, wheel=wheel):
+                self.watch = _RefillWatch(self.report)
+                self.sample(0, 1, 0., 0.)
+                self.sample(4, 0, .01, 2.)
+                self.assertFalse(self.sample(26, 1, 26., 13.))
+                with self.assertRaisesRegex(CfsError, reason):
+                    self.sample(26, state, wheel, 13.2)
 
     def test_tension_never_releases_a_step_without_a_refill(self):
         self.watch = _RefillWatch(self.report, 2)

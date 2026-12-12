@@ -7,12 +7,13 @@ import re
 
 from .gate_snapshot import read_gates
 from .klippy_backend import KlippyToolhead
-from .load_operator import AttendedLoad, PETG_TARGET
+from .load_operator import AttendedLoad, PETG_TARGET, WARMUP_SPAN_MM
 from .mmu_cycle import SupervisedCycle
 from .protocol import CfsError, slot_mask
-from .roundtrip import _print_job_runout, _reload
+from .roundtrip import _grip_and_purge, _print_job_runout, _reload
 from .slot3_rewind import STOPPED_SPAN_MM
 from .unit import Path, Selection
+from .warmup_recovery import consume
 
 
 UNKNOWN = Selection(Path.UNKNOWN)
@@ -45,8 +46,8 @@ class _EmptyInlet(CfsError):
 class NativeCommands:
     """One owner for selection, tool changes and the two standalone commands.
 
-    Nothing is restored from disk. Only explicit empty-path reconciliation
-    can establish the first anchor. Each subsequent commit replaces it.
+    No state is restored at startup. The first anchor requires explicit
+    reconciliation or a fully verified supervised continuation.
     """
 
     default_restore = 0
@@ -159,6 +160,24 @@ class NativeCommands:
             raise CfsError("Unload requires a verified loaded CFS path")
         self._run("unload", None, True, restore)
 
+    def finish_arrival(self, gate, *, neutral):
+        """Private, single-use continuation of an interrupted slot 3 load."""
+        host = self.host
+        host.panel._require_idle()
+        reading = host.panel.snapshot
+        sensor = host.cfs_inputs["toolhead_runout_pin"]
+        layout = host.hardware.layout
+        if (gate != 2 or tuple(self.gates) != (2,) or host.ttg_map != [0, 1, 2, 3]
+                or layout.toolhead_runout_pin != "!ToolHead:PC14" or layout.cutter_pin != "ToolHead:PC13"
+                or layout.purge_position != (188., 303.5) or layout.safe_y != 285. or layout.safe_z != 40.
+                or self.current or self.last or self.anchor or self.failed or self.empty_prompt
+                or host.panel.target not in (-1, 2) or not host.flowguard.enabled
+                or not reading or reading["inlet_mask"] != 15 or reading["hub_mask"] != 4
+                or reading["buffer"] != (0 if neutral else 1) or sensor.level is not True
+                or self.recovery_edge != 0 or sensor.edges_after(0)):
+            raise CfsError("Need continuous startup presence and matching slot 3 buffer and route")
+        self._run("finish_neutral" if neutral else "finish_arrival", 2)
+
     def rewind_gripped(self, gate):
         """An operator identified the strand in the gears after a restart.
 
@@ -192,6 +211,9 @@ class NativeCommands:
         if operation == "recover":
             if old.path != Path.UNKNOWN or self.failed:
                 raise CfsError("Recovery cannot overwrite a known path or reset a fault")
+        elif operation in ("finish_arrival", "finish_neutral"):
+            if old.path != Path.UNKNOWN or self.last or tool != 2:
+                raise CfsError("Warmup continuation cannot replace a tool or repeat a move")
         elif operation == "rewind_gripped":
             if old.path != Path.UNKNOWN or source is None or self.failed:
                 raise CfsError("Recovery cannot replace a known source or clear a fault")
@@ -205,6 +227,10 @@ class NativeCommands:
             raise CfsError("The mapped CFS gate is not enabled")
         move = _NativeMove(self, operation, old, tool, target)
         move.precheck()
+        if move.finishing:
+            move.result, move.cycle["original_anchor"], move.held_reference = consume(
+                host, move.prior_reading, neutral=move.neutral)
+            move.cycle.update(neutral_at_cutoff=move.neutral, held_reference=move.held_reference)
         # Claim the operation before opening the adapter or yielding to the
         # reactor. Nested actions cannot consume the same path evidence.
         self.current = move
@@ -212,7 +238,7 @@ class NativeCommands:
         host.panel.clear()
         try:
             result, wheel = move.execute()
-            if move.feed or move.rewind:
+            if move.loading or move.rewind:
                 self.last_motion = move.stationary()
             move._active()
             edge = move.checkpoint if result.path == Path.LOADED else move.clear_checkpoint
@@ -229,7 +255,7 @@ class NativeCommands:
             if move.rewind:
                 self.print_source = None
                 host.panel.counts["unloads"] += 1
-            if move.feed:
+            if move.loading:
                 self.residual = move.profiles[result.gate]
                 self.print_source = (move.expected_inlets,
                                      move.nozzle["commanded_mm"] - move.nozzle["refills"][-1]["e"])
@@ -265,7 +291,7 @@ class NativeCommands:
 
 
 class _NativeMove(AttendedLoad):
-    """Fresh command context. No permit, operator client or historical receipt."""
+    """Fresh command context. Only supervised continuations accept a receipt."""
 
     def __init__(self, native, operation, old, tool, target):
         super().__init__(native.host)
@@ -278,10 +304,14 @@ class _NativeMove(AttendedLoad):
         self.filament = self.host.cfs_inputs["toolhead_runout_pin"]
         self.interrupted = False
         self.recovery = operation == "rewind_gripped"
+        self.neutral = operation == "finish_neutral"
+        self.finishing = operation == "finish_arrival" or self.neutral
         self.loaded = old.path == Path.LOADED or self.recovery
-        self.prior_reading = self.host.panel.snapshot if self.recovery else None
+        self.occupied = self.loaded or self.finishing
+        self.prior_reading = self.host.panel.snapshot if self.recovery or self.finishing else None
         self.rewind = self.loaded and old.gate != target
         self.feed = operation in ("load", "change") and (not self.loaded or old.gate != target)
+        self.loading = self.feed or self.finishing
         self.tool = old.tool if self.loaded else tool
         self.gate = old.gate if self.loaded else target
         required = {g for g in (self.gate, target) if g is not None}
@@ -323,6 +353,12 @@ class _NativeMove(AttendedLoad):
     @property
     def heat_ceiling(self):
         return self.heat_target + 5.
+
+    @property
+    def compressed_warmup(self):
+        # Only this native lane and profile have a measured warmup offset.
+        # _observe also checks the IDLE mode and unchanged route every time.
+        return self.gate == 2 and self.profiles[self.gate] == ("PETG", PETG_TARGET)
 
     def _status(self, name):
         obj = self.host.printer.lookup_object(name, None)
@@ -373,14 +409,20 @@ class _NativeMove(AttendedLoad):
 
     def precheck(self):
         self._guard()
+        if self.finishing and (self.feed or self.rewind or not self.compressed_warmup
+                               or self._label(self.gate) != ("PETG", PETG_TARGET)
+                               or self._status("extruder")["temperature"] > 50.
+                               or self.head.get_position()[3] != 0.
+                               or self._status("stepper_enable")["steppers"]["extruder"] is not False):
+            raise CfsError("Continuation needs cold slot 3 PETG, untouched E and a disabled extruder")
         if self.recovery and (self.feed or not self.rewind or self._status("extruder")["temperature"] > 50.):
             raise CfsError("Startup recovery requires a cool nozzle and a rewind-only operation")
         if self.loaded and not self.recovery and self.native.residual != self.profiles[self.gate]:
             raise CfsError("The loaded profile changed since the last purge")
-        if self.feed and self.native.residual and self.profiles[self.target][1] < self.native.residual[1]:
+        if self.loading and self.native.residual and self.profiles[self.target][1] < self.native.residual[1]:
             material, temp = self.native.residual
             raise CfsError(f"Clear the {material} nozzle residue before loading below {temp:g} C")
-        if self.feed or self.rewind:
+        if self.loading or self.rewind:
             heater = self.head.get_extruder().get_heater()
             for gate, (_, target) in self.profiles.items():
                 if not (heater.min_extrude_temp <= target - 5. and target + 5. < heater.max_temp):
@@ -392,11 +434,11 @@ class _NativeMove(AttendedLoad):
         chained = state == "Printing" and self.station == self.native.last_motion
         if ((state not in ("Ready", "Idle") and not chained)
                 or not 0 < self._status("extruder")["temperature"] <= (
-                    self.heat_ceiling if self.feed or self.rewind else 270.)
-                or self.filament.level is not self.loaded):
+                    self.heat_ceiling if self.loading or self.rewind else 270.)
+                or self.filament.level is not self.occupied):
             raise CfsError("Check the printer, nozzle temperature and toolhead filament state")
         edge = self.filament.checkpoint()
-        if self.loaded:
+        if self.occupied:
             self.checkpoint = edge
         else:
             self.clear_checkpoint = edge
@@ -418,6 +460,8 @@ class _NativeMove(AttendedLoad):
     def show_gates(self, hub, buffer, wheel):
         # Only called after the owner has checked both physical masks.
         # This view cannot supply the recovery snapshot or path anchor.
+        if self.finishing and self.cycle["stage"] == "checking":
+            self._held_wheel(wheel)
         self.display = self.host.panel.sample(dict(inlet_mask=self.expected_inlets, hub_mask=hub,
                                                    buffer=buffer, wheel=wheel))
         self.display_stage = self._sensor_stage()
@@ -436,6 +480,8 @@ class _NativeMove(AttendedLoad):
         # prime() monitors PRINT separately after the one allowed mode change.
         driver.mode(0)
         state = super()._observe(driver, **kwargs)
+        if self.neutral and self.cycle["stage"] == "grip":
+            self._held_wheel(self.observed_wheel)
         self.show_gates(slot_mask(self.gate), state, self.observed_wheel)
         return state
 
@@ -443,6 +489,12 @@ class _NativeMove(AttendedLoad):
         if (self.clear_checkpoint is None or self.filament.level is not False
                 or self.filament.edges_after(self.clear_checkpoint)):
             raise CfsError("Shared path lost its clear toolhead indication")
+
+    def _held_wheel(self, wheel):
+        if (abs(wheel-self.starting_wheel) > STOPPED_SPAN_MM
+                or (self.neutral and abs(wheel-self.held_reference) > STOPPED_SPAN_MM)
+                or (not self.neutral and wheel-self.cycle["original_anchor"] > WARMUP_SPAN_MM)):
+            raise CfsError("Wheel changed after the occupied slot 3 check")
 
     def execute(self):
         adapter = KlippyToolhead(self.head, self.clock, self.host.hardware.layout, self.host.hardware.inputs,
@@ -453,22 +505,27 @@ class _NativeMove(AttendedLoad):
         reading = read_gates(self.host.hardware)
         self._active()
         self.expected_inlets = reading["inlet_mask"]
-        if (reading["hub_mask"] != (slot_mask(self.gate) if self.loaded else 0)
-                or reading["buffer"] not in ((0,) if self.loaded else (0, 2))):
+        buffers = (0, 2)
+        if self.occupied:
+            buffers = (1,) if self.finishing and not self.neutral else (0,)
+        if (reading["hub_mask"] != (slot_mask(self.gate) if self.occupied else 0)
+                or reading["buffer"] not in buffers):
             raise CfsError("Hub or buffer disagrees with the expected CFS path")
-        if self.loaded and not self.expected_inlets & slot_mask(self.gate):
+        if self.occupied and not self.expected_inlets & slot_mask(self.gate):
             raise CfsError("Missing source filament before CFS movement")
         anchor = self.native.anchor
         self.starting_wheel = reading["wheel"] if anchor is None else anchor[1]
-        if self.recovery:
+        if self.recovery or self.finishing:
             if self.expected_inlets != self.prior_reading["inlet_mask"]:
                 raise CfsError("Inlets changed after the occupied-path check")
             self.starting_wheel = self.prior_reading["wheel"]
         if abs(reading["wheel"] - self.starting_wheel) > STOPPED_SPAN_MM:
             raise CfsError("Encoder changed before CFS preflight")
+        if self.finishing:
+            self._held_wheel(reading["wheel"])
         self.display = self.host.panel.sample(reading)
-        if self.loaded:
-            cycle.baseline = cycle._read_loaded("initial", self.starting_wheel)
+        if self.occupied:
+            cycle.baseline = cycle._read_loaded("initial", self.starting_wheel, buffer=buffers[0])
         else:
             self._clear()
             cycle.baseline = cycle._read_path("initial", self.starting_wheel, hub=0, buffers=(0, 2))
@@ -479,11 +536,22 @@ class _NativeMove(AttendedLoad):
             raise CfsError("Toolhead moved during native CFS preflight")
         if self.feed and not self.expected_inlets & slot_mask(self.target):
             raise _EmptyInlet(f"No filament at gate {self.target}. Path unchanged")
-        if not (self.rewind or self.feed):
+        if not (self.rewind or self.loading):
             path = Path.LOADED if self.loaded else Path.EMPTY
             return Selection(path, self.destination, self.target), cycle.baseline
         with self._preserve_e(), _print_job_runout(self):
-            if self.rewind:
+            if self.finishing:
+                # Reconcile the already occupied route both before and after
+                # travel. Never construct a feed or retract transport here.
+                self.inlets = self.expected_inlets
+                cycle.neutral_start = self.neutral
+                cycle.held_buffer = buffers[0]
+                adapter.park_for_load(self.deadline)
+                self.parked = tuple(self.head.get_position()[:3])
+                cycle._read_loaded("held", self.starting_wheel, buffer=cycle.held_buffer)
+                _grip_and_purge(self, adapter, self.deadline, check_boundary=cycle._boundary,
+                                neutral_grip=self.neutral)
+            elif self.rewind:
                 cycle.cut_and_rewind()
                 self._clear()
                 wheel = cycle._read_path("cleared", self.cycle["finish_wheel"], hub=0, buffers=(0, 2))
@@ -498,9 +566,10 @@ class _NativeMove(AttendedLoad):
                 adapter.park_for_load(self.deadline)
                 self.parked = tuple(self.head.get_position()[:3])
                 cycle._read_path("parked", cycle.baseline, hub=0, buffers=(0, 2))
-            self._clear()
-            self.tool, self.gate = self.destination, self.target
-            _reload(self, adapter, self.deadline, check_boundary=cycle._boundary)
+            if not self.finishing:
+                self._clear()
+                self.tool, self.gate = self.destination, self.target
+                _reload(self, adapter, self.deadline, check_boundary=cycle._boundary)
             cycle.verify_prime()
             final = cycle._read_loaded("final", self.nozzle["idle_wheel"])
             return Selection(Path.LOADED, self.tool, self.gate), final

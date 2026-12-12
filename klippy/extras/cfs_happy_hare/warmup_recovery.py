@@ -1,0 +1,227 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Validate a private, one-use record of a native slot 3 pre-extrusion stop."""
+
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import stat
+
+from .arrival_recovery import _number, _sample
+from .arrival_trial import _STAGE6_MAX_POLL_AGE
+from .load_operator import MAX_FEED_MM, SETTLING, WARMUP_SPAN_MM
+from .protocol import CfsError
+from .slot3_rewind import MAX_SAMPLE_GAP, QUIET_SECONDS, STOPPED_SPAN_MM
+
+
+def _check(ok):
+    if not ok:
+        raise CfsError("Incomplete or changed slot 3 warmup evidence")
+
+
+def _held(state, y):
+    mmu = state["mmu"]
+    _check(mmu["filament"] == "Unknown" and mmu["motion_locked"] is True
+           and mmu["cfs_faulted"] is True and mmu["cfs_serial_open"] is False
+           and mmu["print_state"] == "pause_locked" and mmu["operation"] is None
+           and mmu["cfs_sensor_levels"]["toolhead_runout_pin"] is True
+           and mmu["cfs_sensor_levels"]["cutter_pin"] is False
+           and state["toolhead"]["position"] == [188., y, 40., 0.]
+           and state["stepper_enable"]["steppers"]["extruder"] is False
+           and state["extruder"]["target"] == state["heater_bed"]["target"] == 0.)
+
+
+def _arrival(load, watch):
+    c, report = load["cycle"], load["arrival"]
+    _check(c["operation"] == "load" and c["target_gate"] == 2 and c["source_gate"] is None
+           and c["stage"] == "grip" and c["cleared"] is True and c["commands"] == []
+           and set(c["windows"]) == {"initial", "parked", "ARRIVAL"}
+           and load["motion_attempted"] is True and load["grip"] == load["nozzle"] == {}
+           and load["grip_samples"] == [])
+    # Earlier driver versions have no capture counter. Require the independent
+    # physical E, disabled stepper and cold-ramp evidence in either case.
+    if "capture" in load:
+        cap = load["capture"]
+        _check(cap["kind"] == "grip" and cap["phase"] == "warmup"
+               and cap["prior_e_mm"] == cap["attempted_mm"] == cap["completed_mm"] == 0)
+    for window in c["windows"].values():
+        _check(_number(window["seconds"]) >= QUIET_SECONDS and 0 <= _number(window["span_mm"]) <= STOPPED_SPAN_MM)
+    trace = load["trace"]
+    names = [sample["event"] for sample in trace]
+    i = names.index("pc14_edge")
+    n = len(names) - i - 3
+    _check(i >= 5 and n >= 6 and n % 3 == 0 and names == (
+        ["baseline", "start_reply", "prepare_reply"] + ["stage5_reply"] * (i-3)
+        + ["pc14_edge", "stage6_write", "stage6_reply"] + ["wheel_reply", "hub_mask", "buffer_state"]*(n//3)))
+    base, start, prepare = trace[:3]
+    switch, write, reply = trace[i:i+3]
+    edge = _number(switch["time"])
+    _check(watch["level"] is True and watch["available"] is True and watch["edge_count"] == 1
+           and watch["edges"] == [[edge, True]] and switch["present"] is True
+           and trace[i-2]["time"] <= edge <= write["time"]
+           and 0 <= write["time"]-trace[i-1]["time"] <= _STAGE6_MAX_POLL_AGE
+           and 0 <= write["time"]-edge <= _STAGE6_MAX_POLL_AGE
+           and base["inlets"] == 15 and base["buffer"] in (0, 2)
+           and start["raw"] == "00" and prepare["raw"] == ""
+           and reply["valid"] is True and reply["raw"] == "")
+    tail = trace[i+3:]
+    times = [_number(r["time"]) for r in [*trace[2:i], write, reply, *tail]]
+    _check(all(0 < b-a <= MAX_SAMPLE_GAP for a, b in zip(times, times[1:]))
+           and times[-1]-edge <= SETTLING.max_arrival_seconds
+           and all(e["value"] == 4 for e in tail[1::3]) and all(e["value"] == 1 for e in tail[2::3]))
+    polls = [_sample(e) for e in trace[3:i]]
+    after = [_sample(e) for e in tail[::3]]
+    end = after[-1]
+    pre = polls[-1] if trace[i-1]["time"] <= edge else polls[-2]
+    post = [pre, polls[-1], *after]
+    low, reverse = pre, 0.
+    for position in post:
+        low = min(low, position)
+        reverse = max(reverse, position-low)
+    _check(max(post)-low == _number(report["wheel_span_mm"]) < SETTLING.max_travel_mm
+           and pre-low == _number(report["max_forward_mm_from_last_pre_edge_sample"])
+           and reverse == _number(report["max_reverse_excursion_mm"]))
+    _check(base["wheel"] > polls[0] and all(a > b for a, b in zip(polls, polls[1:]))
+           and base["wheel"] - min(polls+after) <= MAX_FEED_MM
+           and abs(base["wheel"]-c["windows"]["initial"]["wheel"]) <= STOPPED_SPAN_MM)
+    _check(0 < _number(base["wheel"])-end == _number(report["forward_mm"]) <= MAX_FEED_MM
+           and abs(base["wheel"]-c["windows"]["parked"]["wheel"]) <= STOPPED_SPAN_MM
+           and 0 < pre-min(after) < SETTLING.max_travel_mm and report["stage6_completed"] is True
+           and report["parked"] == [188., 303.5, 40.] and report["pc14"] == "present"
+           and report["hub_mask"] == "0x04" and report["buffer_state"] == 1 and report["wheel"] == end
+           and _number(report["wheel_settled_seconds"]) >= QUIET_SECONDS
+           and 0 <= _number(report["settled_span_mm"]) <= STOPPED_SPAN_MM)
+    t = tail[-3]["time"]
+    first = max(j for j, e in enumerate(tail[::3]) if t-e["time"] >= QUIET_SECONDS)
+    _check(max(after[first:])-min(after[first:]) <= STOPPED_SPAN_MM)
+    anchor = _number(c["grip_anchor"])
+    _check(abs(anchor-end) <= STOPPED_SPAN_MM and abs(anchor-c["windows"]["ARRIVAL"]["wheel"]) <= STOPPED_SPAN_MM)
+    return edge, anchor
+
+
+def validate(history):
+    """Check an archive offline. This never grants permission to move."""
+    try:
+        before, stop, exit_record = history["before"], history["stop"], history["exit"]
+        prior, trace = before["gates"], exit_record["trace"]
+        _check(before["state"]["toolhead"]["position"][3] == 0.
+               and before["state"]["stepper_enable"]["steppers"]["extruder"] is False
+               and before["state"]["mmu"]["filament"] == "Unloaded"
+               and before["state"]["mmu"]["cfs_sensor_levels"]["toolhead_runout_pin"] is False
+               and prior["ttg_map"] == [0, 1, 2, 3] and prior["gate_material"][2] == "PETG"
+               and prior["gate_temperature"][2] == 260 and prior["cfs_gates"]["hub_mask"] == 0
+               and prior["cfs_gates"]["inlet_mask"] == 15)
+        _held(stop["state"], 303.5)
+        _held(exit_record["state"], 285.)
+        load = stop["report"]["cfs_load"]
+        _check(abs(load["cycle"]["windows"]["initial"]["wheel"]-prior["cfs_gates"]["wheel"]) <= STOPPED_SPAN_MM)
+        _check(0 < _number(stop["state"]["extruder"]["temperature"]) < 258.
+               and trace["mmu"]["reason_for_pause"] in ("CFS wheel changed during gear capture",
+                                                        "CFS wheel changed during compressed warmup")
+               and trace["mmu"]["cfs_load"] == load and trace["gcode_move"]["position"] == [188., 285., 40., 0.])
+        edge, anchor = _arrival(load, trace["cfs_pc14_watch"])
+        last = load["trace"][-1]["time"]
+        wheels = []
+        _check(len(history["checks"]) == 2)
+        for check in history["checks"]:
+            _held(check["state"], 303.5)
+            _check(check["pc14"]["cfs_pc14_watch"] == trace["cfs_pc14_watch"])
+            rows = check["readings"]
+            _check(rows[0][0] > last and rows[-1][0]-rows[0][0] >= QUIET_SECONDS
+                   and all(0 < b[0]-a[0] <= MAX_SAMPLE_GAP for a, b in zip(rows, rows[1:]))
+                   and all(row[1:4] == [4, 15, 1] for row in rows))
+            last = rows[-1][0]
+            wheels.extend(_number(row[4]) for row in rows)
+        cold = history["cold"]
+        _check(cold["hub_mask"] == 4 and cold["inlet_mask"] == 15 and cold["buffer"] == 1
+               and _number(cold["captured_at"]) > last)
+        wheels.append(_number(cold["wheel"]))
+        _check(max(wheels)-min(wheels) <= STOPPED_SPAN_MM
+               and 0 <= min(wheels)-anchor <= max(wheels)-anchor <= WARMUP_SPAN_MM)
+        return edge, anchor, wheels[-1]
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, IndexError) as exc:
+        raise CfsError("Malformed slot 3 warmup record") from exc
+
+
+def incident_path(directory, edge):
+    # Identify the original physical edge, independent of filenames or a
+    # later Klippy restart. The marker is never cleared by a gate check.
+    return directory / ("used-" + sha256(float(edge).hex().encode()).hexdigest())
+
+
+def identity_tag(identity):
+    return sha256(b".".join(s.hex().encode() for s in identity)).hexdigest()
+
+
+def neutral_reference(checks, cold, current):
+    """Independently qualify a cold neutral start. No grip is inferred."""
+    try:
+        _check(isinstance(checks, list) and len(checks) == 2)
+        last, wheels = _number(cold["captured_at"]), []
+        for check in checks:
+            rows, state = check["readings"], check["state"]
+            sensor, mmu = check["pc14"]["cfs_pc14_watch"], state["mmu"]
+            _check(sensor["available"] is True and sensor["level"] is True
+                   and sensor["edge_count"] == 0 and sensor["edges"] == []
+                   and mmu["motion_locked"] is True and mmu["filament"] == "Unknown"
+                   and mmu["operation"] is None and mmu["cfs_serial_open"] is False
+                   and mmu["cfs_sensor_levels"]["toolhead_runout_pin"] is True
+                   and mmu["cfs_sensor_levels"]["cutter_pin"] is False
+                   and state["toolhead"]["print_time"] == 0 and state["toolhead"]["position"][3] == 0
+                   and state["stepper_enable"]["steppers"]["extruder"] is False
+                   and 0 < _number(state["extruder"]["temperature"]) < 50.
+                   and state["extruder"]["target"] == state["heater_bed"]["target"] == 0)
+            _check(last < rows[0][0] and rows[-1][0]-rows[0][0] >= 3*QUIET_SECONDS
+                   and all(0 < b[0]-a[0] <= MAX_SAMPLE_GAP for a, b in zip(rows, rows[1:]))
+                   and all(row[1:4] == [4, 15, 0] for row in rows))
+            last = rows[-1][0]
+            wheels.extend(_number(row[4]) for row in rows)
+        # Between disconnected observations we only know the endpoints.
+        # Reject advance and larger changes than the IDLE spring-back cap.
+        # Every measured window and subsequent live check stays at 0.003.
+        _check(0 < current-last <= 1800. and max(wheels)-min(wheels) <= STOPPED_SPAN_MM
+               and 0 <= min(wheels)-cold["wheel"] <= max(wheels)-cold["wheel"] <= .25)
+        return wheels[-1]
+    except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError) as exc:
+        raise CfsError("Malformed slot 3 neutral checks") from exc
+
+
+def consume(host, reading, *, neutral):
+    """Only the local supervisor can provision the private startup receipt."""
+    directory = Path.home() / ".cfs-happy-hare"
+    path = directory / "warmup.json"
+    try:
+        _check(not directory.is_symlink() and directory.is_dir())
+        for item in (directory, path):
+            meta = item.lstat()
+            _check(meta.st_uid == os.getuid() and not meta.st_mode & 0o077)
+        _check(stat.S_ISREG(meta.st_mode) and meta.st_size <= 262144)
+        data = json.loads(path.read_bytes())
+        edge, anchor, cold = validate(data["history"])
+        current = _number(reading["captured_at"])
+        _check(data["pid"] == os.getpid() and data["checked"] == current
+               and data["identity"] == identity_tag(host.hardware.expected_identity)
+               and data["history"]["cold"]["captured_at"] < current
+               and 0 < current-edge <= 7200. and 0 <= host.reactor.monotonic()-current <= 60.)
+        if neutral:
+            _check(data["operator"] == "SLOT3_PETG_NEUTRAL_QUIET" and reading["buffer"] == 0)
+            reference = neutral_reference(data["neutral"], data["history"]["cold"], current)
+            _check(abs(reading["wheel"]-reference) <= STOPPED_SPAN_MM)
+        else:
+            _check("neutral" not in data and reading["buffer"] == 1
+                   and abs(reading["wheel"]-cold) <= STOPPED_SPAN_MM
+                   and -STOPPED_SPAN_MM <= reading["wheel"]-anchor <= WARMUP_SPAN_MM)
+            reference = anchor
+        fd = os.open(incident_path(directory, edge), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return data["history"]["stop"]["report"]["cfs_load"]["arrival"], anchor, reference
+    except (OSError, AttributeError, ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
+        raise CfsError("Missing, invalid or already spent local slot 3 warmup receipt") from exc

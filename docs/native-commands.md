@@ -126,6 +126,77 @@ and leaves ordinary motion locked. Inspect take-up, the empty shared path
 and drive stop before using **Verify empty**. Never restart to repeat an
 interrupted cutter stroke, START or FINISH.
 
+### Supervised recovery of a stopped warmup
+
+This narrow recovery applies to a recorded **slot 3 PETG load stopped
+before the first extruder step** on the tested K1 layout. A screen showing
+three triggered switches is insufficient. Leave filament in place and
+keep normal Load locked. Never send a second feed to an occupied inlet.
+
+* The local supervisor checks the original empty preflight, raw stage 5
+  encoder replies, one recorded arrival edge, stage 6 reply, settling,
+  unchanged E and disabled extruder at the stop and exit, two stationary
+  checks and a later cold check. Missing evidence rules out this route.
+* With the operator at both stops, confirm a clear plate, nozzle, bucket
+  and travel path, seated tube, compressed buffer, quiet drive and free
+  spool. The separate neutral procedure below requires a free neutral
+  buffer instead. Home cold from outside the service area. Recheck the
+  pinned box and continuous PC14 presence. Stop if the buffer or route
+  changes during homing.
+* The supervisor must provision a private, owner-only
+  `~/.cfs-happy-hare/warmup.json` for this Klippy process. The receipt
+  binds the validated history to the pinned identity and exact post-home
+  gate check. It expires with that check after 60 seconds or two hours
+  after the original arrival, whichever comes first. For a compressed
+  start only, use `MMU_LOAD RECOVERY_GATE=2 CONFIRM=ARRIVED_AT_CUTOFF`.
+  The installer and ordinary UI actions do not issue receipts. A
+  durable marker spends the arrival before any transport or movement.
+  Preserve it across restarts, including after cancellation or a timeout.
+* The command rechecks IDLE, wheel, hub, inlets and compression before
+  and after bucket entry at Z ≥ 40 mm. It uses only the guarded grip
+  and purge path. There are no feed stages, cutter strokes or retracts.
+  PRINT still drives **powered buffer refills**. The existing limits of
+  150 mm total extrusion including grip and six refills remain in force.
+  Verify the nozzle output, hopper return and quiet drive in person.
+
+The compressed slot 3 PETG warmup uses a 0.003 mm limit over **every**
+overlapping second, including the bracketing sample. A gap over 0.35 s,
+forward motion over 0.003 mm from the peak, or total span above 0.010 mm
+aborts the operation. The latter is an experimental ceiling for slow
+backward relaxation. The recorded cold endpoint was about 0.008 mm back
+from the original warmup anchor. The exact earlier trip sample was not
+recorded. Continuation also checks against that original anchor. The
+last quiet second carries into the strict grip check. Cold checks, grip,
+neutral starts, nozzle reheat and other profiles keep their previous
+limits. An encoder window alone cannot confirm that a motor stopped.
+
+#### If compression was already lost while cold
+
+A change to neutral invalidates the compressed continuation. Do not use
+the new wheel position as if the earlier ramp had stayed still. The
+separate supervised neutral test requires the original evidence, visual
+confirmation of the orange PETG path, seated tube, free neutral buffer
+and quiet drive, plus two independent pinned IDLE observations of at
+least three seconds each. Record these with E untouched and disabled,
+heaters off, the same slot at the hub and no recorded PC14 transitions.
+Both windows together must fit the original 0.003 mm band. The last
+window expires after 30 minutes. Reject any net forward displacement
+or more than 0.25 mm backward between the earlier cold endpoint and
+these new readings. This experimental screen borrows the IDLE spring-back
+cap. The endpoints cannot explain motion between checks.
+
+Only the matching neutral receipt allows
+`MMU_LOAD RECOVERY_GATE=2 CONFIRM=NEUTRAL_AT_CUTOFF`. Both options spend
+the **same** original arrival. There is no automatic fallback. A fresh
+gate check and the in-command IDLE windows must agree with the neutral
+reference. The 0.003 mm wheel limit applies throughout neutral heating
+and grip. Require 15 seconds at 258–262 °C before drawing in 1 mm steps
+at 1 mm/s, at most 26 mm. Only sustained tension after the draw permits
+PRINT. Hold E still for the initial 24–28 mm refill into compression.
+Count it against the same six-refill budget. The recorded load and
+neutral windows passed offline replay. Physical completion of this
+continuation remains unverified.
+
 ## Everyday controls
 
 Use the native MMU controls. The examples assume the identity tool map.

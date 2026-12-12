@@ -35,6 +35,10 @@ PROFILE = WireProfile(REPLY_TIMEOUT, 6., (0, 0, 0, 0, 0))
 MAX_FEED_MM = 1043.
 SETTLING = SettlingLimits(STOPPED_SPAN_MM, 2.5, 24.1, rebound_seconds=1.5)
 PETG_TARGET = 260.
+# A later, stationary observation on the compressed slot 3 path was
+# +0.0079 mm from the original grip anchor. That endpoint does not identify
+# the trip sample. This is a supervised test ceiling, never a stop threshold.
+WARMUP_SPAN_MM = .010
 # Largest neutral draw span in the three completed windows in
 # k1_max_prime_observations.json was 0.015770 mm. This applies only
 # during the attended draw, never to a stationary encoder window.
@@ -74,6 +78,36 @@ class _Arrival(_EncoderArrivalUnit):
         return arrived
 
 
+class _WarmupWindow:
+    """Enforce every overlapping quiet second as well as the full ramp."""
+
+    def __init__(self, original=None):
+        self.samples = deque()
+        self.original = original
+
+    def check(self, point):
+        now, wheel = point["t"], point["wheel"]
+        if self.samples:
+            gap = now - self.samples[-1][0]
+            point["gap_seconds"] = gap
+            if not 0 < gap <= MAX_SAMPLE_GAP:
+                raise CfsError("Gap in the compressed warmup wheel readings")
+        self.samples.append((now, wheel))
+        # Keep the older bracketing sample. Dropping it could admit a
+        # step between two disjoint one-second windows.
+        while len(self.samples) > 1 and now - self.samples[1][0] >= QUIET_SECONDS:
+            self.samples.popleft()
+        positions = [position for _, position in self.samples]
+        self.low, self.high = min(positions), max(positions)
+        point.update(window_span_mm=self.high-self.low, window_seconds=now-self.samples[0][0],
+                     advance_mm=point["high"]-wheel)
+        if (point["window_span_mm"] > STOPPED_SPAN_MM
+                or point["advance_mm"] > STOPPED_SPAN_MM
+                or (self.original is not None and wheel-self.original > WARMUP_SPAN_MM)
+                or point["span_mm"] > WARMUP_SPAN_MM):
+            raise CfsError("CFS wheel changed during compressed warmup")
+
+
 class AttendedLoad:
     """The slot 3 permits and the shared, single-gate load stages."""
 
@@ -82,6 +116,7 @@ class AttendedLoad:
     material = "PETG"
     heat_target = PETG_TARGET
     heat_ceiling = 270.
+    compressed_warmup = False
     tool = 2
     gate = 2
     expected_inlets = 15
@@ -96,6 +131,7 @@ class AttendedLoad:
         self.grip_samples = []
         self.capture = {}
         self.capture_samples = deque(maxlen=32)
+        self._warming = None
         self.nozzle = {}
         self.previous_e = 0
         self.start_buffer = None
@@ -393,7 +429,10 @@ class AttendedLoad:
             # cannot establish either the peak or the direction of a pulse.
             point = dict(t=sampled, e=grip_e, wheel=wheel, low=self.low, high=self.high)
             self.grip_samples.append(point)
-        if self.high - self.low > STOPPED_SPAN_MM:
+        if capture and self._warming is not None:
+            self._warming.check(self.capture_samples[-1])
+        if (self.high - self.low > STOPPED_SPAN_MM
+                and not (capture and self._warming is not None and self.capture["phase"] == "warmup")):
             raise CfsError("CFS wheel changed during gear capture")
         state = driver.buffer_state()
         if capture:
@@ -500,6 +539,11 @@ class AttendedLoad:
         self.capture = dict(kind="nozzle" if nozzle is not None else "neutral_grip" if neutral_grip else "grip",
                             phase="preheat", anchor=self.low, limit_mm=STOPPED_SPAN_MM, sample_count=0,
                             prior_e_mm=prior, attempted_mm=0, completed_mm=0)
+        self._warming = None
+        if (self.compressed_warmup and nozzle is None and not neutral_grip
+                and not self.grip and not prior and not self.previous_e):
+            self._warming = _WarmupWindow(self.cycle.get("original_anchor"))
+            self.capture["warmup_limit_mm"] = WARMUP_SPAN_MM
         heater = self.head.get_extruder().get_heater()
         for _ in range(6):
             if neutral_grip:
@@ -536,11 +580,22 @@ class AttendedLoad:
                     break
                 if now >= heating_deadline:
                     raise CfsError(f"{self.material} temperature did not stabilize")
-                self.clock.sleep(.25)
+                self.clock.sleep(.2 if self._warming is not None else .25)
 
             if nozzle is not None:
                 self.capture["phase"] = "prime"
                 return prime(self, driver, nozzle, adapter, heater, deadline)
+            if self._warming is not None:
+                point = self.capture_samples[-1]
+                if point["window_seconds"] < QUIET_SECONDS:
+                    raise CfsError("Missing quiet window before gear capture")
+                self.cycle["warmup"] = dict(anchor=self.capture["anchor"], wheel=point["wheel"],
+                                            span_mm=point["span_mm"], window_span_mm=point["window_span_mm"],
+                                            window_seconds=point["window_seconds"])
+                # Carry a full quiet window into grip. No more drift allowance
+                # and no re-anchoring between steps or during nozzle reheat.
+                self.low, self.high = self._warming.low, self._warming.high
+                self._warming = None
             self.capture["phase"] = "grip"
             if neutral_grip:
                 return self._neutral_grip(driver, adapter, heater, deadline)

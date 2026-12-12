@@ -38,6 +38,8 @@ from test_arrival_recovery import arrival_record
 from test_gate_snapshot import GatePort, REQUESTS as GATE_REQUESTS
 from test_mmu_cycle import history
 from test_partial_grip import draw_record, partial_grip_record
+from test_warmup_recovery import history as warmup_history
+from klippy.extras.cfs_happy_hare import warmup_recovery
 from pinned_print import PrintCases
 from test_read_first import Clock, Endpoint, REPLIES, TX, UID, VERSION
 
@@ -1326,6 +1328,294 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
         self.assertEqual(self.heat, [])
         self.assertTrue(self.status()["cfs_faulted"])
         self.clean()
+
+    def held_arrival(self, home, *, receipt=True):
+        self.setup_printer(gates="2", mapping=(0, 1, 2, 3))
+        self.p.clock.time = 110.
+        self.box.connected_mask, self.box.inlet_mask, self.box.buffer_state = 4, 15, 1
+        self.pos[3] = 0.
+        self.saved_e = self.coords._get_gcode_position()[3]
+        self.stepper = {"extruder": False}
+        self.p.objects["stepper_enable"] = SimpleNamespace(get_status=lambda now: dict(steppers=self.stepper))
+        # A real legacy PC14 watcher starts high with no edge since startup.
+        sensor = self.p.mmu.cfs_inputs["toolhead_runout_pin"]
+        sensor.level = True
+        sensor._edges.clear()
+        sensor._count = 0
+        self.recovery = "MMU_LOAD RECOVERY_GATE=2 CONFIRM=ARRIVED_AT_CUTOFF"
+        self.run_code("MMU_CHECK_GATES")
+        directory = Path(home)/".cfs-happy-hare"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        self.receipt = directory/"warmup.json"
+        self.payload = dict(pid=os.getpid(), checked=self.status()["cfs_gates"]["captured_at"],
+                            identity=warmup_recovery.identity_tag((UID, VERSION)), history=warmup_history())
+        if receipt:
+            self.receipt.write_text(json.dumps(self.payload))
+            self.receipt.chmod(0o600)
+        self.marker = warmup_recovery.incident_path(directory, 10.)
+
+    def held_neutral(self, home):
+        self.held_arrival(home)
+        self.box.wheel_position = -129.844
+        self.box.buffer_state = 0
+        self.run_code("MMU_CHECK_GATES")
+        self.payload.update(checked=self.status()["cfs_gates"]["captured_at"],
+                            operator="SLOT3_PETG_NEUTRAL_QUIET", neutral=[])
+        for t in (70., 90.):
+            check = json.loads(json.dumps(self.payload["history"]["checks"][0]))
+            check["pc14"]["cfs_pc14_watch"].update(edge_count=0, edges=[])
+            check["state"]["mmu"].update(cfs_faulted=False, print_state="ready")
+            check["state"]["toolhead"].update(print_time=0, position=[0.]*4)
+            check["state"]["extruder"].update(temperature=30.)
+            check["readings"] = [[t+i*.2, 4, 15, 0, -129.844] for i in range(17)]
+            self.payload["neutral"].append(check)
+        self.receipt.write_text(json.dumps(self.payload))
+        self.recovery = self.recovery.replace("ARRIVED_AT_CUTOFF", "NEUTRAL_AT_CUTOFF")
+
+    def test_native_warmup_neutral_requires_grip_then_counted_refill(self):
+        with TemporaryDirectory() as home, patch.object(warmup_recovery.Path, "home", return_value=Path(home)):
+            self.held_neutral(home)
+            self.rejected(self.recovery.replace("NEUTRAL", "ARRIVED"), "MMU_LOAD TOOL=2", "T2")
+            move = self.p.objects["toolhead"].manual_move
+            respond = self.port.respond
+
+            def tension(target, speed):
+                move(target, speed)
+                if not self.box.print_enabled and self.pos[3] == 22.:
+                    self.box.buffer_state = 2
+
+            def refill(frame):
+                reply = respond(frame)
+                if frame.function == Command.BOX_MODE and self.box.print_enabled:
+                    self.assertEqual(self.pos[3], 22.)
+                    self.assertTrue(self.status()["cfs_load"]["grip"]["neutral_to_tension"])
+                    self.start_wheel -= 26.
+                    self.box.wheel_position = self.start_wheel
+                    self.box.buffer_state = 1
+                return reply
+
+            self.p.objects["toolhead"].manual_move = tension
+            self.port.respond = refill
+            self.run_code(self.recovery)
+            self.clean()
+            s = self.status()
+            self.assertEqual((s["filament"], s["tool"], s["gate"]), ("Loaded", 2, 2))
+            self.assertEqual(self.pos, [188., 285., 40., 150.])
+            self.assertEqual(self.writes, [(4, 4, 0), (4, 0, 1)])
+            self.assertEqual(self.heat, [260, 0, 260, 0])
+            self.assertTrue(self.marker.exists())
+            self.assertEqual(s["cfs_load"]["nozzle"]["refills"][0]["e"], 0)
+            self.assertNotIn("warmup", s["cfs_load"]["cycle"])
+            self.held_arrival(home)
+            self.rejected(self.recovery)
+
+    def test_native_warmup_neutral_no_tension_never_starts_print(self):
+        with TemporaryDirectory() as home, patch.object(warmup_recovery.Path, "home", return_value=Path(home)):
+            self.held_neutral(home)
+            self.rejected(self.recovery, self.recovery)
+            self.assertTrue(self.status()["cfs_faulted"])
+            self.assertEqual(self.pos[3], 26.)
+            self.assertEqual(self.writes, [])
+            self.clean()
+
+    def test_native_warmup_neutral_rejects_unverified_change(self):
+        for fault in ("missing", "short", "gap", "changed", "advance", "reverse", "edge", "operator",
+                      "hot", "drive", "expired", "level", "inlet", "wheel", "early"):
+            with self.subTest(fault=fault), TemporaryDirectory() as home, patch.object(
+                    warmup_recovery.Path, "home", return_value=Path(home)):
+                self.held_neutral(home)
+                first, last = self.payload["neutral"]
+                if fault == "missing":
+                    self.payload["neutral"].pop()
+                if fault == "short":
+                    first["readings"].pop()
+                    first["readings"].pop()
+                if fault == "gap":
+                    first["readings"].pop(5)
+                if fault == "changed":
+                    first["readings"][0][4] -= .004
+                if fault in ("advance", "reverse"):
+                    for w in (first, last):
+                        for r in w["readings"]:
+                            r[4] = -130.01 if fault == "advance" else -129.74
+                    self.box.wheel_position = r[4]
+                    self.run_code("MMU_CHECK_GATES")
+                    self.payload["checked"] = self.status()["cfs_gates"]["captured_at"]
+                if fault == "edge":
+                    last["pc14"]["cfs_pc14_watch"]["edge_count"] = 2
+                if fault == "operator":
+                    self.payload["operator"] = "unknown"
+                if fault == "hot":
+                    last["state"]["extruder"]["target"] = 260.
+                if fault == "drive":
+                    first["state"]["stepper_enable"]["steppers"]["extruder"] = True
+                if fault == "expired":
+                    self.p.clock.time += 1801.
+                    self.run_code("MMU_CHECK_GATES")
+                    self.payload["checked"] = self.status()["cfs_gates"]["captured_at"]
+                if fault == "level":
+                    last["readings"][1][3] = 1
+                if fault == "inlet":
+                    first["readings"][2][2] = 7
+                if fault == "wheel":
+                    self.box.wheel_position += .004
+                if fault == "early":
+                    self.box.buffer_state = 2
+                self.receipt.write_text(json.dumps(self.payload))
+                self.rejected(self.recovery)
+                self.assertFalse(self.moves or self.heat or self.writes)
+                self.assertEqual(self.marker.exists(), fault in ("wheel", "early"))
+
+    def _warmup_drift(self, total):
+        # Force a slow ramp while the compressed path is in IDLE. Hold
+        # the resulting wheel position across grip and leave PRINT alone.
+        original = self.port.respond
+        sample = 0
+        def drift(frame):
+            nonlocal sample
+            if (self.hot["target"] and frame.function == Command.MEASURING_WHEEL
+                    and self.p.mmu.native.current.cycle["stage"] == "grip" and sample < 50):
+                sample += 1
+                self.box.wheel_position += total / 50
+                self.hot["temperature"] = 120. if sample < 50 else 260.
+            return original(frame)
+        self.port.respond = drift
+
+    def test_native_warmup_qualifies_only_compressed_slot3_petg(self):
+        for gate in (0, 2):
+            with self.subTest(gate=gate):
+                self.setup_printer()
+                self.empty()
+                self._warmup_drift(.008)
+                if gate == 2:
+                    self.run_code("MMU_LOAD TOOL=0")
+                    s = self.status()
+                    self.assertEqual(s["filament"], "Loaded")
+                    # The two endpoints are float32 on the wire (one ULP at
+                    # this fixture's wheel position is about 0.000122 mm).
+                    self.assertAlmostEqual(s["cfs_load"]["cycle"]["warmup"]["span_mm"], .008, delta=.000123)
+                    self.assertLessEqual(s["cfs_load"]["grip"]["wheel_span"], .003)
+                else:
+                    self.rejected("MMU_LOAD TOOL=1")
+                    self.assertEqual(self.pos[3], 66.5)
+                    self.assertTrue(self.status()["cfs_faulted"])
+                self.clean()
+
+    def test_native_warmup_recovery_preserves_original_drift_cap(self):
+        with TemporaryDirectory() as home, patch.object(warmup_recovery.Path, "home", return_value=Path(home)):
+            self.held_arrival(home)
+            self._warmup_drift(.006)
+            self.rejected(self.recovery)
+            self.assertTrue(self.marker.exists() and self.status()["cfs_faulted"])
+            self.assertFalse(self.writes)
+            self.assertEqual(self.pos[3], 0.)
+            self.assertLess(self.status()["cfs_load"]["capture_samples"][-1]["span_mm"], .006)
+            self.clean()
+
+    def test_native_warmup_recovery_no_feed_and_durable_one_use(self):
+        with TemporaryDirectory() as home, patch.object(warmup_recovery.Path, "home", return_value=Path(home)):
+            self.held_arrival(home)
+            self.rejected("T2", "MMU_LOAD", "MMU_LOAD TOOL=2", "MMU_RECOVER LOADED=1",
+                          self.recovery.replace("=2", "=1"), self.recovery.replace("ARRIVED", "GRIPPED"),
+                          self.recovery+" TOOL=2", self.recovery+" RECOVERY_GATE=2", self.recovery+" SKIP_PURGE=1")
+            self.assertFalse(self.marker.exists() or self.heat or self.moves or self.writes)
+            original = self.port.respond
+            def observed(frame):
+                self.assertTrue(self.marker.is_file())
+                if frame.function == Command.BOX_MODE and not self.box.print_enabled:
+                    self.assertEqual(self.pos[3], 1.)
+                    self.assertTrue(self.status()["cfs_load"]["grip"]["neutral"])
+                return original(frame)
+            self.port.respond = observed
+            self.run_code(self.recovery)
+            self.clean()
+            s = self.status()
+            self.assertEqual((s["filament"], s["tool"], s["cfs_confirmed_gate"]), ("Loaded", 2, 2))
+            self.assertEqual((s["cfs_counts"]["loads"], s["cfs_counts"]["unloads"]), (1, 0))
+            self.assertEqual(self.writes, [(4, 4, 0), (4, 0, 1)])
+            self.assertEqual(self.pos, [188., 285., 40., 150.])
+            self.assertEqual(self.heat, [260, 0, 260, 0])
+            self.assertNotIn("Cutting Tip", self.actions)
+            self.assertEqual(s["cfs_load"]["trace"], [])
+            self.assertTrue(s["cfs_load"]["nozzle"]["idle_verified"])
+            self.rejected(self.recovery)
+            self.held_arrival(home)
+            self.rejected(self.recovery)
+            self.assertFalse(self.writes or self.heat or self.moves)
+
+    def test_native_warmup_recovery_invalid_approval_never_moves(self):
+        for fault in ("missing", "wrong_pid", "mismatch", "stale", "identity", "permission", "pc14",
+                      "prior_e", "hot", "changed_e", "extruder", "other_gate", "neutral", "unhomed"):
+            with self.subTest(fault=fault), TemporaryDirectory() as home, patch.object(
+                    warmup_recovery.Path, "home", return_value=Path(home)):
+                self.held_arrival(home, receipt=fault != "missing")
+                if fault == "wrong_pid":
+                    self.payload["pid"] += 1
+                elif fault == "mismatch":
+                    self.payload["checked"] -= .1
+                elif fault == "stale":
+                    self.p.clock.time += 61.
+                elif fault == "identity":
+                    self.payload["identity"] = "wrong"
+                elif fault == "permission":
+                    self.receipt.chmod(0o644)
+                elif fault == "pc14":
+                    self.pc14(False)
+                    self.pc14(True)
+                    self.run_code("MMU_CHECK_GATES")
+                    self.payload["checked"] = self.status()["cfs_gates"]["captured_at"]
+                elif fault == "prior_e":
+                    self.payload["history"]["stop"]["state"]["toolhead"]["position"][3] = 1.
+                elif fault == "hot":
+                    self.hot["temperature"] = 80.
+                elif fault == "changed_e":
+                    self.pos[3] = 1.
+                elif fault == "extruder":
+                    self.stepper["extruder"] = True
+                elif fault == "other_gate":
+                    self.p.mmu.gate_maps.ttg_map = [2, 1, 0, 3]
+                elif fault == "neutral":
+                    self.box.buffer_state = 0
+                    self.run_code("MMU_CHECK_GATES")
+                    self.payload["checked"] = self.status()["cfs_gates"]["captured_at"]
+                elif fault == "unhomed":
+                    self.geometry["homed_axes"] = ""
+                if fault != "missing":
+                    self.receipt.write_text(json.dumps(self.payload))
+                self.rejected(self.recovery)
+                self.assertFalse(self.writes or self.moves or self.heat or self.marker.exists())
+                self.assertTrue(self.status()["motion_locked"])
+
+    def test_native_warmup_recovery_spent_on_failure(self):
+        for fault in ("route", "buffer", "inlet", "wheel", "mode_on_heat", "no_grip", "edge_on_z"):
+            with self.subTest(fault=fault), TemporaryDirectory() as home, patch.object(
+                    warmup_recovery.Path, "home", return_value=Path(home)):
+                self.held_arrival(home)
+                self.fault = fault
+                if fault == "route":
+                    self.box.connected_mask = 8
+                elif fault == "buffer":
+                    self.box.buffer_state = 0
+                elif fault == "inlet":
+                    self.box.inlet_mask = 4
+                elif fault == "wheel":
+                    self.box.wheel_position -= .005
+                elif fault == "edge_on_z":
+                    original = self.p.objects["toolhead"].manual_move
+                    def bounce(*args):
+                        self.pc14(False)
+                        original(*args)
+                    self.p.objects["toolhead"].manual_move = bounce
+                self.rejected(self.recovery, self.recovery, "MMU_LOAD TOOL=2", "RESUME")
+                self.assertTrue(self.marker.exists())
+                self.assertEqual(self.pos[3], 5. if fault == "no_grip" else 0.)
+                self.assertFalse(self.writes)
+                self.assertTrue(self.status()["cfs_faulted"])
+                self.assertEqual(self.status()["filament"], "Unknown")
+                self.clean()
+                self.held_arrival(home)
+                self.rejected(self.recovery)
+                self.assertFalse(self.moves or self.writes or self.heat)
 
     def startup_grip(self):
         self.setup_printer(profiles=self.profiles, gates="2", mapping=(0, 1, 2, 3))

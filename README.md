@@ -35,7 +35,7 @@ Start with identity discovery. After pinning the box and qualifying your setup, 
 
 | Capability | Validation |
 | --- | --- |
-| [Normal manual Happy Hare commands](docs/native-commands.md) | Opt-in K1 mode for explicitly enabled gates with material profiles. Supervised slot 3 unload succeeded. Reload paused at arrival. Cross-gate changes are tested offline. |
+| [Normal manual Happy Hare commands](docs/native-commands.md) | Opt-in K1 mode for explicitly enabled gates with material profiles. Supervised slot 3 unload succeeded. A later load reached the toolhead and stopped during warmup. The [no-feed warmup continuation](docs/native-commands.md#supervised-recovery-of-a-stopped-warmup) and cross-gate changes are tested offline. |
 | [FlowGuard and stock bang-bang refills](docs/flowguard.md) | Purge replay and continuous monitoring through the real Kalico virtual SD worker passed offline. Bounded single-tool prints still need a supervised hardware trial. |
 | Identity and status reads | Verified on Johnny, the K1 Max test printer. `CFS_READ` closes the port after one diagnostic. |
 | [Fluidd MMU panel](docs/fluidd.md) | Johnny verified a live Check Gate, gate 2 selection and a saved PETG profile. These controls leave the heaters and drives off. |

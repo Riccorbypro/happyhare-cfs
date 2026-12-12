@@ -1,0 +1,156 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""A synthetic native load that stopped during compressed warmup before E."""
+
+from copy import deepcopy
+import json
+import struct
+import unittest
+
+from klippy.extras.cfs_happy_hare.protocol import CfsError
+from klippy.extras.cfs_happy_hare.warmup_recovery import validate
+
+
+def _sample(event, when, position):
+    raw = struct.pack(">f", position)
+    return dict(event=event, time=when, raw=raw.hex(), position_mm=struct.unpack(">f", raw)[0])
+
+
+def history():
+    """Return an independent, JSON-compatible archive with an in-flight last poll."""
+    edge, base = 10., 910.
+    trace = [dict(event="baseline", time=2., wheel=base, buffer=2, inlets=15),
+             dict(event="start_reply", time=5.9, raw="00"),
+             dict(event="prepare_reply", time=6., raw="")]
+    trace.extend(_sample("stage5_reply", 6.03 + .04*i, 377. - 5*i) for i in range(101))
+    trace.extend([dict(event="pc14_edge", time=edge, present=True),
+                  dict(event="stage6_write", time=edge+.031),
+                  dict(event="stage6_reply", time=edge+.09, raw="", valid=True)])
+    for i in range(12):
+        now = edge + .16 + i*.11
+        trace.extend([_sample("wheel_reply", now, -127. if not i else -130.005),
+                      dict(event="hub_mask", time=now+.01, value=4),
+                      dict(event="buffer_state", time=now+.02, value=1)])
+    anchor = trace[-3]["position_mm"]
+    windows = {key: dict(seconds=1.1, span_mm=0., wheel=value)
+               for key, value in (("initial", base), ("parked", base), ("ARRIVAL", anchor))}
+    cycle = dict(operation="load", stage="grip", source_gate=None, target_gate=2,
+                 cleared=True, commands=[], windows=windows, finish_wheel=base,
+                 grip_anchor=anchor, hub_idle_confirmed=False)
+    arrival = dict(stage6_completed=True, pc14="present", hub_mask="0x04", buffer_state=1,
+                   wheel=anchor, forward_mm=base-anchor, parked=[188., 303.5, 40.],
+                   wheel_settled_seconds=1.1, settled_span_mm=0., hub_idle_confirmed=False,
+                   stable_since_seconds_from_pc14=.27, max_reverse_excursion_mm=0.,
+                   max_forward_mm_from_last_pre_edge_sample=-118.-anchor, wheel_span_mm=-118.-anchor)
+    capture = dict(kind="grip", phase="warmup", anchor=anchor, prior_e_mm=0,
+                   attempted_mm=0, completed_mm=0)
+    load = dict(motion_attempted=True, cycle=cycle, trace=trace, arrival=arrival,
+                grip={}, nozzle={}, grip_samples=[], capture=capture, capture_samples=[])
+    watch = dict(available=True, level=True, edge_count=1, edges=[[edge, True]])
+
+    def state(y, temp, *, held=True):
+        mmu = dict(filament="Unknown" if held else "Unloaded", motion_locked=True,
+                   cfs_faulted=held, cfs_serial_open=False, operation=None,
+                   print_state="pause_locked" if held else "standby",
+                   cfs_sensor_levels=dict(toolhead_runout_pin=held, cutter_pin=False))
+        return dict(mmu=mmu, toolhead=dict(position=[188., y, 40., 0.]),
+                    stepper_enable=dict(steppers=dict(extruder=False)),
+                    heater_bed=dict(target=0.), extruder=dict(temperature=temp, target=0.))
+
+    gates = dict(ttg_map=[0, 1, 2, 3], gate_material=["", "", "PETG", ""],
+                 gate_temperature=[0, 0, 260, 0], cfs_gates=dict(hub_mask=0, inlet_mask=15, wheel=base))
+    checks = [dict(state=state(303.5, temp), pc14=dict(cfs_pc14_watch=deepcopy(watch)),
+                   readings=[[time+i*.2, 4, 15, 1, -130.] for i in range(7)])
+              for time, temp in ((30., 80.), (40., 60.))]
+    stopped = dict(reason_for_pause="CFS wheel changed during gear capture", cfs_load=deepcopy(load))
+    return dict(before=dict(state=state(285., 25., held=False), gates=gates),
+                stop=dict(state=state(303.5, 95.), report=dict(cfs_load=load)), checks=checks,
+                exit=dict(state=state(285., 40.), trace=dict(mmu=stopped, cfs_pc14_watch=watch,
+                          gcode_move=dict(position=[188., 285., 40., 0.]))),
+                cold=dict(hub_mask=4, inlet_mask=15, buffer=1, wheel=-130., captured_at=60.))
+
+
+class WarmupRecoveryTests(unittest.TestCase):
+    def test_persisted_archive_with_and_without_capture_counters(self):
+        data = json.loads(json.dumps(history(), allow_nan=False))
+        expected = (10., -130.0050048828125, -130.)
+        self.assertEqual(validate(data), expected)
+        data["exit"]["trace"]["mmu"]["reason_for_pause"] = "CFS wheel changed during compressed warmup"
+        self.assertEqual(validate(data), expected)
+        data["exit"]["trace"]["mmu"]["reason_for_pause"] = "CFS wheel changed during gear capture"
+        for report in (data["stop"]["report"], data["exit"]["trace"]["mmu"]):
+            del report["cfs_load"]["capture"]
+            del report["cfs_load"]["capture_samples"]
+        self.assertEqual(validate(data), expected)
+
+    def invalid(self, cases):
+        for path, value in cases:
+            with self.subTest(path=path, value=value):
+                data = history()
+                node = data
+                if path.startswith("load."):
+                    node = data["stop"]["report"]["cfs_load"]
+                *parts, field = path.removeprefix("load.").split(".")
+                for key in parts:
+                    node = node[int(key)] if isinstance(node, list) else node[key]
+                node[int(field) if isinstance(node, list) else field] = value
+                if path.startswith("load."):
+                    # Keep the independent snapshots consistent so mismatched
+                    # archives cannot mask a missing check within the load.
+                    data["exit"]["trace"]["mmu"]["cfs_load"] = deepcopy(data["stop"]["report"]["cfs_load"])
+                with self.assertRaises(CfsError):
+                    validate(data)
+
+    def test_only_the_original_unextruded_native_load_is_eligible(self):
+        self.invalid([
+            ("before.state.toolhead.position.3", 1.), ("before.state.mmu.filament", "Unknown"),
+            ("before.state.stepper_enable.steppers.extruder", True), ("before.gates.cfs_gates.wheel", 909.),
+            ("before.gates.ttg_map", [0, 2, 1, 3]), ("before.gates.gate_material.2", "PLA"),
+            ("before.gates.gate_temperature.2", 250), ("before.gates.cfs_gates.hub_mask", 4),
+            ("stop.state.extruder.temperature", 258.), ("stop.state.extruder.target", 260.),
+            ("stop.state.stepper_enable.steppers.extruder", True), ("stop.state.mmu.motion_locked", False),
+            ("exit.trace.mmu.reason_for_pause", "Other stop"), ("exit.trace.mmu.cfs_load", {}),
+            ("exit.trace.gcode_move.position.3", 1.), ("exit.state.toolhead.position.1", 303.5),
+            ("load.cycle.operation", "continue"), ("load.cycle.target_gate", 1), ("load.cycle.stage", "purge"),
+            ("load.cycle.commands", ["MMU_LOAD"]), ("load.grip", {"extruded_mm": 1}),
+            ("load.nozzle", {"commanded_mm": 0}), ("load.grip_samples", [{}]), ("load.capture.phase", "grip"),
+            ("load.capture.prior_e_mm", 1), ("load.capture.attempted_mm", 1), ("load.capture.completed_mm", 1)])
+
+    def test_missing_and_malformed_records_fail_closed(self):
+        for key in history():
+            data = history()
+            del data[key]
+            with self.subTest(missing=key), self.assertRaises(CfsError):
+                validate(data)
+        self.invalid([("load.capture", None), ("load.cycle.windows", []),
+                      ("load.trace.3.raw", "zzzzzzzz"), ("checks.1.readings", [[40.]]),
+                      ("checks.0.readings.0.4", True), ("cold.captured_at", "60")])
+
+    def test_trace_raw_bytes_and_settling_must_agree(self):
+        self.invalid([
+            ("load.trace", []), ("load.trace.0.inlets", 11), ("load.trace.1.raw", "01"),
+            ("load.trace.3.raw", "12345678"), ("load.trace.4.position_mm", float("nan")),
+            ("load.trace.4", _sample("stage5_reply", 6.07, 378.)), ("load.trace.4.time", 6.03),
+            ("load.trace.103.time", 9.), ("load.trace.104.present", False),
+            ("load.trace.105.event", "stage6_reply"), ("load.trace.106.valid", False),
+            ("load.trace.107.raw", "zzzzzzzz"), ("load.trace.108.value", 5),
+            ("load.trace.109.value", 2), ("load.trace.-3.raw", "00000000"),
+            ("load.trace.107", _sample("wheel_reply", 10.16, 123.)),
+            ("load.trace.110", _sample("wheel_reply", 10.27, -150.)),
+            ("load.trace.-6", _sample("wheel_reply", 11.26, -130.01)),
+            ("load.arrival.stage6_completed", False), ("load.arrival.forward_mm", 1.),
+            ("load.arrival.max_reverse_excursion_mm", .1), ("load.arrival.wheel_span_mm", 1.),
+            ("load.arrival.wheel_settled_seconds", .9), ("load.arrival.settled_span_mm", .004),
+            ("load.cycle.windows.initial.wheel", 910.01), ("load.cycle.windows.parked.wheel", 910.01),
+            ("load.cycle.grip_anchor", -130.), ("load.cycle.windows.ARRIVAL.seconds", .5),
+            ("exit.trace.cfs_pc14_watch.edges", [[10., False]])])
+
+    def test_later_checks_must_stay_locked_compressed_and_still(self):
+        self.invalid([
+            ("checks", []), ("checks.0.readings", []), ("checks.1.readings.0.0", 30.),
+            ("checks.0.readings.2.0", 31.), ("checks.0.readings.1.1", 0),
+            ("checks.0.readings.2.2", 11), ("checks.0.readings.3.3", 0),
+            ("checks.1.readings.3.4", -130.004), ("checks.0.pc14.cfs_pc14_watch.edge_count", 2),
+            ("checks.1.state.mmu.cfs_serial_open", True), ("checks.1.state.mmu.cfs_sensor_levels.cutter_pin", True),
+            ("checks.1.state.toolhead.position.3", -1.), ("cold.wheel", -129.99),
+            ("cold.wheel", float("inf")), ("cold.captured_at", 41.), ("cold.hub_mask", 0),
+            ("cold.inlet_mask", 7), ("cold.buffer", 0)])

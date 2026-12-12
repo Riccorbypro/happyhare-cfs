@@ -1,0 +1,382 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Single K1 Max nozzle prime after the attended, measured slot 3 grip."""
+
+import json
+import time
+from itertools import groupby
+from math import isfinite
+
+from .arrival_trial import _READS
+from .driver import Command, Driver
+from .protocol import CfsError, Frame, LinkError, REQUEST
+from .read_first import ADDRESS, SerialIO
+from .slot3_rewind import STOPPED_SPAN_MM
+from .unit import Action, Extrusion
+
+
+def _delayed_demand(data, test, settled, reading):
+    """Reconcile the neutral draw that reached tension only after returning to IDLE."""
+    prior = settled["prior"]
+    neutral, points = prior["reading"], test["samples"]
+    if not (test["commanded_mm"] == 26 and test["start_buffer"] == 0 and test["refill_count"] == 1
+            and test["refills"] == [] and settled["no_edges"] is True
+            and prior["recorded"] < data["recorded"] and 0 < data["recorded"] - prior["recorded"] <= 350.
+            and neutral["pc14_present"] is True and neutral["buffer"] == 0
+            and neutral["hub_mask"] == 4 and neutral["inlet_mask"] == 15
+            and 0 <= neutral["wheel_span"] <= STOPPED_SPAN_MM
+            and 25. < data["mmu"]["cfs_load"]["arrival"]["wheel"] - neutral["wheel"] < 27.
+            and reading["buffer"] == 2 and abs(reading["wheel"] - neutral["wheel"]) <= .05
+            and len(points) > 14 and [p["e"] for p in points[:14]] == list(range(0, 27, 2))
+            and all(p["e"] == 26 for p in points[14:])
+            and all(p["buffer"] == 0 and abs(p["forward_mm"]) < .05 for p in points)
+            and all(0 < b["t"] - a["t"] < 3. for a, b in zip(points, points[1:]))
+            and 1.5 <= points[-1]["t"] - points[13]["t"] < 2.5
+            and abs(neutral["wheel"] - reading["wheel"] - points[-1]["forward_mm"]) <= .05):
+        raise CfsError("Missing the prior stationary neutral draw or the subsequent tension observation")
+
+
+def _refill_evidence(data, arrival, steps):
+    """One completed refill, independently reconciled in IDLE after the failed dwell."""
+    state, settled = data["mmu"], data["settled"]
+    test = state["cfs_load"]["nozzle"]
+    points, modes, reading = test["samples"], settled["modes"], settled["reading"]
+    if not (state["cfs_slot3_trial"] == "failed" and steps == 2
+            and test["previous_mm"] == 26
+            and test["idle_ack"] is True and test["idle_verified"] is False
+            and data["recorded"] <= settled["recorded"] <= time.time() and settled["quiet"] is True
+            and reading["pc14_present"] is True and reading["hub_mask"] == 4
+            and reading["inlet_mask"] == 15 and reading["buffer"] in (0, 1, 2)
+            and 0 <= reading["wheel_span"] <= STOPPED_SPAN_MM and len(modes) == 2
+            and all(m["mode"] == 0 and m["hub"] == 4 and m["buffer"] == reading["buffer"]
+                    and abs(m["wheel"] - reading["wheel"]) <= STOPPED_SPAN_MM for m in modes)):
+        raise CfsError("Expected quiet slot 3 after one acknowledged refill")
+    if state["reason_for_pause"] == "No qualifying slot 3 refill within the observation window":
+        _delayed_demand(data, test, settled, reading)
+        return arrival, state["cfs_load"]["grip"], reading["inlet_mask"], reading["wheel"], 2
+    if (state["reason_for_pause"] != "No settled compression refill from the stopped tension state"
+            or test["commanded_mm"] != 0 or reading["buffer"] == 2):
+        raise CfsError("Unexpected stopped refill history")
+    if reading["buffer"] == 0:
+        compressed = settled["compressed"]
+        prior = compressed["reading"]
+        if not (settled["no_edges"] is True and data["recorded"] <= compressed["recorded"] < settled["recorded"]
+                and prior["buffer"] == 1 and prior["pc14_present"] is True
+                and prior["hub_mask"] == 4 and prior["inlet_mask"] == 15
+                and 0 <= prior["wheel_span"] <= STOPPED_SPAN_MM
+                and abs(prior["wheel"] - reading["wheel"]) + prior["wheel_span"]
+                    + reading["wheel_span"] <= STOPPED_SPAN_MM):
+            raise CfsError("Neutral start requires the stationary compressed observation before homing")
+    # The switch sequence and signed encoder trace must describe one refill
+    # with no extruder movement. A quiet reading alone cannot establish that.
+    phases = [(code, list(group)) for code, group in groupby(points, lambda p: p["buffer"])]
+    if [code for code, _ in phases] != [2, 0, 1]:
+        raise CfsError("Missing tension, neutral and compression sequence")
+    compressed = phases[-1][1]
+    advancing = points[:len(points) - len(compressed) + 1]
+    if not (len(points) >= 5
+            and all(s["e"] == 0 and 0 < s["forward_mm"] < 27 for s in points)
+            and all(0 < b["t"] - a["t"] < .25 for a, b in zip(points, points[1:]))
+            and 1.5 <= points[-1]["t"] - points[0]["t"] <= 2.1
+            and all(a["forward_mm"] < b["forward_mm"] for a, b in zip(advancing, advancing[1:]))
+            and all(0 <= compressed[0]["forward_mm"] - s["forward_mm"] <= .25 for s in compressed)
+            and 25 < points[-1]["forward_mm"] < 27
+            and abs(arrival["wheel"] - reading["wheel"] - points[-1]["forward_mm"]) <= .25):
+        raise CfsError("Missing slot 3 refill travel or unexpected extruder motion")
+    return arrival, state["cfs_load"]["grip"], reading["inlet_mask"], reading["wheel"], reading["buffer"]
+
+
+def grip_evidence(record, layout, *, continuation=False, refilled=False):
+    """Reconcile one recent operator-saved result. Never restore an old permit."""
+    data = json.loads(record)
+    state = data["mmu"]
+    load = state["cfs_load"]
+    arrival, grip = load["arrival"], load["grip"]
+    steps = grip["extruded_mm"]
+    if not (0 <= time.time() - data["recorded"] <= 1800 and state["motion_locked"] is True
+            and state["cfs_serial_open"] is False
+            and state["filament"] == "Unknown" and state["ttg_map"] == [0, 1, 2, 3]
+            and state["cfs_sensor_levels"]["toolhead_runout_pin"] is True
+            and state["cfs_sensor_levels"]["cutter_pin"] is False
+            and arrival["stage6_completed"] is True and arrival["buffer_state"] == 1
+            and arrival["pc14"] == "present" and arrival["hub_mask"] == "0x04"
+            and isfinite(arrival["wheel"]) and arrival["wheel_settled_seconds"] >= 1.
+            and 0 <= arrival["settled_span_mm"] <= STOPPED_SPAN_MM
+            and tuple(arrival["parked"][:2]) == layout.purge_position[:2]
+            and arrival["parked"][2] >= layout.safe_z
+            and type(steps) is int and 1 <= steps <= 5 and grip["neutral"] is True
+            and 258. <= grip["temperature"] <= 262. and 0 <= grip["wheel_span"] <= STOPPED_SPAN_MM):
+        raise CfsError("Incomplete, stale or inconsistent slot 3 grip record")
+    if refilled:
+        return _refill_evidence(data, arrival, steps)
+    if not continuation:
+        baseline = load["trace"][0]
+        if state["cfs_slot3_trial"] != "complete" or baseline["event"] != "baseline" or not baseline["inlets"] & 4:
+            raise CfsError("Invalid initial grip baseline")
+        return arrival, grip, baseline["inlets"], arrival["wheel"], 0
+
+    test, exit_record = load["nozzle"], data["exit"]
+    reading = exit_record["reading"]
+    if not (state["cfs_slot3_trial"] == "failed" and steps == 2
+            and state["reason_for_pause"] == "CFS replenishment outside the observed buffer envelope"
+            and test["commanded_mm"] == 26 and test["idle_ack"] is True and test["idle_verified"] is False
+            and [s["e"] for s in test["samples"]] == list(range(0, 27, 2))
+            and all(s["buffer"] == 0 and abs(s["forward_mm"]) < .05 for s in test["samples"])
+            and data["recorded"] <= exit_record["recorded"] <= time.time()
+            and reading["pc14_present"] is True and reading["hub_mask"] == 4
+            and reading["inlet_mask"] == 15 and reading["buffer"] == 2
+            and 0 <= reading["wheel_span"] <= STOPPED_SPAN_MM
+            and abs(reading["wheel"] - arrival["wheel"]) < .05):
+        raise CfsError("Expected the stopped 26 mm nozzle test and subsequent stationary tension")
+    return arrival, grip, reading["inlet_mask"], reading["wheel"], 2
+
+
+def _wire(fn, data=b""):
+    return Frame(ADDRESS, REQUEST, fn, data).encode()
+
+
+_PRINT = _wire(Command.BOX_MODE, b"\x04\x00")
+_IDLE = _wire(Command.BOX_MODE, b"\x00\x01")
+_STATE = _wire(Command.BOX_STATE)
+
+
+class NozzleSerial(SerialIO):
+    """Hold a single slot 3 buffer-mode interval. No stage, motor or retract writes."""
+    epoch = 0
+    phase = "observing"
+
+    def __init__(self, path, clock, interlock, opener):
+        self.interlock = interlock
+        super().__init__(path, clock, opener)
+
+    def write(self, data):
+        # Even if a sensor trips or a permit is revoked, allow precisely one
+        # exit from this session's PRINT on a still-reconciled connection.
+        if data == _IDLE and self.phase == "active":
+            self.phase = "closing"
+        else:
+            if self.interlock() is not True:
+                raise CfsError("Nozzle supervisor unavailable")
+            if data == _PRINT and self.phase == "armed":
+                self.phase = "active"
+            elif data not in _READS and data != _STATE:
+                raise LinkError("Outside the slot 3 nozzle allowlist")
+        super().write(data)
+
+
+class NozzleDriver(Driver):
+    def mode(self, expected):
+        reply = self._request(Command.BOX_STATE)
+        if len(reply) != 4 or reply[3] != expected:
+            raise CfsError("Unexpected CFS box mode")
+
+    def print_slot3(self):
+        if self._request(Command.BOX_MODE, b"\x04\x00"):
+            raise CfsError("Invalid PRINT response payload")
+        self.mode(2)
+
+
+# Johnny's configured PC14-to-nozzle estimate, plus one small witness purge.
+# Subtract every previously commanded millimetre of gear uptake.
+SENSOR_TO_NOZZLE = 72
+WITNESS_PRIME = 10
+PRIME_TOTAL = 150
+REFILL_LIMIT = 6
+
+
+class _RefillWatch:
+    """Count only refills with signed travel, compression and an end to forward travel."""
+
+    def __init__(self, report, start_buffer=1, *, fresh_load=False):
+        self.report = report
+        self.start_buffer = start_buffer
+        self.fresh_load = fresh_load
+        report.update(refill_count=0 if fresh_load else 1, refills=[], start_buffer=start_buffer)
+        self.origin = self.peak = 0.
+        # A late demand is charged to the completed draw, never added to E.
+        self.last_e = -26 if start_buffer == 2 else 0
+        self.hold = None
+        self.released = start_buffer == 2
+        self.waiting = start_buffer == 2
+
+    def next_step(self, e):
+        return 1 if (self.start_buffer == 2 or self.fresh_load) and e - self.last_e >= 24 else 2
+
+    def observe(self, sample):
+        e, wheel = sample["e"], sample["forward_mm"]
+        state, now = sample["buffer"], sample["t"]
+        draw, delta = e - self.last_e, wheel - self.origin
+        if e == 0 and self.start_buffer != 2 and (state != self.start_buffer or abs(delta) > STOPPED_SPAN_MM):
+            raise CfsError("Unexpected movement or buffer change on entering PRINT")
+        # The larger attended draw requires a measured initial refill.
+        # Beyond 24 mm use single millimetres with a fresh neutral check.
+        allowance = 26 if self.last_e == 0 and self.start_buffer == 0 else 28
+        if self.start_buffer == 2 or self.fresh_load:
+            allowance = 32
+        if draw > allowance or delta > 35 or delta - draw > 25 or wheel < self.peak - .25:
+            raise CfsError("Unexpected slot 3 wheel travel during refill")
+        self.peak = max(wheel, self.peak)
+        if state != 1:
+            self.released = True
+        if state == 2 or delta >= 1.:
+            self.waiting = True
+        if delta < 1. and self.hold is None:
+            if state == 1 and (self.released or draw > 5):
+                raise CfsError("Unexpected compression without measured replenishment")
+            return not self.waiting and draw < allowance
+        if not self.released or delta > draw + 5.:
+            raise CfsError("Refill without prior buffer release or demand")
+        if state != 1:
+            if self.hold is not None:
+                raise CfsError("Compression lost during refill observation")
+            return False
+        if self.hold is None:
+            self.hold = now, wheel
+            return False
+        # The wheel backed off 0.065 mm after the observed burst. Reject
+        # continued forward drive. Require a separate full dwell in IDLE.
+        if wheel > self.hold[1] + STOPPED_SPAN_MM:
+            raise CfsError("CFS continued to advance into compression")
+        if now - self.hold[0] < .5:
+            return False
+        if abs(delta - draw) > 5. or self.report["refill_count"] >= REFILL_LIMIT:
+            raise CfsError("Unexpected refill distance or too many refills")
+        if self.last_e < 0 and not 24. <= delta <= 28.:
+            raise CfsError("Initial refill did not match the prior 26 mm draw")
+        self.report["refill_count"] += 1
+        self.report["refills"].append(dict(e=e, forward_mm=delta, peak_mm=self.peak - self.origin))
+        self.origin, self.last_e, self.hold, self.released = wheel, e, None, False
+        self.waiting = False
+        return True
+
+
+def prime(supervisor, driver, serial, adapter, heater, deadline):
+    clock = supervisor.clock
+    origin = driver.wheel_position()
+    report = supervisor.nozzle
+    report.update(commanded_mm=0, idle_verified=False, samples=[])
+    previous = supervisor.previous_e
+    report["previous_mm"] = previous
+    watch = (_RefillWatch(report, supervisor.start_buffer, fresh_load=previous == 0)
+             if supervisor.refilled else None)
+    total = PRIME_TOTAL if watch else SENSOR_TO_NOZZLE + WITNESS_PRIME
+    budget = total - supervisor.grip["extruded_mm"] - previous
+    best = 0.
+
+    def observe(*, first_refill=False):
+        nonlocal best
+        start = clock.now()
+        stable = None
+        while True:
+            supervisor._active()
+            driver.mode(2)
+            if driver.connection_mask() != 4 or driver.inlet_mask() != supervisor.inlets:
+                raise CfsError("Slot 3 route changed in PRINT")
+            state = driver.buffer_state()
+            progress = origin - driver.wheel_position()
+            moved = report["commanded_mm"]
+            report["samples"].append(dict(t=clock.now(), buffer=state, forward_mm=progress, e=moved))
+            if watch:
+                if watch.observe(report["samples"][-1]):
+                    return
+                if clock.now() - start >= 1.8:
+                    raise CfsError("No qualifying slot 3 refill within the observation window")
+                clock.sleep(.05)
+                continue
+            # Compare cumulative E to signed wheel movement, allowing a buffer
+            # cycle. The initial reverse pull spanned 24.09 mm on this setup.
+            balance = progress - moved - previous
+            if progress < best - 1. or balance > 25. or (first_refill and progress > 35.):
+                raise CfsError("CFS replenishment outside the observed buffer envelope")
+            best = max(best, progress)
+            if first_refill:
+                # With the extruder stationary, require a measured refill
+                # from tension to compression and a quiet encoder dwell.
+                if state != 1 or progress < 1.:
+                    stable = None
+                elif stable is None or abs(stable[1] - progress) > STOPPED_SPAN_MM:
+                    stable = clock.now(), progress
+                elif clock.now() - stable[0] >= .5:
+                    report["first_refill_mm"] = progress
+                    return
+            elif state != 2 and balance >= -25.:
+                return
+            if clock.now() - start >= (1.8 if first_refill else 1.):
+                if first_refill:
+                    raise CfsError("No settled compression refill from the stopped tension state")
+                if balance < -25.:
+                    raise CfsError("CFS replenishment outside the observed buffer envelope")
+                raise CfsError("Persistent buffer tension during nozzle advance")
+            clock.sleep(.05)
+
+    def hot():
+        temp, target = heater.get_temp(clock.now())
+        if not isfinite(temp) or abs(temp - 260.) > 5. or target != 260.:
+            raise CfsError("PETG temperature outside nozzle test limits")
+        return temp
+
+    driver.mode(0)
+    if supervisor._observe(driver, allow_tension=supervisor.start_buffer == 2) != supervisor.start_buffer:
+        raise CfsError("Nozzle test starting buffer changed")
+    hot()
+    serial.phase = "armed"
+    supervisor.trace.motion_attempted = True
+    try:
+        driver.print_slot3()
+        observe(first_refill=supervisor.start_buffer == 2)
+        while report["commanded_mm"] < budget:
+            if watch and (report["refill_count"] >= REFILL_LIMIT or supervisor.output_seen):
+                break
+            if clock.now() + 5. >= deadline:
+                raise CfsError("Insufficient time for another nozzle step")
+            remaining = budget - report["commanded_mm"]
+            step = min(watch.next_step(report["commanded_mm"]) if watch else 2, remaining)
+            report["last_temperature"] = hot()
+            adapter.execute(Action.CAPTURE_SECOND, Extrusion(step, 2.), deadline)
+            report["commanded_mm"] += step
+            observe()
+        if not watch or report["refill_count"] < REFILL_LIMIT:
+            clock.sleep(.35)
+            observe()
+    finally:
+        if serial.phase == "active" and driver.session.ready:
+            driver.idle()
+            report["idle_ack"] = True
+    driver.mode(0)
+    report["idle_verified"] = True
+    # Allow the brake to settle, then check a full quiet window on the same
+    # stream before releasing the adapter or allowing any XY travel.
+    if watch:
+        report["output_seen"] = supervisor.output_seen
+        _idle_window(supervisor, driver, origin, watch.peak)
+        return
+    clock.sleep(.25)
+    supervisor.low = supervisor.high = driver.wheel_position()
+    for _ in range(11):
+        report["buffer"] = supervisor._observe(driver)
+        clock.sleep(.1)
+    driver.mode(0)
+    report.update(wheel_span=supervisor.high-supervisor.low, forward_mm=origin-supervisor.low)
+
+
+def _idle_window(supervisor, driver, origin, peak):
+    """Allow bounded spring-back only in verified IDLE. End on a full quiet second."""
+    clock, report = supervisor.clock, supervisor.nozzle
+    start = stable = clock.now()
+    low = high = origin - peak
+    while clock.now() - start < 12.:
+        supervisor._active()
+        driver.mode(0)
+        if driver.connection_mask() != 4 or driver.inlet_mask() != supervisor.inlets:
+            raise CfsError("Route changed while awaiting idle")
+        state, wheel = driver.buffer_state(), driver.wheel_position()
+        if state == 2 or not -.003 <= wheel - (origin - peak) <= .25:
+            raise CfsError("Unexpected tension or wheel travel in IDLE")
+        low, high = min(low, wheel), max(high, wheel)
+        if high - low > STOPPED_SPAN_MM:
+            stable, low, high = clock.now(), wheel, wheel
+        if clock.now() - stable >= 1.:
+            report.update(buffer=state, wheel_span=high-low, forward_mm=origin-wheel,
+                          settled_seconds=clock.now()-stable)
+            return
+        clock.sleep(.1)
+    raise CfsError("No stationary wheel window in IDLE")

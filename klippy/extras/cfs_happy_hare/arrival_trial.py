@@ -95,9 +95,10 @@ class _TrialDriver(Driver):
 class _TrialSerial(ReadSerial):
     epoch = 0  # Each observation owns a new Session and never reconnects.
 
-    def __init__(self, path, clock, interlock, opener, *, allow_motion=True, trace=None):
+    def __init__(self, path, clock, interlock, opener, *, allow_motion=True, trace=None, allow_setup=True):
         self._interlock = interlock
         self._allow_motion = allow_motion
+        self._allow_setup = allow_setup
         self._trace = trace
         self._stage = None
         self._last_poll = None
@@ -111,7 +112,8 @@ class _TrialSerial(ReadSerial):
             raise LinkError("Slot 3 settling deadline elapsed before serial dispatch")
         if data in _READS and self._stage not in (Feed.PREPARE, Feed.ADVANCE):
             pass
-        elif self._allow_motion and data in _SETUP and self._stage is None and data not in self._setup:
+        elif (self._allow_motion and self._allow_setup and data in _SETUP
+              and self._stage is None and data not in self._setup):
             self._setup.add(data)
             if trace is not None:
                 trace.motion_attempted = True
@@ -184,6 +186,12 @@ class _EncoderArrivalUnit(ExternalCfsUnit):
         trace, limits = self.driver.trace, self.settling_limits
         edge = self._check_pc14(arrival, record_arrival=True)
         last_stage5 = [sample for sample in trace.events if sample["event"] == "stage5_reply"]
+        # Once forward progress and a fresh PC14 are confirmed, finish the
+        # active feed promptly. Trace quality must not delay that handoff.
+        deadline = edge + limits.max_arrival_seconds
+        previous = last_stage5[-1]["time"]
+        trace.deadline = min(deadline, previous + _WHEEL_MAX_SAMPLE_GAP)
+        self.driver.feed(gate, Feed.CAPTURE)
         before_edge = [index for index, sample in enumerate(last_stage5) if sample["time"] <= edge]
         if not before_edge:
             raise CfsError("No stage-5 wheel sample at or before PC14 arrival")
@@ -197,11 +205,6 @@ class _EncoderArrivalUnit(ExternalCfsUnit):
             reverse = max(reverse, value - low)
         if high - low >= limits.max_travel_mm:
             raise CfsError("Slot 3 wheel reached the arrival travel cap before stage 6")
-
-        deadline = edge + limits.max_arrival_seconds
-        previous = last_stage5[-1]["time"]
-        trace.deadline = min(deadline, previous + _WHEEL_MAX_SAMPLE_GAP)
-        self.driver.feed(gate, Feed.CAPTURE)
 
         window = deque()
         while True:

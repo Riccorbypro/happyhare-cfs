@@ -5,6 +5,7 @@
 import argparse
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -49,10 +50,17 @@ def managed_sources(extras):
     return names
 
 
-def check_kalico(klippy):
+def check_kalico(klippy, *, read_only=False):
     if (klippy.parent / ".git").exists():
+        options = {}
+        if read_only:
+            # Do not inherit Git tracing, alternate work trees or fetch missing objects.
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
+            options.update(env=env, stderr=subprocess.PIPE)
+
         def git(*args):
-            return subprocess.check_output(["git", *args], cwd=klippy.parent, text=True)
+            return subprocess.check_output(["git", *args], cwd=klippy.parent, text=True, **options)
         if git("rev-parse", "HEAD").strip() != KALICO_REVISION:
             raise ValueError("Kalico checkout is at a different commit")
         # Check tracked paths and allow local printer add-ons outside the
@@ -83,12 +91,57 @@ def check_install(extras):
         raise ValueError("Installed files differ from the manifest. Preserve local edits before rollback")
 
 
+def happy_hare_sources(hh):
+    return sorted(("mmu_machine.py", "mmu_stepper.py",
+                   *(f"mmu/{name}" for name in python_files(hh / "mmu"))))
+
+
+def preflight(happy_hare, kalico):
+    """Inspect only local sources. Do not stage patches or touch printer services."""
+    klippy = kalico / "klippy"
+    extras = klippy / "extras"
+    if not extras.is_dir():
+        raise ValueError("Missing klippy/extras. Use --kalico to select the Kalico source root.")
+    manifest = extras / MANIFEST
+    installed = manifest.exists() or manifest.is_symlink()
+    if not installed and any((extras / name).exists() or (extras / name).is_symlink() for name in MANAGED):
+        raise ValueError("Existing Happy Hare or CFS files conflict with this install. Preserve them and "
+                         "select a clean Kalico copy with --kalico.")
+    try:
+        check_kalico(klippy, read_only=True)
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        raise ValueError("Unsupported or unreadable Klipper/Kalico tree. Expected Kalico 10fcfc3 "
+                         "with unchanged tracked Python sources and local Git objects.") from None
+    if installed:
+        try:
+            if manifest.is_symlink() or not manifest.is_file():
+                raise ValueError
+            check_install(extras)
+        except (OSError, ValueError, RecursionError):
+            raise ValueError("Could not verify the existing CFS installation against its manifest. "
+                             "Preserve local changes before any rollback.") from None
+        return "CFS is already installed. Kalico 10fcfc3 and the existing install manifest verified."
+
+    hh = happy_hare / "extras"
+    if not (hh / "mmu").is_dir():
+        raise ValueError("Missing extras/mmu. Use --happy-hare to select the Happy Hare source root.")
+    try:
+        if fingerprint(hh, happy_hare_sources(hh)) != HH_PIN:
+            raise ValueError
+    except (OSError, ValueError):
+        raise ValueError("Unsupported or incomplete Happy Hare tree. Expected Happy Hare 4.2.0 "
+                         "at c096ee2 with unchanged Python sources.") from None
+    if not shutil.which("git"):
+        raise ValueError("Git is required to apply the local Happy Hare patches during installation.")
+    return ("Supported sources found. Kalico 10fcfc3 and Happy Hare 4.2.0 c096ee2 matched. "
+            "Follow the README to install into a disposable Kalico copy with --kalico and --happy-hare.")
+
+
 def install(happy_hare, kalico):
     hh = happy_hare / "extras"
     klippy = kalico / "klippy"
     extras = klippy / "extras"
-    hh_names = sorted(("mmu_machine.py", "mmu_stepper.py",
-                       *(f"mmu/{name}" for name in python_files(hh / "mmu"))))
+    hh_names = happy_hare_sources(hh)
     for name in (*MANAGED, MANIFEST):
         path = extras / name
         if path.exists() or path.is_symlink():
@@ -156,6 +209,9 @@ def bundle(target):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
+    check = sub.add_parser("check", help="Check local compatibility or verify an existing install without changes")
+    check.add_argument("--kalico", type=Path, help="Kalico source root (default ~/klipper)")
+    check.add_argument("--happy-hare", type=Path, help="Happy Hare source root (default ~/Happy-Hare)")
     for action in ("install", "verify", "uninstall"):
         command = sub.add_parser(action)
         command.add_argument("--kalico", required=True, type=Path)
@@ -163,6 +219,16 @@ def main():
             command.add_argument("--happy-hare", required=True, type=Path)
     sub.add_parser("bundle").add_argument("target", type=Path)
     args = parser.parse_args()
+    if args.action == "check":
+        try:
+            kalico = args.kalico.expanduser() if args.kalico else Path.home() / "klipper"
+            hh = args.happy_hare.expanduser() if args.happy_hare else Path.home() / "Happy-Hare"
+            print(preflight(hh.resolve(), kalico.resolve()))
+        except ValueError as error:
+            parser.exit(1, f"Check failed. {error}\n")
+        except (OSError, RuntimeError):
+            parser.exit(1, "Check failed. Cannot read local sources. Check --kalico and --happy-hare.\n")
+        return
     try:
         if args.action == "install":
             install(args.happy_hare.resolve(), args.kalico.resolve())

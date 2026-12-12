@@ -116,12 +116,14 @@ class AttendedSupervisor:
         request.send({"accepted": True})
 
     @staticmethod
-    def _authorized(proof):
+    def _authorized(proof, operation="rewind"):
         # The SSH-side helper creates this private, short-lived capability.
         # Webhooks or console commands by themselves cannot grant a permit.
         if len(proof) != 64 or not proof.isascii():
             return False
-        path = Path.home() / ".cfs-hh-attended-rewind"
+        if operation not in ("rewind", "arrival", "grip", "nozzle", "continue", "prime", "roundtrip", "after_pull"):
+            return False
+        path = Path.home() / (".cfs-hh-attended-" + operation)
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
             info = os.fstat(fd)

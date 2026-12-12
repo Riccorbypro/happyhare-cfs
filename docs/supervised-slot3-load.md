@@ -1,5 +1,339 @@
 # Johnny slot 3 supervised arrival trial
 
+## Happy Hare attended load on 12 December 2026
+
+The arrival and grip steps have separate local permits. Ordinary load, unload,
+tool change and resume stay locked. Neither of these two permits starts a print,
+selects CFS PRINT mode, runs the cutter or authorizes another feed. A restart loses both the
+arrival evidence and the permit. Happy Hare reports the filament path as Unknown
+throughout this partial load.
+
+The operator confirmed a clear build plate, nozzle, freely resting buffer, seated
+PTFE and the orange slot 3 PETG. With the operator at the printer stop and CFS
+cutoff, native homing ended at X153 Y153 Z3. The first permit lowered the bed to
+Z40 and waited, moved across to X188 while still at Y153, then advanced along Y
+to 303.5. The operator confirmed clean entry. These positions are Johnny's
+configuration. Other printers need their own checked route. The approach follows
+the local AFC_CFS_PARK macro with a higher minimum Z. After the capture check
+the head followed AFC_CFS_LEAVE_PURGE straight to Y285 with X and Z held.
+It waited for travel completion and one second for hopper return. The operator
+confirmed the hopper returned clear.
+
+The pinned empty-path checks showed inlets 0x0f, hub 0, clear PC14 and a
+stationary wheel at 1042.512817 mm. Buffer 0x02 persisted after the previous
+rewind with an empty hub. This supervised cold start accepts that rest code or
+neutral only on an independently confirmed clear path. During the occupied
+phase 0x02 means tension and stops the grip trial.
+
+The arrival used stock slot 3 stages 0, 4, 5 and 6 with no setup or mode writes.
+Stage 6 was sent 10.4 ms after the fresh PC14 edge and replied 68.5 ms later.
+The wheel decreased by 1042.171 mm overall. The last sample before PC14 was
+34.5 ms before the edge, so its 17.464 mm excursion includes unsampled travel
+before the edge. The first wheel read after the reply was 0.105678 mm and the
+wheel rebounded to 0.341482 mm. A 1.071 s window starting 308 ms after PC14
+spanned 0.00158 mm. A second pinned read matched the final value with zero span.
+The hub reported only 0x04 and the buffer showed compression. The operator
+confirmed the drive stopped naturally. The wheel does not measure shaft RPM.
+
+The observation rejects travel outside the previous 1042.5 mm rewind and
+24.09 mm first pull, rounded up to 1043 and 24.1 mm respectively. These are
+diagnostic thresholds for this setup. No software limit here stops a drive
+during a blocked exchange. The operator must be ready to remove power for
+binding, buckling, grinding, unexpected movement or continued driving against
+compression. The agreed overall cutoff cue was 15 s from first CFS motion.
+No automatic retry or recovery follows a fault.
+
+### Heated gear capture
+
+After a new operator confirmation at the cutoff, the second permit reconciled
+the pinned identity again and admitted only status and identity reads on the
+CFS bus. PC14 stayed present throughout. A 260 °C nozzle target had to be
+within 2 °C for three seconds before the first 1 mm step at 1 mm/s. Each step
+required compression and an in-band measured temperature. The first neutral
+reading ended the sequence, subject to five further neutral checks over at
+least half a second. The hard extrusion budget was five steps.
+
+On Johnny the second step released compression. The last pre-step temperature
+was 261.69 °C and the CFS wheel span was 0.00079 mm. The heater target returned
+to zero before departure. A separate pinned check confirmed PC14 present,
+only slot 3 in the hub, neutral buffer, unchanged inlet mask and a wheel at
+0.342270 mm with zero span. This is evidence of initial gear uptake. No
+nozzle prime or independent tensile grip test was performed. Leave the strand
+in place. The PC14-only cold rewind is **ineligible** after extruder engagement.
+
+### Local operator interface
+
+Only use on the qualified setup with a new attended test authorization. Start
+with AFC disabled, printers and drives idle, a verified empty path, XYZ homed
+and both heater targets zero. The two commands are separate operator decisions.
+
+```bash
+python3 tools/cfs_load_operator.py --klippy-socket "$HOME/printer_data/comms/klippy.sock" arrival --clear-at-cutoff --output arrival.json
+```
+
+Check the trace, natural drive stop, bucket clearance, stationary encoder,
+slot 3 hub mask and stable compression. A second proof within ten minutes
+can authorize one heater-controlled capture, provided the toolhead has stayed
+parked and PC14 has remained present. Loss of compression, unexpected motion,
+heating or sensor problems end the trial. Check the heater target and actual
+toolhead position after any failure. Never assume an automatic exit occurred.
+
+```bash
+python3 tools/cfs_load_operator.py --klippy-socket "$HOME/printer_data/comms/klippy.sock" grip --quiet-at-cutoff --output grip.json
+```
+
+### Separate supervised nozzle test
+
+The nozzle permit requires a fresh controller, a private local record of the
+successful grip no more than 30 minutes old, a new observation of the occupied
+path, and a new confirmation at the cutoff. Keep the filament untouched.
+After restarting, verify PC14, hub, inlets, wheel, buffer and released cutter
+before and after homing. Klippy verifies the pinned box again before travel,
+then checks the route and wheel at the bucket and during heating. A restart
+alone cannot enable a test. A grip record is local operator evidence, not a
+signed device attestation.
+
+Only the nozzle trial may enable the stock slot 3 buffer loop under this
+supervisor. [The stock capture](https://github.com/ityshchenko/klipper-cfs/blob/ac7bc4cdb2e95a95e72c53f1d76e4768997c446c/dumps/capture-2026-12-08-cube-orca-t-sequence/cap_cube_orca.txt#L3567-L3622)
+shows slot 3 PRINT, box state and the later IDLE. This mode lets the CFS run
+its motors without a separate feed command. It does not start a print job.
+Keep both stops within reach. Stop for sustained driving, abnormal noise,
+snags, another spool moving or interference. If the link fails while PRINT
+may be active, cut CFS power. The host cannot guarantee IDLE on a lost link.
+
+Johnny's inactive AFC hardware profile gives a 72 mm sensor-to-nozzle estimate.
+The trial subtracts the already commanded grip distance and adds a 10 mm
+observation purge. Steps are at most 2 mm at 2 mm/s with PC14, route, mode,
+temperature, wheel and buffer checks. The 25 mm difference threshold between
+wheel and extruder is an experimental diagnostic based on the previous buffer
+pull. A persistent tension indication blocks the next step. The transport
+permits a single return to IDLE, including on a fault if the session is still
+reconciled. Verify box mode, a quiet wheel and the operator's observation.
+Neither commanded E nor the encoder alone verifies nozzle output.
+
+```bash
+python3 tools/cfs_load_operator.py --klippy-socket "$HOME/printer_data/comms/klippy.sock" nozzle --at-cutoff --from-grip grip.json --output nozzle.json
+```
+
+### First nozzle trial on Johnny
+
+The saved grip evidence and fresh pinned reads agreed after restarting Klippy
+and rehoming. PC14 remained present, the hub mask was 0x04, the buffer was
+neutral and the stationary wheel differed by less than 0.001 mm. After the
+guarded bucket entry and warmup the CFS acknowledged slot 3 PRINT and reported
+mode 2. The host performed thirteen 2 mm extrusion steps. Each sampled buffer
+reading was neutral. The encoder reported only 0.0276 mm of net forward travel.
+The first sample outside the 25 mm difference check ended the trial at 26 mm
+of commanded E. This distance is the motor command, not measured strand travel.
+
+The host received the single IDLE acknowledgement, shut off heating and locked
+the path without another extrusion or automatic position recovery. The normal
+success-path idle verification did not execute. The first independent check
+still reported neutral, hub 0x04 and wheel 0.310725 mm. Two subsequent
+address-specific status reads confirmed idle mode 0, hub 0x04, tension and
+wheel 0.302838 mm. PC14 remained present. A later one-second wheel window
+also showed zero span. No automatic refill was demonstrated. The earlier
+24.09 mm reverse pull cannot establish how far this sensor-to-gear load
+should travel before a refill. Do not extend the 25 mm check merely to
+complete the programmed distance or reuse the consumed grip record.
+
+### Continuing from the observed tension state
+
+After the operator confirmed the filament was untouched and the drive quiet,
+the toolhead was explicitly moved straight forward to Y285 at X188 Z40 and
+given one second for the hopper to return. No other axes moved. The new
+stationary tension reading was saved with the printer status and timestamp.
+This is a separate supervised test. Generic recovery and automatic retries
+remain disabled.
+
+The local helper requires the failed trial's private `nozzle.json` and a
+private `exit.json` in the same directory. The exit record contains the
+post-egress Unix timestamp under `recorded`, the pinned diagnostic under
+`reading` and the observed host status under `printer`. Both files must
+belong to the operator and have mode 0600. The supervisor checks the
+26 mm command history, the reason for stopping, the IDLE acknowledgement,
+the subsequent stationary tension reading, the selected lane and the fresh
+wheel position. The records expire in 30 minutes. The helper writes a
+consumption marker before dispatch, even if the response is subsequently lost.
+
+The continuation requires a fresh locked controller and a newly verified
+homed position. At the bucket, require idle mode and sustained tension
+throughout warmup. Before the extruder moves, the stock slot 3 buffer loop
+must replenish from tension to compression with forward wheel motion, then
+hold a quiet wheel for at least 0.5 seconds. An unsuccessful refill ends the
+operation. The 26 mm previously commanded remains in the movement comparison
+and is subtracted from the remaining allowance. The continuation permits
+at most 54 mm. A tension reading or a deficit beyond the 25 mm comparison
+pauses further extrusion while sampling for a refill for at most one second.
+The operator must stay at the cutoff for the entire test.
+
+```bash
+python3 tools/cfs_load_operator.py --klippy-socket "$HOME/printer_data/comms/klippy.sock" continue --at-cutoff --from-stopped-test nozzle.json --output continuation.json
+```
+
+### First stock refill on Johnny
+
+The encoder changed by 0.00394 mm between the earlier exit and the end of
+homing. The operator's earlier exit record was retained. A fresh post-egress
+observation at home showed the same tension, occupied PC14, inlet mask 0x0f
+and hub 0x04. Five pinned observations agreed at 0.297318 mm with zero span.
+The supervisor used this new reference and retained its 0.003 mm check through
+parking and warmup.
+
+At 260 °C the stock buffer control replenished the filament without an
+extrusion command. The buffer went from tension through neutral to compression.
+The encoder peaked at 26.036 mm of forward travel, then eased back by
+0.065 mm during the 1.83 second observation. The required stationary dwell
+did not complete. Klippy issued IDLE once, received its acknowledgement,
+turned off the heater and paused with zero additional E. Two independent
+reads showed mode 0 and hub 0x04. The operator confirmed a quiet drive and
+only slot 3 moving. After a quiet encoder window and a separate clearance
+confirmation the head exited straight to Y285 with X188 and Z40 held.
+
+### Supervised nozzle prime after a measured refill
+
+The PRIME permit starts from this recorded refill, with the initial 2 mm
+capture, 26 mm advance and one refill already counted. Its private
+`continuation.json` and sibling `settled.json` expire in 30 minutes. The latter
+holds the time under `recorded`, operator stop confirmation under `quiet`,
+the pinned path observation under `reading` and two independent IDLE readings
+under `modes`. Reconcile the record with fresh observations after restarting
+and homing. A cold home on Johnny changed compression to neutral with no
+measurable wheel change. PC14 remained present. At the clear bucket approach
+the buffer still read neutral. The original compression-only preflight
+stopped before heating or issuing PRINT.
+
+A neutral start requires the earlier compressed reading and its timestamp
+under `compressed`, with a change including both spans of at most 0.003 mm.
+The operator must check the available PC14 records for edges and confirm
+`no_edges`. A restart interrupts monitoring, so the sensor history cannot
+rule out a change while Klippy was offline. Confirm the path stayed untouched.
+Require the same measured buffer state, no PC14 edge and a stationary
+wheel before and during heat. Any initial feed on entering PRINT blocks
+extrusion. The original permit stays consumed.
+
+The operator authorized up to 150 mm of total commanded E and six total
+refills to observe nozzle output. These are limits for this test, not a
+calibrated nozzle distance. The stock controller supplies refills on demand.
+The supervisor steps at 2 mm/s, up to 2 mm per step. After compression
+releases it checks for refill travel within the observed 28 mm of draw.
+Starting at neutral limits the first draw to 26 mm.
+Tension or refill movement holds the next step until measured replenishment
+and stable compression. A half-second check rejects continued forward travel
+while allowing up to 0.25 mm of spring-back. Confirm IDLE and a full second
+within the stationary band before leaving the bucket. The operator must be
+ready to cut CFS power immediately if driving continues against compression,
+lasts over two seconds, binds, buckles or moves another spool. Stop the
+printer for interference or extrusion trouble. A command or chat message
+cannot guarantee a stop during a blocked exchange.
+
+```bash
+python3 tools/cfs_load_operator.py --klippy-socket "$HOME/printer_data/comms/klippy.sock" prime --at-cutoff --from-refill continuation.json --output prime.json
+```
+
+The local operator can report visible output via `cfs_load/witness` using
+the active PRIME proof. This ends the test after the current step and refill
+checks. It cannot authorize motion. The printer stays locked with path
+Unknown pending independent checks.
+
+### Neutral-start result
+
+After the updated preflight, Johnny read the same wheel position before and
+after homing and on two IDLE reads (−25.618225 mm). The earlier compressed
+reference was −25.620590 mm. The hub remained 0x04 and PC14 remained present
+in the available observations. At X188 Y303.5 Z40 the test advanced 26 mm
+in thirteen 2 mm steps with a 260 °C target. All 36 sampled buffer values
+were neutral, including the 1.8 second hold at the draw limit. Net encoder
+advance was 0.01419 mm. The stock buffer controller had no observed demand
+for a second refill during that interval.
+
+The supervisor stopped at 54 mm of cumulative commanded E (2 + 26 + 26).
+The three stages recorded one stock refill in total. Neither 150 mm nor
+six refills was reached. The CFS acknowledged IDLE, both heater targets
+returned to zero and the supervisor latched a pause. The independent
+post-test reads confirmed mode 0 twice at −25.632421 mm. A pinned window
+had zero span. This measures travel at the CFS wheel. It does not quantify
+how much filament moved through the gears or left the nozzle.
+
+The operator saw no orange output. A later read during cooldown found
+tension at essentially the same wheel position. The head went forward
+from Y303.5 to Y285 at X188 Z40. The encoder read −25.633209 mm both
+immediately before and after this exit. A subsequent operator preheat
+was turned off in preparation for a cold restart.
+
+### Larger draw after delayed tension
+
+This branch of PRIME accepts the neutral-start failure above only after
+an independent tension observation. The original `prime.json` must show
+exactly thirteen 2 mm steps, a neutral hold at 26 mm, no recorded burst,
+one earlier refill and an IDLE acknowledgement. Require a fresh private
+`settled.json` containing the new tension reading, two matching IDLE
+observations, operator quiet confirmation, PC14 observations without
+edges and the preceding neutral reading and time under `prior`.
+The helper consumes this source independently of the initial refill record.
+
+After warmup the stock controller must first supply 24–28 mm and reach
+compression with no further forward movement during observation. This
+counts as refill two. Only then may E advance. From a measured refill the
+operator authorized a larger draw. At 24 mm the step size drops from 2 mm
+to 1 mm. Each further step requires a fresh neutral reading. At 32 mm the
+extruder must wait for a refill. The limits apply to each draw in this
+test only. A tension reading latches the hold until a measured burst and
+compression, even if the buffer passes through neutral. Each subsequent
+burst needs signed travel within 5 mm of that draw. The total allowances
+remain 150 mm of E and six refills including those already spent. At most
+96 mm of new E is available. No force-feed stage or automatic retry runs.
+
+```bash
+python3 tools/cfs_load_operator.py --klippy-socket "$HOME/printer_data/comms/klippy.sock" prime --at-cutoff --from-refill prime.json --output larger-draw.json
+```
+
+### Completed attended prime on Johnny
+
+The larger draw finished at 150 mm cumulative E. At the start, two reads
+confirmed mode 0, slot 3, tension and wheel −25.635576 mm. The position was
+unchanged across homing. After the guarded approach to X188 Y303.5 Z40 and
+warmup at a 260 °C target, the controller entered slot 3 PRINT once.
+
+| Total refill number | New E at observation (mm) | Forward wheel change for burst (mm) |
+| --- | ---: | ---: |
+| 2 | 0 | 25.252 |
+| 3 | 27 | 26.520 |
+| 4 | 55 | 27.152 |
+| 5 | 82 | 26.700 |
+
+The initial burst replenished the preceding draw. The next three were
+observed at intervals of 27, 28 and 27 mm of E. The earlier 26 mm stop
+therefore fell just short of the first observed automatic top-up during
+extrusion. The later bursts were already in compression when sampled.
+These E values mark detection, not the exact motor start or sensor edge.
+
+The 96 mm of additional E brought the total to 2 + 26 + 26 + 96 mm. The
+controller stopped at the distance limit before the sixth refill. The wheel
+advanced 105.617 mm net during this last run, including the initial burst.
+The stock controller acknowledged IDLE and reported mode 0. A 1.065 s wheel
+window had zero span. The supervisor turned off heat, exited straight to
+X188 Y285 Z40 and waited for hopper return. Two separate mode reads and
+the final path check agreed at −131.252792 mm with neutral buffer, occupied
+slot 3 and PC14 present. No new PC14 edges were recorded. Both heater targets
+were zero, the adapter was closed, and the normal motion lock stayed active.
+The slot 3 test reported complete. Happy Hare deliberately retained Unknown
+with no active tool or gate. This test does not enable a print, cold rewind,
+automatic cut or subsequent tool change.
+
+The operator confirmed successful nozzle extrusion after the run. The test
+therefore ended at the commanded limit. The exact E distance at which
+filament first emerged remains unknown. The 150 mm allowance includes purge
+travel and must not be treated as a sensor-to-nozzle calibration.
+
+The [86 recorded samples](../tests/fixtures/k1_max_prime_observations.json)
+contain elapsed time, commanded E, buffer state and signed relative encoder
+travel from the final PRINT interval. The offline replay checks each step
+against the preceding observation and the four refill detections. It does
+not simulate nozzle flow, the operator's view or independent shaft speed.
+
+## Earlier isolated executor
+
 ## Scope
 
 One powered transfer of physical slot 3 to the fresh `!ToolHead:PC14` arrival edge, using stock feed stages `0 → 4 → 5 → 6`. Stop after the stage-6 reply and post-feed observations. Do not capture with the toolhead extruder, select print mode, heat, home, cut, purge, rewind, or change lanes. Preserve the Happy Hare path as unknown. This is an arrival and filament-travel observation. The buffer grip test and independent hub-stop verification remain separate.

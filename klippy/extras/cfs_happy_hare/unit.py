@@ -272,6 +272,7 @@ class ExternalCfsUnit:
                 elif current.path is Path.EMPTY:
                     self._verify_empty_path()
                     self._park()
+                    self._park_for_load()
                 else:
                     raise CfsError("Unknown starting filament path")
                 self._load(gate, purge, restore)
@@ -290,6 +291,8 @@ class ExternalCfsUnit:
             if restore:
                 self._phase = Phase.RESTORE
                 self._dispatch(Action.RESTORE)
+            else:
+                self._leave_without_restore()
             self._ensure_link()
             self.host.commit(Selection(Path.EMPTY, current.tool, current.gate))
 
@@ -351,21 +354,40 @@ class ExternalCfsUnit:
         self._phase = Phase.PARK
         self._dispatch(Action.PARK)
 
+    def _park_for_load(self):
+        if getattr(getattr(self.mechanism, "layout", None), "k1_purge_bucket", False):
+            if self.mechanism.motion_idle() is not True:
+                raise CfsError("Bucket approach requires confirmed CFS motor idle")
+            self._phase = Phase.PARK
+            self.mechanism.park_for_load(None)
+            self._ensure_link()
+
+    def _leave_without_restore(self):
+        if getattr(getattr(self.mechanism, "layout", None), "k1_purge_bucket", False):
+            self._phase = Phase.RESTORE
+            self.mechanism.leave_purge(None)
+        discard = getattr(self.mechanism, "discard_saved_position", None)
+        if discard is not None:
+            discard()
+
     def _handoff(self, boundary, phase):
         self._ensure_link()
         if self.mechanism.handoff_ready(boundary) is not True:
             raise CfsError(f"CFS did not confirm the {boundary.name} handoff")
         self._phase = phase
 
+    def _prepare_feed(self):
+        self.driver.disable_preloading()
+        self.driver.idle()
+        self.clock.sleep(self.cal.stage_settle)
+        self.driver.tighten(True)
+
     def _feed_to_arrival(self, gate):
         self._phase = Phase.FEED
         mask = slot_mask(gate)
         if self.driver.inlet_mask() & mask == 0:
             raise CfsError("CFS inlet did not detect filament in the requested gate")
-        self.driver.disable_preloading()
-        self.driver.idle()
-        self.clock.sleep(self.cal.stage_settle)
-        self.driver.tighten(True)
+        self._prepare_feed()
         wheel_origin = self.driver.wheel_position()
         self.clock.sleep(self.cal.stage_settle)
         self.driver.feed(gate, Feed.START)
@@ -413,6 +435,9 @@ class ExternalCfsUnit:
         if restore:
             self._phase = Phase.RESTORE
             self._dispatch(Action.RESTORE)
+            self._require_continued_presence(arrival)
+        else:
+            self._leave_without_restore()
             self._require_continued_presence(arrival)
 
     def _await_arrival(self, gate, baseline, start, wheel_origin):
@@ -464,6 +489,8 @@ class ExternalCfsUnit:
         self.clock.sleep(self.cal.stage_settle)
         self._park()
         self._cut()
+        self._park_for_load()
+        self._require_level(self.mechanism.cutter, False, "Cutter before retract START")
         self._require_level(self.mechanism.filament, True, "Filament before retract START")
         self._phase = Phase.RETRACT_START
         self.driver.retract(gate, Retract.START)

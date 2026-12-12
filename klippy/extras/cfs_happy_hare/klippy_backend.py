@@ -154,6 +154,48 @@ class KlippyToolhead:
     def discard_saved_position(self):
         self._saved = None
 
+    def _bucket_position(self, deadline):
+        self._require_permit(deadline)
+        status = self.toolhead.get_status(self.clock.now())
+        if not set("xyz").issubset(status["homed_axes"]):
+            raise CfsError("Home X, Y and Z before K1 purge bucket travel")
+        self.layout.require_bucket_route(status)
+        xyz = tuple(self.toolhead.get_position()[:3])
+        if not all(lo <= v <= hi for lo, v, hi in zip(status["axis_minimum"], xyz, status["axis_maximum"])):
+            raise CfsError("K1 toolhead position is outside the homed axis limits")
+        return xyz
+
+    def _require_parked(self, deadline):
+        x, y, z = self._bucket_position(deadline)
+        target = self.layout.purge_position
+        minimum_z = target[2] if len(target) == 3 else self.layout.safe_z
+        if (x, y) != target[:2] or z < self.layout.safe_z or z < minimum_z:
+            raise CfsError("K1 extrusion requires parking at the purge bucket")
+
+    def park_for_load(self, deadline):
+        """Reach the bucket before feed or post-cut retract, even when purge is skipped."""
+        if self.layout.k1_purge_bucket:
+            self._bucket_position(deadline)
+            self._move_to(self.layout.purge_position, deadline)
+            self._require_parked(deadline)
+
+    def leave_purge(self, deadline):
+        """Release the K1 hopper at clearance height before any return travel."""
+        if not self.layout.k1_purge_bucket:
+            return
+        x, y, z = self._bucket_position(deadline)
+        if y <= self.layout.safe_y:
+            return
+        clear = (x, self.layout.safe_y, max(z, self.layout.safe_z))
+        self._move_to(clear, deadline)
+        if self._bucket_position(deadline) != clear:
+            raise CfsError("K1 toolhead did not clear the purge bucket")
+        # AFC_CFS_LEAVE_PURGE waits one second after the completed Y move
+        # for the spring-loaded hopper to return before the bed can rise.
+        self.clock.sleep(1.0)
+        if self._bucket_position(deadline) != clear:
+            raise CfsError("K1 toolhead moved during hopper settling")
+
     def execute(self, action, extrusion, deadline):
         self._require_permit(deadline)
         if action is Action.PARK:
@@ -170,6 +212,11 @@ class KlippyToolhead:
             for target in (self.layout.cut_start_position, self.layout.cut_position, self.layout.purge_position):
                 if target is not None and saved[:2] == target[:2] and saved[2] < self.layout.safe_z:
                     raise CfsError("Saved position is below CFS clearance at a service point")
+            if self.layout.k1_purge_bucket:
+                self._bucket_position(deadline)
+                if saved[1] > self.layout.safe_y and saved[2] < self.layout.safe_z:
+                    raise CfsError("Cannot restore below safe_z inside the rear CFS service area")
+                self.leave_purge(deadline)
             self._move_to(saved, deadline, restore=True)
             self.discard_saved_position()
         elif action in (Action.CUT_ADVANCE, Action.CUT_WITHDRAW):
@@ -188,7 +235,8 @@ class KlippyToolhead:
             if self.layout.purge_position is None:
                 raise CfsError("Configure the CFS purge position")
             self._require_extrusion(self.purge, forward=True)
-            self._move_to(self.layout.purge_position, deadline)
+            if not self.layout.k1_purge_bucket:
+                self._move_to(self.layout.purge_position, deadline)
             self._extrude(self.purge, deadline, forward=True)
         elif action in (Action.CAPTURE_FIRST, Action.CAPTURE_SECOND, Action.RELEASE):
             self._extrude(extrusion, deadline, forward=action is not Action.RELEASE)
@@ -220,6 +268,8 @@ class KlippyToolhead:
     def _extrude(self, extrusion, deadline, *, forward):
         self._require_permit(deadline)
         self._require_extrusion(extrusion, forward=forward)
+        if forward and self.layout.k1_purge_bucket:
+            self._require_parked(deadline)
         # The pinned K1 toolhead exposes one E axis following XYZ.
         position = self.toolhead.get_position()
         if len(position) != 4 or not isfinite(position[3] + extrusion.mm):

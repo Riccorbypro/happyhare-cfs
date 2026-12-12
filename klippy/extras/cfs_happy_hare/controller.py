@@ -13,6 +13,7 @@ from ..mmu.mmu_gate_maps import MmuGateMaps
 from ..mmu.mmu_print_state_machine import MmuPrintStateMachine
 from .happy_hare import ExternalFilamentCommands, ExternalToolChange, FILAMENT_COMMANDS
 from .klippy_backend import KlippyHardwareBackend
+from .load_operator import AttendedLoad
 from .protocol import CfsError
 from .read_first import MOTION_LOCKED, ReactorClock, ReadFirstCfs, valid_uid, valid_version
 from .rewind_check import check_rewind_start
@@ -126,6 +127,7 @@ class CfsReadOnlyController:
         self._slot3_trial = Slot3Trial(self, unit.expected_identity) if self.hardware is not None else None
         self._rewind_operator = RewindOperator(clock) if self.hardware is not None else None
         self._attended = AttendedSupervisor(self) if self.hardware is not None else None
+        self._attended_load = AttendedLoad(self) if self.hardware is not None else None
         self.external_cfs_toolchange = ExternalToolChange(self.cfs)
         COMMAND_REGISTRY["MmuChangeToolCommand"](self)
         for tool in range(self.num_gates):
@@ -142,6 +144,8 @@ class CfsReadOnlyController:
             self._rewind_operator.register(self.printer.lookup_object("webhooks"))
             self.printer.lookup_object("webhooks").register_endpoint("cfs_rewind/attend", self._attended.prepare)
             self.printer.lookup_object("webhooks").register_endpoint("cfs_rewind/verify", self._attended.verify)
+            self.printer.lookup_object("webhooks").register_endpoint("cfs_load/attend", self._attended_load.prepare)
+            self.printer.lookup_object("webhooks").register_endpoint("cfs_load/witness", self._attended_load.witness)
         self.printer.register_event_handler("klippy:connect", self.handle_connect)
         self.printer.register_event_handler("klippy:disconnect", self.stop)
         self.printer.register_event_handler("klippy:shutdown", self.stop)
@@ -372,6 +376,7 @@ class CfsReadOnlyController:
             "cfs_sensor_levels": {name: switch.level for name, switch in self.cfs_inputs.items()},
             "cfs_read_state": self.cfs.state,
             "cfs_rewind": {k: v.copy() for k, v in self._attended.observations.items()} if self._attended else {},
+            "cfs_load": self._attended_load.status() if self._attended_load else {},
             "cfs_slot3_trial": self._slot3_trial.state if self._slot3_trial is not None else "unavailable",
             "cfs_serial_open": self.cfs.transport is not None or normal_serial_open or (
                 self._slot3_trial is not None and self._slot3_trial.transport_open),

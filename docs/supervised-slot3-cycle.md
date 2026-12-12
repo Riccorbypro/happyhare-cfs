@@ -1,5 +1,121 @@
 # Johnny supervised Happy Hare slot 3 cycle
 
+**Result on 12 December 2026.** Slot 3 completed a cut, rewind, reload
+and purge in two supervised runs. The [earlier nozzle prime](supervised-slot3-load.md#completed-attended-prime-on-johnny)
+established the loaded starting state. The [completed cycle](#completed-geared-rewind-reload-and-purge)
+left filament in the gears and nozzle. Treat it as loaded even though
+Happy Hare reports Unknown. The cold rewind below applies only before
+gear engagement.
+
+## Attended geared unload, reload and purge
+
+This is a separate slot 3 test on Johnny, using the operator-confirmed
+nozzle prime as the starting evidence. The generic CYCLE operation starts
+empty, loads and then unloads. ROUNDTRIP starts loaded. Its local helper
+requires the private successful prime record, a fresh controller, a homed
+printer, the existing cutter and arrival switches, the original K1 route,
+no active print or AFC objects and an operator at both stops. It consumes
+the record before dispatch. The normal motion lock stays on. Never use
+the PC14-only recovery to remove filament from the gears.
+
+1. Check the heater targets, clear nozzle and plate, free hopper, slot 3
+   spool, PTFE and cutter. Start with a quiet occupied route, inlet mask
+   0x0f, hub 0x04 and neutral buffer. During this command Kalico keeps
+   the toolhead sensor enabled and uses print job state for automatic
+   runout handling. Its original SMART setting is restored on exit.
+2. Heat to a 260 °C target for the orange PETG. Move at Z40 or higher to
+   X39 Y290. Require the cutter released. Make a single slow stroke to
+   Y302, observe the full-depth switch, withdraw to Y290, then observe
+   a stable release. Travel forward to Y285 before crossing to X188 and
+   going straight back to the bucket at Y303.5. No pre-cut E, repeated
+   cutter stroke, direct motor command or auto-preload change is used.
+3. Send IDLE once and then slot 3 retract START with the gears holding.
+   Require a successful reply, signed reverse travel, tension, continued
+   PC14 presence and a stationary wheel. The START prompt waits for a
+   human observation that the drive stopped on its own. Remove CFS power
+   if the pull lasts over seven seconds or the mechanism misbehaves.
+4. After the operator confirms, recheck the route and heat for the short
+   release. The [AFC K1 default](https://github.com/mikeinredding/AFC-Klipper-Add-On/blob/06349fffbd4e56151900b5939fa9196bb7b5f656/extras/AFC_CFS.py#L1260-L1274)
+   also found in Johnny's inactive driver specifies a 12 mm release at
+   300 mm/min (5 mm/s) [between START and FINISH](https://github.com/mikeinredding/AFC-Klipper-Add-On/blob/06349fffbd4e56151900b5939fa9196bb7b5f656/extras/AFC_CFS.py#L2433-L2494).
+   The host turns the heater off before issuing FINISH. Require
+   a successful FINISH, one fresh PC14 clear edge, cleared hub, unchanged
+   inlets and a quiet wheel. The FINISH prompt requires a clean powered
+   stop and orderly take-up. Cut power for sustained operation over 30 s.
+5. Confirm the empty path again before the new slot 3 feed. The arrival
+   uses 0, 4, 5 and 6. Confirm a clean stop at ARRIVAL before heated gear
+   capture and purge. The previous load's E and refill counts are excluded
+   from this fresh load. The supervised purge limit is 150 mm of new E
+   including gear uptake, with up to six automatic refills. Confirm IDLE
+   and wheel settling before leaving the bucket straight to Y285 at Z40.
+
+The operator must watch both stops throughout. Stop the printer for
+unexpected travel, interference, a stuck cutter or extrusion trouble.
+Cut CFS power for a jam, grinding, another spool moving, slack accumulating,
+an arrival lasting over 15 seconds, or a refill lasting over two seconds or
+driving against compression. Host deadlines cannot stop a motor during
+a blocked exchange. Never automate a STOPPED response.
+
+The helper runs in a local shell on the printer. Each command below uses
+the socket option before the subcommand. A second shell may inspect the
+current challenge and submit exactly one response per observation.
+
+```bash
+python3 tools/cfs_load_operator.py --klippy-socket "$HOME/printer_data/comms/klippy.sock" roundtrip --loaded-at-cutoff --from-prime prime.json --output roundtrip.json
+python3 tools/cfs_load_operator.py --klippy-socket "$HOME/printer_data/comms/klippy.sock" status
+python3 tools/cfs_load_operator.py --klippy-socket "$HOME/printer_data/comms/klippy.sock" confirm --stage START --challenge "$challenge" --answer STOPPED
+```
+
+Use the actual pending stage and challenge. Respond ABORT if uncertain.
+Any interrupted phase needs inspection. There is no automatic retry.
+
+### First powered cut and START
+
+On 12 December 2026 the cutter was released at the approach, pressed at
+full depth and stably released on withdrawal. START replied successfully
+in 0.542 s. The post-reply check stopped on its wheel travel or sample gap
+guard. That check did not record enough data to distinguish the two causes.
+No E release or FINISH had occurred. Independent reads found mode 0,
+hub 0x04, tension and a wheel near −120.408 mm compared with −131.250 mm
+before START. The operator confirmed the powered stop. PC14 remained present.
+The head exited to Y285 at Z40 with heater targets at zero.
+
+The separate AFTER_PULL operation requires the failed private roundtrip
+record and a sibling `pulled.json` with a timestamp, two independent IDLE
+reads, stationary tension, unchanged sensors and an operator-confirmed quiet
+drive. It only accepts the post-START failure above with the prior cutter
+observations and no E release or FINISH. The unload transport can issue
+only FINISH. It cannot repeat the cut, IDLE setup or START. Check the old
+path again at the bucket before responding to START. The continuation
+uses the same three challenges with `confirm --after-pull`.
+
+```bash
+python3 tools/cfs_load_operator.py --klippy-socket "$HOME/printer_data/comms/klippy.sock" after_pull --quiet-at-cutoff --from-pull roundtrip.json --output after-pull.json
+```
+
+### Completed geared rewind, reload and purge
+
+After cooldown, a Klippy restart and homing, the operator and controller
+rechecked the quiet drive, tension, wheel position and occupied route.
+The separate AFTER_PULL run continued from the recorded pull. The cutter
+and START ran only once across the two runs.
+
+| Phase | Observed on Johnny |
+| --- | --- |
+| Release and rewind | With a 260 °C target, the extruder released 12 mm at 5 mm/s. FINISH replied in 9.50 s. The encoder measured 1,028.95 mm in reverse, PC14 cleared and the hub mask became `0x00`. The operator observed clean take-up and a natural stop. |
+| Reload | After the empty-path check, slot 3 advanced 1,041.21 mm on the encoder. A fresh PC14 edge triggered stage 6 in the 0 → 4 → 5 → 6 sequence. The buffer reached compression. The wheel spanned 0.00237 mm over 1.072 s. The operator confirmed the stop. |
+| Grip and purge | Compression released to neutral after the first 1 mm extruder step. Another 149 mm was commanded at 2 mm/s over the bucket. The total 150 mm includes loading the nozzle. Five stock refills occurred at 28, 56, 83, 111 and 139 mm of the 149 mm command. The wheel advanced a net 135.88 mm during PRINT mode. |
+| Exit | The operator saw orange PETG extrude, the purge drop clear and the hopper return, and confirmed a quiet CFS. The head left straight along Y to X188 Y285 Z40 with a one-second hopper dwell. Both heater targets returned to zero. |
+
+Two further reads confirmed IDLE. The final wheel window had zero span
+over 1.064 s. The hub mask was `0x04`, the inlet mask `0x0f`, the buffer
+neutral, PC14 present and the cutter released. The adapter closed and
+the sensor's original SMART setting was restored. AFC stayed disabled
+and normal motion stayed locked. Happy Hare retained Unknown with no
+active tool or gate. This run verifies the attended physical sequence
+on one lane. Uninterrupted operation, automatic changes between lanes
+and printing still need separate validation.
+
 ## Attended slot 3 rewind
 
 **Verified on Johnny on 12 December 2026.** Happy Hare issued one retract START and one FINISH through the stock CFS. An interrupted observation separated the stages. After the wheel comparison was corrected, a separate read-only reconciliation recorded `Unloaded`, tool 2 and gate 2. The supervised command has no active permit. The ordinary motion lock is still in force. No heat, printer motion, cutting or forward feed was part of this test.
@@ -31,7 +147,7 @@ The final read-only verification ran on Johnny after installing the correction. 
 
 Klippy was ready, unpaused and idle with zero heater targets and serial released. AFC was absent and the local credential was removed. The installed overlay matched all 147 manifest entries, and the configuration checksum was unchanged. The test logs and restore plan are stored privately on the test printer. The bundle excludes the printer's private identity and operator credentials.
 
-The Windows suite passed 86 tests. The disposable pinned Linux tree passed 21 lifecycle tests, including the parked-state reconciliation, then uninstalled cleanly. The final 0.003 mm comparison was exercised through simulation and the live read-only reconciliation. The full uninterrupted powered command with that comparison remains untested. A powered geared load, cutter stroke and automatic tool change have not been demonstrated.
+At this earlier cold-rewind milestone the Windows suite passed 86 tests. The disposable pinned Linux tree passed 21 lifecycle tests, including the parked-state reconciliation, then uninstalled cleanly. The final 0.003 mm comparison was exercised through simulation and the live read-only reconciliation. The full uninterrupted cold-rewind command with that comparison remains untested.
 
 ## Earlier setup status
 
@@ -102,7 +218,7 @@ The local API can acknowledge an existing prompt. Permit creation still needs a 
 
 Johnny now has the preflight and operator endpoints installed. The registered `CFS_REWIND_CHECK` matched the pinned device and reported PC14 present, inlet `0x0f`, hub `0x04`, buffer neutral and zero encoder span. Klippy returned with the serial adapter released, AFC absent, no pending operator prompt and normal motion locked. The permit remained unavailable.
 
-## Cycle and success criteria
+## Offline cycle and success criteria
 
 | Boundary | Required evidence |
 | --- | --- |

@@ -85,6 +85,19 @@ class ToolheadConfig:
             raise CfsError(f"Configure safe_z and {target} before moving the toolhead")
         self.move_to_point(toolhead, eventtime, point, xy_speed=xy_speed, z_speed=z_speed, direct_xy=direct_xy)
 
+    def require_bucket_route(self, status):
+        """Validate both approach and escape before entering the K1 service strip."""
+        if self.safe_z is None or not isfinite(self.safe_z) or self.safe_z < K1_MINIMUM_SAFE_Z:
+            raise CfsError("K1 purge bucket requires safe_z of at least 40 mm")
+        if self.safe_y is None or not isfinite(self.safe_y) or self.purge_position is None:
+            raise CfsError("K1 purge bucket requires safe_y and purge_position")
+        if self.safe_y >= self.purge_position[1]:
+            raise CfsError("K1 safe_y must be in front of the purge position")
+        lower, upper = status["axis_minimum"], status["axis_maximum"]
+        if (not lower[1] <= self.safe_y <= upper[1] or not lower[2] <= self.safe_z <= upper[2]
+                or not all(lo <= v <= hi for lo, v, hi in zip(lower, self.purge_position, upper))):
+            raise CfsError("K1 purge bucket route is outside the homed axis limits")
+
     def move_to_point(self, toolhead, eventtime, point, *, xy_speed, z_speed,
                       restore=False, direct_xy=False, before_move=None):
         if self.safe_z is None:
@@ -92,6 +105,8 @@ class ToolheadConfig:
         status = toolhead.get_status(eventtime)
         if not set("xyz").issubset(status["homed_axes"]):
             raise CfsError("Home X, Y and Z before CFS toolhead travel")
+        if self.k1_purge_bucket:
+            self.require_bucket_route(status)
         x, y, current_z = toolhead.get_position()[:3]
         target_z = point[2] if len(point) == 3 else max(current_z, self.safe_z)
         if target_z < self.safe_z and not restore:
@@ -100,9 +115,14 @@ class ToolheadConfig:
         if restore and target_z < self.safe_z and self.safe_y is not None and target_y > self.safe_y:
             raise CfsError("Leave the rear CFS service area before restoring below safe_z")
         crossing_z = max(current_z, target_z, self.safe_z)
+        if self.k1_purge_bucket and not restore:
+            # An explicit K1 service Z is a minimum, never a command to
+            # bring the bed up under the chute or an already taller print.
+            target_z = crossing_z
         lower, upper = status["axis_minimum"], status["axis_maximum"]
         xy_path = []
-        if not direct_xy and self.safe_y is not None and x != target_x and max(y, target_y) > self.safe_y:
+        if (not direct_xy and self.safe_y is not None and x != target_x
+                and (max(y, target_y) > self.safe_y or (self.k1_purge_bucket and y == self.safe_y))):
             crossing_y = min(y, self.safe_y)
             if crossing_y != y:
                 xy_path.append((x, crossing_y))
@@ -119,12 +139,18 @@ class ToolheadConfig:
         def move(coordinates, speed):
             if before_move is not None:
                 before_move()
+            if self.k1_purge_bucket and not set("xyz").issubset(toolhead.get_status(eventtime)["homed_axes"]):
+                raise CfsError("Home X, Y and Z before CFS toolhead travel")
             toolhead.manual_move(coordinates, speed)
         if crossing_z > current_z:
             move([None, None, crossing_z], z_speed)
+            if self.k1_purge_bucket and xy_path:
+                toolhead.wait_moves()
         for path_x, path_y in xy_path:
             move([path_x, path_y, None], xy_speed)
         if target_z != crossing_z:
+            if self.k1_purge_bucket and xy_path:
+                toolhead.wait_moves()
             move([None, None, target_z], z_speed)
         toolhead.wait_moves()
 

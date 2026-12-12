@@ -1,0 +1,339 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Independent, single-use permits for Johnny's supervised slot 3 load."""
+
+from dataclasses import dataclass
+from hmac import compare_digest
+from math import isfinite
+
+from .arrival_trial import (_ArrivalTrace, _EncoderArrivalUnit, _ObservationState,
+                            _TrialDriver, _TrialSerial, _steady_wheel, SettlingLimits)
+from .driver import Command, Feed, WireProfile
+from .klippy_backend import KlippyToolhead
+from .nozzle_trial import NozzleDriver, NozzleSerial, grip_evidence, prime
+from .protocol import CfsError, Session
+from .read_first import ADDRESS, INITIAL_QUIET, REPLY_TIMEOUT
+from .rewind_operator import AttendedSupervisor
+from .slot3_rewind import STOPPED_SPAN_MM
+from .unit import Action, Extrusion, Path, Selection
+
+
+@dataclass(frozen=True)
+class _FeedOnly:
+    feed_timeout: float = 10.
+    poll_interval: float = 0.015
+    wheel_stall_timeout: float = 0.35
+    wheel_progress_mm: float = 0.5
+    stage_settle: float = 0.07
+
+
+PROFILE = WireProfile(REPLY_TIMEOUT, 6., (0, 0, 0, 0, 0))
+# Reject observations outside the preceding rewind's total wheel travel
+# (1042.5 mm) and initial pull (24.09 mm), rounded up. These diagnostic
+# thresholds cannot stop an in-flight drive. The operator owns the cutoff.
+MAX_FEED_MM = 1043.
+SETTLING = SettlingLimits(STOPPED_SPAN_MM, 2.5, 24.1)
+PETG_TARGET = 260.
+NOZZLE_RECORDS = {"NOZZLE": "grip_record", "CONTINUE": "stopped_record", "PRIME": "refill_record"}
+CYCLE_STEPS = {"ROUNDTRIP": "LOADED_AT_CUTOFF", "AFTER_PULL": "QUIET_AT_CUTOFF"}
+
+
+class _LoadDriver(_TrialDriver):
+    def _request(self, command, data=b"", **kwargs):
+        result = super()._request(command, data, **kwargs)
+        if command == Command.FEED:
+            stage = data[1]
+            if stage in (Feed.START, Feed.PREPARE):
+                self.trace.record("start_reply" if stage == Feed.START else "prepare_reply", raw=result.hex())
+                if result != (b"\x00" if stage == Feed.START else b""):
+                    raise CfsError("Unexpected stock feed reply")
+        return result
+
+
+class _Arrival(_EncoderArrivalUnit):
+    settling_limits = SETTLING
+
+    def _prepare_feed(self):
+        # Previously parked in IDLE. No preload, tighten or mode changes.
+        if self.driver.connection_mask() or self.driver.buffer_state() != self.rest:
+            raise CfsError("The parked CFS path changed before feed")
+
+    def _arrival_observed(self, switch, baseline, start):
+        arrived = super()._arrival_observed(switch, baseline, start)
+        last = self.driver.trace.events[-1]
+        if (not arrived and last["event"] == "stage5_reply"
+                and self.origin - last["position_mm"] >= MAX_FEED_MM):
+            raise CfsError("No PC14 edge within the previous slot 3 rewind travel")
+        return arrived
+
+
+class AttendedLoad:
+    """Own the slot 3 stages, local authorization, heat and grip observations."""
+
+    def __init__(self, host):
+        self.host = host
+        self.clock = host.hardware.clock
+        self.trace = _ArrivalTrace(self.clock)
+        self.result = {}
+        self.grip = {}
+        self.nozzle = {}
+        self.previous_e = 0
+        self.start_buffer = None
+        self.refilled = False
+        self.output_seen = False
+        self._witness_proof = None
+        self.cycle = {}
+        self.pull = None
+        self.cutting = False
+        self.heating = False
+        self.checkpoint = None
+        self.parked = None
+
+    def status(self):
+        return dict(arrival=self.result.copy(), grip=self.grip.copy(), cycle=self.cycle.copy(),
+                    nozzle={k: list(v) if k == "samples" else v for k, v in self.nozzle.items()},
+                    trace=list(self.trace.events), motion_attempted=self.trace.motion_attempted)
+
+    def _status(self, name):
+        return self.host.printer.lookup_object(name).get_status(self.clock.now())
+
+    def _guard(self):
+        host = self.host
+        if (host._motion is not None or host.pause_resume.is_paused
+                or host.cfs.state in ("stopped", "reading", "failed")
+                or list(host.ttg_map) != [0, 1, 2, 3] or not host.hardware.layout.k1_purge_bucket
+                or self._status("print_stats")["state"] != "standby"
+                or self._status("heater_bed")["target"] != 0
+                or self._status("extruder")["target"] != (PETG_TARGET if self.heating else 0)
+                or (not self.cutting and host.cfs_inputs["cutter_pin"].level is not False)
+                or not set("xyz").issubset(self._status("toolhead")["homed_axes"])):
+            raise CfsError("Lost idle, homing, cutter, heat or tool map conditions")
+        if self.parked is not None and tuple(self.head.get_position()[:3]) != self.parked:
+            raise CfsError("Bucket position changed")
+        if self.checkpoint is not None and (self.filament.level is not True
+                                            or self.filament.edges_after(self.checkpoint)):
+            raise CfsError("PC14 did not stay present after arrival")
+
+    def _active(self):
+        self.host._slot3_trial._check_deadline()
+        self._guard()
+        return True
+
+    def witness(self, request):
+        """The same local operator can end PRIME early on visible nozzle output."""
+        proof = request.get_str("proof", "")
+        if (self._witness_proof is None or not proof.isascii() or self.output_seen
+                or self.host._slot3_trial.state != "running" or not self.nozzle.get("commanded_mm")
+                or self.nozzle.get("idle_ack") or not compare_digest(self._witness_proof, proof)):
+            request.send(dict(accepted=False))
+            return
+        self.output_seen = True
+        request.send(dict(accepted=True))
+
+    def prepare(self, request):
+        op = request.get_str("operation")
+        try:
+            host = self.host
+            host._require_slot3_host_idle()
+            confirmations = dict(ARRIVAL="CLEAR_AT_CUTOFF", GRIP="QUIET_AT_CUTOFF", **CYCLE_STEPS,
+                                 **dict.fromkeys(NOZZLE_RECORDS, "AT_CUTOFF"))
+            if (op not in confirmations or request.get_str("confirmation") != confirmations[op]
+                    or not AttendedSupervisor._authorized(request.get_str("proof"), op.lower())):
+                raise CfsError("Missing local load authorization")
+            self.head = host.hardware.toolhead_adapter.toolhead
+            self.filament = host.hardware.toolhead_adapter.filament
+            self._guard()
+            if self._status("idle_timeout")["state"] not in ("Ready", "Idle"):
+                raise CfsError("Wait for the printer to be idle")
+            if op == "ARRIVAL":
+                if self.filament.level is not False or self._status("extruder")["temperature"] > 50.:
+                    raise CfsError("Arrival requires a cold toolhead and clear PC14")
+            elif op in CYCLE_STEPS:
+                from .roundtrip import require_loaded, require_pull
+                if (host._slot3_trial.state != "unavailable" or self.filament.level is not True
+                        or self._status("extruder")["temperature"] > 50.):
+                    raise CfsError("Round trip requires a fresh cold controller with PC14 occupied")
+                self.pull = None
+                if op == "AFTER_PULL":
+                    self.pull = require_pull(request.get_str("pull_record"), host.hardware.layout)
+                else:
+                    require_loaded(request.get_str("loaded_record"), host.hardware.layout)
+                self.checkpoint = self.filament.checkpoint()
+            elif op in NOZZLE_RECORDS:
+                if host._slot3_trial.state != "unavailable" or self.filament.level is not True:
+                    raise CfsError("Nozzle advance needs a fresh locked controller and occupied PC14")
+                record = request.get_str(NOZZLE_RECORDS[op])
+                self.result, self.grip, self.inlets, self.anchor, self.start_buffer = grip_evidence(
+                    record, host.hardware.layout, continuation=op == "CONTINUE", refilled=op == "PRIME")
+                self.refilled = op == "PRIME"
+                self.previous_e = 0 if op == "NOZZLE" else 26
+                if self.refilled and self.start_buffer == 2:
+                    self.previous_e += 26
+                self.checkpoint = self.filament.checkpoint()
+            elif (self.checkpoint is None or self.parked is None or self.result.get("buffer_state") != 1
+                  or self.clock.now() - self.arrived_at > 600.):
+                raise CfsError("A recent compressed, settled arrival is required")
+            self.issued = self.clock.now()
+            deadline = self.issued + (930. if op in CYCLE_STEPS else {"ARRIVAL": 42., "GRIP": 190.}.get(op, 320.))
+            permit = host._offer_slot3_trial(op, self, deadline=deadline)
+            if self.refilled or op in CYCLE_STEPS:
+                self._witness_proof = request.get_str("proof")
+        except (CfsError, OSError, KeyError, AttributeError, TypeError, IndexError, ValueError, OverflowError) as error:
+            request.send(dict(accepted=False, reason=str(error) if isinstance(error, CfsError)
+                              else "Check local proof and required K1 inputs"))
+            return
+        request.send(dict(accepted=True, permit=permit))
+
+    def run(self, op, deadline):
+        host = self.host
+        self._active()
+        if self.clock.now() - self.issued > 5.:
+            raise CfsError("The local load command was delayed")
+        hw = host.hardware
+        adapter = KlippyToolhead(self.head, self.clock, hw.layout, hw.inputs, permit_motion=self._active,
+                                 xy_speed=60., z_speed=10.)
+        if op in CYCLE_STEPS:
+            from .roundtrip import round_trip
+            try:
+                return round_trip(self, adapter, deadline)
+            finally:
+                self._witness_proof = None
+        if op == "ARRIVAL":
+            if self.filament.level is not False:
+                raise CfsError("PC14 is occupied")
+            adapter.park_for_load(deadline)
+            self.parked = tuple(self.head.get_position()[:3])
+        elif op == "GRIP":
+            adapter._require_parked(deadline)
+        # Neither a tip at PC14 nor initial gear uptake qualifies as a nozzle load.
+        host.commit(Selection(Path.UNKNOWN))
+        session = Session(self.clock, ADDRESS, *hw.expected_identity, strict=True)
+        if op in NOZZLE_RECORDS:
+            transport = NozzleSerial(hw.path, self.clock, self._active, hw.opener)
+        else:
+            transport = _TrialSerial(hw.path, self.clock, self._active, hw.opener,
+                                     allow_motion=op == "ARRIVAL", allow_setup=False,
+                                     trace=self.trace if op == "ARRIVAL" else None)
+        host._slot3_trial.transport_open = True
+        try:
+            if transport.read_until(self.clock.now() + INITIAL_QUIET) is not None:
+                raise CfsError("Unexpected traffic on the CFS bus")
+            session.reconcile(transport, REPLY_TIMEOUT)
+            if op == "ARRIVAL":
+                self._arrival(_LoadDriver(session, PROFILE, self.trace))
+            elif op in NOZZLE_RECORDS:
+                driver = NozzleDriver(session, PROFILE)
+                self.low = self.high = self.anchor
+                driver.mode(0)
+                if self._observe(driver, allow_tension=self.start_buffer == 2) != self.start_buffer:
+                    raise CfsError("Nozzle test buffer changed before parking")
+                adapter.park_for_load(deadline)
+                self.parked = tuple(self.head.get_position()[:3])
+                self._capture(driver, adapter, deadline, nozzle=transport)
+            else:
+                self._capture(_TrialDriver(session, PROFILE, _ArrivalTrace(self.clock)), adapter, deadline)
+        finally:
+            self._witness_proof = None
+            session.disconnect()
+            transport.close()
+            host._slot3_trial.transport_open = False
+        self._active()
+        if op != "ARRIVAL":
+            self.parked = None
+            adapter.leave_purge(deadline)
+
+    def shared_path_clear(self):
+        return self.filament.level is False
+
+    def execute(self, *_args):
+        raise CfsError("No toolhead actions during CFS feed")
+
+    def _arrival(self, driver):
+        unit = _Arrival(driver, self, _ObservationState(), _FeedOnly())
+        baseline = self.filament.checkpoint()
+        unit.confirm_empty()
+        unit.rest = driver.buffer_state()
+        self.inlets = driver.inlet_mask()
+        if unit.rest not in (0, 2) or self.inlets & 4 == 0:
+            raise CfsError("Unexpected empty-path buffer or missing slot 3")
+        unit.origin = _steady_wheel(driver, self.clock, STOPPED_SPAN_MM)
+        self.trace.record("baseline", wheel=unit.origin, buffer=unit.rest, inlets=self.inlets)
+        if self.filament.edges_after(baseline) or driver.inlet_mask() != self.inlets:
+            raise CfsError("The parked path changed")
+        result = unit.observe_slot3_arrival()
+        self.trace.deadline = None
+        if (driver.inlet_mask() != self.inlets or result["buffer_state"] != 1
+                or any(e["value"] != 1 for e in self.trace.events if e["event"] == "buffer_state")
+                or unit.origin - result["wheel"] > MAX_FEED_MM
+                or self.filament.level is not True or len(self.filament.edges_after(baseline)) != 1):
+            raise CfsError("Missing stable compression or unexpected slot 3 travel or sensors")
+        self.checkpoint = self.filament.checkpoint()
+        self.arrived_at = self.clock.now()
+        self.result = dict(result, forward_mm=unit.origin - result["wheel"], parked=self.parked)
+
+    def _observe(self, driver, *, allow_tension=False):
+        self._active()
+        if driver.connection_mask() != 4 or driver.inlet_mask() != self.inlets:
+            raise CfsError("Slot 3 route changed during capture")
+        wheel = driver.wheel_position()
+        self.low, self.high = min(self.low, wheel), max(self.high, wheel)
+        if self.high - self.low > STOPPED_SPAN_MM:
+            raise CfsError("CFS wheel changed during gear capture")
+        state = driver.buffer_state()
+        self._active()
+        if state == 2 and not allow_tension:
+            raise CfsError("Buffer reached tension")
+        return state
+
+    def _capture(self, driver, adapter, deadline, nozzle=None):
+        expected = self.start_buffer if nozzle is not None else 1
+        self.low = self.high = (self.anchor if nozzle is not None
+                                else self.cycle.get("grip_anchor", self.result["wheel"]))
+        heater = self.head.get_extruder().get_heater()
+        for _ in range(6):
+            if self._observe(driver, allow_tension=expected == 2) != expected:
+                raise CfsError("Buffer changed before heating")
+            self.clock.sleep(.2)
+        self._active()
+        try:
+            self.heating = True
+            heater.set_temp(PETG_TARGET)
+            stable = None
+            while True:
+                if self._observe(driver, allow_tension=expected == 2) != expected:
+                    raise CfsError("Buffer changed during heating")
+                now = self.clock.now()
+                temp, target = heater.get_temp(now)
+                if not isfinite(temp) or temp <= 0. or temp > 270. or target != PETG_TARGET:
+                    raise CfsError("Unexpected hotend temperature or target")
+                if abs(temp - PETG_TARGET) > 2.:
+                    stable = None
+                elif stable is None:
+                    stable = now
+                elif now - stable >= 3.:
+                    break
+                if now >= deadline - (120. if nozzle is not None else 15.):
+                    raise CfsError("PETG temperature did not stabilize")
+                self.clock.sleep(.25)
+
+            if nozzle is not None:
+                return prime(self, driver, nozzle, adapter, heater, deadline)
+            for i in range(1, 6):
+                if self._observe(driver) != 1:
+                    raise CfsError("Lost compression before a capture step")
+                temp, target = heater.get_temp(self.clock.now())
+                if not isfinite(temp) or abs(temp - PETG_TARGET) > 2. or target != PETG_TARGET:
+                    raise CfsError("The PETG temperature left its capture band")
+                adapter.execute(Action.CAPTURE_FIRST, Extrusion(1., 1.), deadline)
+                self.grip = dict(extruded_mm=i, temperature=temp, neutral=False)
+                self.clock.sleep(.15)
+                if self._observe(driver) == 0:
+                    for _ in range(5):
+                        self.clock.sleep(.1)
+                        if self._observe(driver) != 0:
+                            raise CfsError("The neutral buffer indication was transient")
+                    self.grip.update(neutral=True, wheel_span=self.high - self.low)
+                    return
+            raise CfsError("No compression release in 5 mm of commanded extrusion")
+        finally:
+            heater.set_temp(0.)
+            self.heating = False

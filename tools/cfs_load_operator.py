@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Run an attended Happy Hare slot 3 load step or round trip on Johnny."""
+
+import argparse
+import json
+from math import isfinite
+import os
+from pathlib import Path
+import re
+from secrets import token_hex
+import stat
+import sys
+import time
+
+if __package__:
+    from .cfs_buffer_map import assert_released, query
+else:
+    from cfs_buffer_map import assert_released, query
+
+
+OPERATIONS = {"ARRIVAL": ("CLEAR_AT_CUTOFF", 50), "GRIP": ("QUIET_AT_CUTOFF", 210),
+              "NOZZLE": ("AT_CUTOFF", 350), "CONTINUE": ("AT_CUTOFF", 350), "PRIME": ("AT_CUTOFF", 350),
+              "ROUNDTRIP": ("LOADED_AT_CUTOFF", 960), "AFTER_PULL": ("QUIET_AT_CUTOFF", 960)}
+ROUNDTRIP_STAGES = ("START", "FINISH", "ARRIVAL")
+MMU_FIELDS = ["cfs_load", "filament", "tool", "gate", "ttg_map", "motion_locked",
+              "cfs_serial_open", "cfs_slot3_trial", "cfs_sensor_levels", "reason_for_pause"]
+
+
+def _status(sock, *, preflight=False, verify_idle=False):
+    objects = {"mmu": MMU_FIELDS, "extruder": ["target"], "heater_bed": ["target"]}
+    if preflight or verify_idle:
+        objects.update({
+            "webhooks": ["state"], "print_stats": ["state"],
+            "virtual_sdcard": ["is_active", "file_path"], "pause_resume": ["is_paused"],
+        })
+    if preflight:
+        objects["configfile"] = ["settings"]
+        objects["toolhead"] = ["homed_axes", "axis_minimum", "axis_maximum"]
+    if verify_idle:
+        objects["motion_report"] = ["live_velocity", "live_extruder_velocity"]
+    return query(sock, "objects/query", {"objects": objects})["status"]
+
+
+def _check_locked(state):
+    mmu = state["mmu"]
+    if mmu["motion_locked"] is not True or mmu["cfs_serial_open"] is not False:
+        raise RuntimeError("Normal motion must be locked and the CFS adapter closed")
+    if any(state[name]["target"] != 0 for name in ("extruder", "heater_bed")):
+        raise RuntimeError("Nozzle and bed targets must both be zero")
+
+
+def _check_idle(state):
+    if (state["webhooks"]["state"] != "ready" or state["print_stats"]["state"] != "standby"
+            or state["pause_resume"]["is_paused"] is not False
+            or state["virtual_sdcard"] != {"is_active": False, "file_path": None}):
+        raise RuntimeError("Johnny must be ready, idle and unpaused")
+
+
+def _preflight(sock, operation):
+    if any(name.casefold().startswith("afc") for name in query(sock, "objects/list")["objects"]):
+        raise RuntimeError("AFC is active")
+    state = _status(sock, preflight=True)
+    _check_locked(state)
+    _check_idle(state)
+    unit = state["configfile"]["settings"]["mmu_unit cfs"]
+    if unit["identity_mode"] != "pinned" or unit["hardware_backend"] != "klippy":
+        raise RuntimeError("The attended load requires a pinned Klippy CFS")
+    mmu = state["mmu"]
+    mapping = mmu["ttg_map"]
+    if len(mapping) != 4 or mapping[2] != 2 or mapping.count(2) != 1:
+        raise RuntimeError("Happy Hare must map only T2 to physical slot 3")
+    levels = mmu["cfs_sensor_levels"]
+    if levels["toolhead_runout_pin"] is not (operation != "ARRIVAL") or levels["cutter_pin"] is not False:
+        raise RuntimeError("Unexpected arrival or cutter input for " + operation)
+
+    head = state["toolhead"]
+    if not set("xyz").issubset(head["homed_axes"]):
+        raise RuntimeError("Home XYZ before the supervised load")
+    lower, upper = head["axis_minimum"], head["axis_maximum"]
+    z, y, purge = unit["safe_z"], unit["safe_y"], unit["purge_position"]
+    if (unit["k1_purge_bucket"] is not True or len(purge) not in (2, 3)
+            or not all(map(isfinite, (z, y, *purge))) or not 40 <= z <= upper[2] or z < lower[2]
+            or not lower[1] <= y < purge[1] or (len(purge) == 3 and purge[2] < z)
+            or not all(lower[i] <= value <= upper[i] for i, value in enumerate(purge))):
+        raise RuntimeError("Invalid K1 purge bucket route or Z clearance")
+    adapter = Path(unit["serial"])
+    device = adapter.resolve(strict=True)
+    if not adapter.is_symlink() or not stat.S_ISCHR(device.stat().st_mode):
+        raise RuntimeError("The pinned CFS adapter must resolve to a serial device")
+    assert_released(device)
+    return device
+
+
+def _private_record(path, *, credential=False):
+    def open_local(filename, flags):
+        return os.open(filename, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+    with open(path, encoding="utf-8", opener=open_local) as stream:
+        info = os.fstat(stream.fileno())
+        max_age = OPERATIONS["ROUNDTRIP"][1] if credential else 1800
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o600 or not 0 <= time.time() - info.st_mtime <= max_age):
+            raise RuntimeError("Expected a fresh local private 0600 file")
+        return info.st_mtime, stream.read(65) if credential else json.load(stream)
+
+
+def _stationary_slot3(reading, buffers):
+    return (isinstance(reading, dict) and reading.get("pc14_present") is True
+            and reading.get("hub_mask") == 4 and reading.get("inlet_mask") == 15
+            and type(reading.get("buffer")) is int and reading["buffer"] in buffers
+            and isfinite(reading["wheel"]) and 0 <= reading["wheel_span"] <= .003)
+
+
+def _settled_slot3(path, recorded, buffers):
+    _, settled = _private_record(path)
+    if (not isinstance(settled, dict) or settled.get("quiet") is not True
+            or not recorded <= settled["recorded"] <= time.time()):
+        raise ValueError(f"Expected a subsequent quiet observation in {path.name}")
+    reading, modes = settled["reading"], settled["modes"]
+    if (not _stationary_slot3(reading, buffers)
+            or not isinstance(modes, list) or len(modes) != 2
+            or not all(m["mode"] == 0 and m["hub"] == 4 and m["buffer"] == reading["buffer"]
+                       and abs(m["wheel"] - reading["wheel"]) <= .003 for m in modes)):
+        raise ValueError(f"Expected a stable slot 3 buffer and two idle observations in {path.name}")
+    return settled
+
+
+def _after_pull(path, recorded, mmu):
+    load, levels = mmu["cfs_load"], mmu["cfs_sensor_levels"]
+    cycle = load.get("cycle")
+    # Only the exact pre-release stop qualifies. Any subsequent stage invalidates this record.
+    cut = {"full_depth", "released_before_cut", "released_after_cut"}
+    if (mmu.get("cfs_slot3_trial") != "failed" or mmu.get("motion_locked") is not True
+            or mmu.get("cfs_serial_open") is not False or levels["toolhead_runout_pin"] is not True
+            or levels["cutter_pin"] is not False
+            or mmu.get("reason_for_pause") != "Unexpected wheel travel or sample gap after retract"
+            or any(load.get(key) != {} for key in ("arrival", "grip", "nozzle"))
+            or not isinstance(cycle, dict) or set(cycle) != cut | {"baseline", "stage", "start_seconds"}
+            or not all(cycle[key] is True for key in cut) or cycle["stage"] != "pull"
+            or not isfinite(cycle["baseline"]) or not 0 < cycle["start_seconds"] <= 7.):
+        raise ValueError("Expected the stopped slot 3 cut and START before any extruder release or FINISH")
+    settled = _settled_slot3(path.with_name("pulled.json"), recorded, (2,))
+    if settled.get("no_edges") is not True or not 1. <= settled["reading"]["wheel"] - cycle["baseline"] <= 32.:
+        raise ValueError("Expected unchanged PC14 and a settled reverse pull in pulled.json")
+    return settled
+
+
+def _settled_refill(path, recorded, mmu):
+    nozzle = mmu["cfs_load"].get("nozzle")
+    reason = mmu.get("reason_for_pause")
+    stopped_prime = reason == "No qualifying slot 3 refill within the observation window"
+    if (not isinstance(nozzle, dict) or mmu.get("cfs_slot3_trial") != "failed"
+            or type(nozzle.get("commanded_mm")) is not int
+            or nozzle.get("previous_mm") != 26 or nozzle.get("idle_ack") is not True
+            or nozzle.get("idle_verified") is not False
+            or mmu["cfs_sensor_levels"]["toolhead_runout_pin"] is not True):
+        raise ValueError("Expected a stopped slot 3 test with idle acknowledgement and PC14 present")
+    if stopped_prime:
+        if (nozzle["commanded_mm"] != 26 or nozzle.get("start_buffer") != 0
+                or nozzle.get("refill_count") != 1 or nozzle.get("refills") != []
+                or not isinstance(nozzle.get("samples"), list) or not nozzle["samples"]):
+            raise ValueError("Expected the stopped 26 mm PRIME from a neutral buffer")
+    elif reason != "No settled compression refill from the stopped tension state" or nozzle["commanded_mm"] != 0:
+        raise ValueError("Expected the stopped refill with no additional extrusion")
+    settled = _settled_slot3(path.with_name("settled.json"), recorded, (2,) if stopped_prime else (0, 1))
+    reading = settled["reading"]
+    if stopped_prime:
+        prior = settled.get("prior")
+        if (settled.get("no_edges") is not True or not isinstance(prior, dict)
+                or not 0 < prior["recorded"] < recorded or not _stationary_slot3(prior.get("reading"), (0,))):
+            raise ValueError("Tension needs the earlier neutral reading and unchanged PC14")
+    if reading["buffer"] == 0 and (settled.get("no_edges") is not True
+                                   or not isinstance(settled.get("compressed"), dict)):
+        raise ValueError("Neutral start needs the prior compression record and unchanged PC14")
+    return settled
+
+
+def _load_record(path, operation):
+    recorded, mmu = _private_record(path)
+    if not isinstance(mmu, dict) or not isinstance(mmu.get("cfs_load"), dict):
+        raise ValueError("Expected the original MMU JSON from the load helper")
+    record = {"recorded": recorded, "mmu": mmu}
+    if operation == "AFTER_PULL":
+        record["settled"] = _after_pull(path, recorded, mmu)
+    elif operation == "ROUNDTRIP":
+        load = mmu["cfs_load"]
+        grip, nozzle, levels = load["grip"], load["nozzle"], mmu["cfs_sensor_levels"]
+        if (mmu.get("cfs_slot3_trial") != "complete" or mmu.get("motion_locked") is not True
+                or mmu.get("cfs_serial_open") is not False or levels["toolhead_runout_pin"] is not True
+                or levels["cutter_pin"] is not False or load["arrival"]["stage6_completed"] is not True
+                or grip["extruded_mm"] != 2 or grip["neutral"] is not True
+                or nozzle["commanded_mm"] != 96 or nozzle["previous_mm"] != 52
+                or nozzle["idle_ack"] is not True or nozzle["idle_verified"] is not True
+                or type(nozzle["buffer"]) is not int or nozzle["buffer"] != 0 or nozzle["refill_count"] != 5):
+            raise ValueError("Expected the completed slot 3 PRIME with five refills and a verified idle stop")
+    elif operation == "PRIME":
+        record["settled"] = _settled_refill(path, recorded, mmu)
+    elif operation == "CONTINUE":
+        nozzle = mmu["cfs_load"].get("nozzle")
+        if (not isinstance(nozzle, dict) or mmu.get("cfs_slot3_trial") != "failed"
+                or mmu.get("reason_for_pause") != "CFS replenishment outside the observed buffer envelope"
+                or nozzle.get("commanded_mm") != 26 or nozzle.get("idle_ack") is not True
+                or mmu["cfs_sensor_levels"]["toolhead_runout_pin"] is not True):
+            raise ValueError("Expected the stopped 26 mm nozzle test with idle acknowledgement and PC14 present")
+        _, exit_record = _private_record(path.with_name("exit.json"))
+        if not isinstance(exit_record, dict) or not {"reading", "printer", "recorded"} <= exit_record.keys():
+            raise ValueError("Expected the post-egress pinned reading in exit.json")
+        record["exit"] = exit_record
+    elif not mmu["cfs_load"].get("grip"):
+        raise ValueError("Expected the MMU JSON saved by grip --output")
+    return json.dumps(record, allow_nan=False)
+
+
+def run_local(sock, operation, *, from_grip=None, from_stopped_test=None, from_refill=None, from_prime=None,
+              from_pull=None):
+    confirmation, timeout = OPERATIONS[operation]
+    device = _preflight(sock, operation)
+    params = {"operation": operation, "confirmation": confirmation}
+    sources = {"NOZZLE": ("grip_record", from_grip), "CONTINUE": ("stopped_record", from_stopped_test),
+               "PRIME": ("refill_record", from_refill), "ROUNDTRIP": ("loaded_record", from_prime),
+               "AFTER_PULL": ("pull_record", from_pull)}
+    nozzle_move = operation in sources
+    if nozzle_move:
+        key, source = sources[operation]
+        params[key] = _load_record(source, operation)
+        used = source.with_name(source.name + "." + operation.lower() + "-used")
+        if used.exists():
+            raise RuntimeError("This load record has already been consumed")
+    proof = token_hex(32)
+    params["proof"] = proof
+    marker = Path.home() / (".cfs-hh-attended-" + operation.lower())
+    fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w") as credential:
+            credential.write(proof)
+        result = query(sock, "cfs_load/attend", params)
+        if result["accepted"] is not True:
+            raise RuntimeError(result.get("reason") or "No attended load permit issued")
+        if not re.fullmatch(r"[0-9a-f]{32}", result["permit"]):
+            raise RuntimeError("Malformed attended load permit")
+        if nozzle_move:
+            # Keep the consumed marker even if the command reply is lost.
+            os.close(os.open(used, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        command = f"CFS_SUPERVISED_TRIAL OP={operation} PERMIT={result['permit']}"
+        query(sock, "gcode/script", {"script": command}, timeout=timeout)
+    finally:
+        marker.unlink(missing_ok=True)
+        assert_released(device)
+    state = _status(sock, verify_idle=nozzle_move)
+    _check_locked(state)
+    if nozzle_move:
+        _check_idle(state)
+        velocities = state["motion_report"]
+        # Kalico can report about -7e-15 mm/s at a stationary endpoint.
+        if (state["mmu"]["cfs_slot3_trial"] != "complete"
+                or state["mmu"]["cfs_load"]["nozzle"].get("idle_verified") is not True
+                or not all(abs(velocities[k]) < 1.e-12 for k in ("live_velocity", "live_extruder_velocity"))):
+            raise RuntimeError("Nozzle operation did not finish idle")
+    return state["mmu"]
+
+
+def _operator_prompt(args):
+    """Read a live challenge and forward only an explicit, matching observation."""
+    prompt = query(args.klippy_socket, "cfs_rewind/stop_prompt")
+    pending = (prompt.get("pending") is True and prompt.get("stage") in ROUNDTRIP_STAGES
+               and prompt["seconds_remaining"] > 0 and re.fullmatch(r"[0-9a-f]{32}", prompt["challenge"]))
+    if args.action == "status":
+        if not pending:
+            return {"pending": False}
+        return {k: prompt[k] for k in ("pending", "stage", "challenge", "seconds_remaining")}
+    if not pending or (prompt["stage"], prompt["challenge"]) != (args.stage, args.challenge):
+        return {"accepted": False}
+    suffix = "after_pull" if args.after_pull else "roundtrip"
+    _, proof = _private_record(Path.home() / (".cfs-hh-attended-" + suffix), credential=True)
+    if not re.fullmatch(r"[0-9a-f]{64}", proof):
+        raise RuntimeError("Missing round trip credential")
+    params = dict(stage=args.stage, challenge=args.challenge, answer=args.answer, proof=proof)
+    result = query(args.klippy_socket, "cfs_rewind/confirm_stop", params)
+    return {"accepted": result.get("accepted") is True}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--klippy-socket", required=True, type=Path)
+    actions = parser.add_subparsers(dest="action", required=True)
+    actions.add_parser("status", help="Read the pending operator observation without replying")
+    confirm = actions.add_parser("confirm", allow_abbrev=False, help="Submit one operator observation")
+    confirm.add_argument("--stage", required=True, choices=ROUNDTRIP_STAGES)
+    confirm.add_argument("--challenge", required=True)
+    confirm.add_argument("--answer", required=True, choices=("STOPPED", "ABORT"))
+    confirm.add_argument("--after-pull", action="store_true", help="Use only the active AFTER_PULL credential")
+    for operation, (confirmation, _) in OPERATIONS.items():
+        sub = actions.add_parser(operation.lower(), allow_abbrev=False)
+        sub.add_argument("--" + confirmation.lower().replace("_", "-"), action="store_true", required=True)
+        if operation == "NOZZLE":
+            sub.add_argument("--from-grip", type=Path, required=True, help="Private JSON saved by grip --output")
+        if operation == "CONTINUE":
+            sub.add_argument("--from-stopped-test", type=Path, required=True,
+                             help="Private JSON from the stopped 26 mm nozzle test")
+        if operation == "PRIME":
+            sub.add_argument("--from-refill", type=Path, required=True,
+                             help="Private continuation or stopped PRIME JSON beside the subsequent settled.json")
+        if operation == "ROUNDTRIP":
+            sub.add_argument("--from-prime", type=Path, required=True, help="Private JSON from the completed PRIME")
+        if operation == "AFTER_PULL":
+            sub.add_argument("--from-pull", type=Path, required=True,
+                             help="Private round trip JSON beside the subsequent pulled.json")
+        sub.add_argument("--output", type=Path, help="Write the resulting MMU status to a new JSON file")
+    args = parser.parse_args()
+    output = None
+    try:
+        if args.action in ("status", "confirm"):
+            response = _operator_prompt(args)
+            print(json.dumps(response, sort_keys=True))
+            return 1 if response.get("accepted") is False else 0
+        if args.output:
+            output = os.fdopen(os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w")
+        try:
+            status = run_local(args.klippy_socket, args.action.upper(), from_grip=getattr(args, "from_grip", None),
+                               from_stopped_test=getattr(args, "from_stopped_test", None),
+                               from_refill=getattr(args, "from_refill", None),
+                               from_prime=getattr(args, "from_prime", None),
+                               from_pull=getattr(args, "from_pull", None))
+            code = 0
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError, IndexError) as error:
+            if args.action in ("nozzle", "continue", "prime", "roundtrip", "after_pull"):
+                print("If autonomous feed may still be active, cut CFS power immediately.", file=sys.stderr, flush=True)
+            print(f"Attended {args.action} stopped. Check the printer before any further action. {error}",
+                  file=sys.stderr, flush=True)
+            # A failed RPC can still have moved filament. Retrieve observations only.
+            status = _status(args.klippy_socket)["mmu"]
+            code = 1
+        record = json.dumps(status, sort_keys=True)
+        print(record, flush=True)
+        if output:
+            print(record, file=output)
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError) as error:
+        print(f"Could not record attended load status. {error}", file=sys.stderr, flush=True)
+        return 1
+    finally:
+        if output:
+            output.close()
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

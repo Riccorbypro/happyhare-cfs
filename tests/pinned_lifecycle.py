@@ -175,6 +175,686 @@ class FixturePrinter:
 
 
 class PinnedLifecycleTests(unittest.TestCase):
+    def test_attended_slot3_cold_arrival_then_separately_authorized_grip(self):
+        for fault in ("none", "unhomed", "hub", "stale", "wrong_start", "no_compression", "dropout",
+                      "cold", "drift", "tension", "no_grip", "cancel", "displaced"):
+            with self.subTest(fault=fault), TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
+                p = FixturePrinter(pinned=True, ttg_map=(0, 1, 2, 3), unit_options=(
+                    "hardware_backend: klippy\nk1_purge_bucket: True\nsafe_z: 40\nsafe_y: 285\n"
+                    "toolhead_runout_pin: !ToolHead:PC14\ncutter_pin: ToolHead:PC13\npurge_position: 188,303.5\n"))
+                position, moves, heat = [153., 153., 3., 0.], [], []
+                state = dict(homed_axes="xy" if fault == "unhomed" else "xyz",
+                             axis_minimum=(-2., -2., -10.), axis_maximum=(306.5, 306., 300.))
+                hot = dict(temperature=30., target=0.)
+                def temperature(value):
+                    heat.append(value)
+                    hot["target"] = value
+                    if value and fault != "cold":
+                        hot["temperature"] = value
+                heater = SimpleNamespace(set_temp=temperature, can_extrude=True,
+                                         get_temp=lambda now: (hot["temperature"], hot["target"]))
+                def move(target, speed):
+                    for i, v in enumerate(target):
+                        if v is not None:
+                            position[i] = v
+                    moves.append(tuple(position))
+                    if len(target) == 4 and target[3] is not None:
+                        self.assertEqual(position[:3], [188., 303.5, 40.])
+                        self.assertEqual(hot["temperature"], 260.)
+                        self.assertEqual(speed, 1.)
+                        if fault == "tension":
+                            box.buffer_state = 2
+                        elif position[3] >= 2 and fault != "no_grip":
+                            box.buffer_state = 0
+                        if fault == "cancel":
+                            p.mmu._cancel_slot3_trial()
+                p.objects["toolhead"] = SimpleNamespace(get_status=lambda now: state, get_position=lambda: position,
+                    manual_move=move, wait_moves=lambda: None, get_extruder=lambda: p.objects["extruder"])
+                for key, value in (("idle_timeout", {"state": "Ready"}), ("print_stats", {"state": "standby"}),
+                                   ("extruder", hot), ("heater_bed", {"target": 0})):
+                    p.objects[key] = SimpleNamespace(get_status=lambda now, v=value: v)
+                p.objects["extruder"].get_heater = lambda: heater
+                p.ready()
+                pc14 = p.buttons[("!ToolHead:PC14",)]
+                pc14(0, False)
+                p.buttons[("ToolHead:PC13",)](0, False)
+                rig = Rig()
+                box = rig.box
+                box.uid, box.version, box.connected_mask, box.buffer_state = UID, VERSION, int(fault == "hub"), 2
+                def respond(frame):
+                    self.assertTrue(p.mmu.get_status(0)["motion_locked"])
+                    if frame.function == Command.FEED:
+                        self.assertEqual(position[:3], [188., 303.5, 40.])
+                        self.assertEqual(hot["target"], 0)
+                        self.assertEqual(frame.data[0], 4)
+                    reply = box.handle(frame)
+                    if frame.function == Command.FEED:
+                        if frame.data[1] == 0:
+                            return replace(reply, data=b"x" if fault == "wrong_start" else b"\0")
+                        if frame.data[1] == 5 and box.polls == 3:
+                            pc14(p.clock.now(), True)
+                        if frame.data[1] == 6:
+                            box.buffer_state = 0 if fault == "no_compression" else 1
+                            if fault == "dropout":
+                                pc14(p.clock.now(), False)
+                                pc14(p.clock.now(), True)
+                    return reply
+
+                port = MotionPort(respond)
+                p.mmu.hardware.opener = port.open
+                def offer(op):
+                    proof = "c" * 64
+                    args = dict(operation=op, proof=proof,
+                                confirmation="CLEAR_AT_CUTOFF" if op == "ARRIVAL" else "QUIET_AT_CUTOFF")
+                    self.assertFalse(p.webhooks.request("cfs_load/attend", **args)["accepted"])
+                    marker = Path(home) / (".cfs-hh-attended-" + op.lower())
+                    marker.write_text(proof)
+                    marker.chmod(0o600)
+                    result = p.webhooks.request("cfs_load/attend", **args)
+                    marker.unlink()
+                    return ("CFS_SUPERVISED_TRIAL OP=" + op + " PERMIT=" + result["permit"]
+                            if result["accepted"] else None)
+                self.assertIsNone(offer("GRIP"))
+                cold = offer("ARRIVAL")
+                if fault == "unhomed":
+                    self.assertIsNone(cold)
+                    self.assertFalse(moves or port.frames)
+                    continue
+                self.assertTrue(cold)
+                if fault in ("hub", "wrong_start", "no_compression", "dropout"):
+                    with self.assertRaises(gcode.CommandError):
+                        p.run(cold)
+                    self.assertIsNone(offer("GRIP"))
+                    self.assertFalse(heat)
+                    self.assertTrue(port.closed)
+                    continue
+                p.run(cold)
+                self.assertFalse(heat)
+                self.assertEqual(moves[:3], [(153.,153.,40.,0.), (188.,153.,40.,0.), (188.,303.5,40.,0.)])
+                self.assertEqual([f.data[1] for f in port.frames if f.function == Command.FEED], [0,4,5,5,5,6])
+                self.assertTrue(all(f.function in (0xA2,0x14,0x08,0x05,0x0E,0x10) for f in port.frames))
+                self.assertEqual(p.mmu.get_status(0)["filament"], "Unknown")
+                self.assertIsNone(offer("ARRIVAL"))
+                with self.assertRaises(gcode.CommandError):
+                    p.run(cold)
+                if fault == "stale":
+                    pc14(p.clock.now(), False)
+                    pc14(p.clock.now(), True)
+                if fault == "displaced":
+                    position[1] = 280.
+                if fault == "drift":
+                    box.wheel_position -= 1
+                before = len(port.frames)
+                grip = offer("GRIP")
+                if fault in ("stale", "displaced"):
+                    self.assertIsNone(grip)
+                    self.assertFalse(heat)
+                    continue
+                self.assertTrue(grip)
+                if fault != "none":
+                    with self.assertRaises(gcode.CommandError):
+                        p.run(grip)
+                    self.assertEqual(position[3], dict(cold=0, drift=0, tension=1, no_grip=5, cancel=1)[fault])
+                else:
+                    p.run(grip)
+                    self.assertEqual(heat, [260.,0.])
+                    self.assertEqual(position, [188.,285.,40.,2.])
+                    self.assertEqual(p.mmu.get_status(0)["cfs_load"]["grip"]["extruded_mm"], 2.)
+                self.assertTrue(all(f.function in (0xA2,0x14,0x08,0x05,0x0E) for f in port.frames[before:]))
+                self.assertEqual(hot["target"], 0)
+                self.assertEqual(port.closed, 2)
+                self.assertEqual(p.mmu.get_status(0)["filament"], "Unknown")
+                self.assertTrue(p.mmu.get_status(0)["motion_locked"])
+                self.assertIsNone(offer("GRIP"))
+
+    def test_attended_slot3_nozzle_after_restart(self):
+        invalid_refills = ("prime_missing_idle", "prime_stale", "prime_prior_e",
+                           "prime_missing_ack", "prime_not_quiet", "prime_neutral_no_prior",
+                           "prime_neutral_drift", "prime_neutral_edge", "prime_neutral_prior_hub",
+                           "prime_late_no_prior", "prime_late_route", "prime_late_not_quiet", "prime_late_edge")
+        bad_start = ("wrong_hub", "continue_wrong_buffer", "prime_wrong_buffer", "prime_wrong_wheel")
+        for fault in ("none", "stale", "wrong_hub", "no_refill", "pc14_loss", "tension", "overfeed",
+                      "cold", "cancel", "bad_mode", "lost_print", "lost_idle", "continue_ok",
+                      "continue_no_refill", "continue_wrong_buffer", "continue_stale_exit", "prime_ok",
+                      "prime_six", "prime_witness", "prime_neutral", "prime_no_demand", "prime_no_compression",
+                      "prime_late", "prime_late_no_refill",
+                      "prime_wrong_buffer", "prime_wrong_wheel", "prime_unrequested_advance", *invalid_refills):
+            with self.subTest(fault=fault), TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
+                continuing = fault.startswith("continue_")
+                priming = fault.startswith("prime_")
+                neutral = fault.startswith("prime_neutral")
+                late = fault.startswith("prime_late")
+                success = fault in ("none", "continue_ok", "prime_ok", "prime_six", "prime_witness",
+                                    "prime_neutral", "prime_late")
+                budget = 54. if continuing else 80.
+                if late:
+                    budget = 96.  # 150 mm less the 2 mm grip and two 26 mm advances.
+                elif priming:
+                    # Stop on a witness, the sixth refill or 150 mm total E.
+                    # One refill and 2 + 26 mm E precede this permit.
+                    budget = {"prime_witness": 30., "prime_six": 110.}.get(fault, 122.)
+                p = FixturePrinter(pinned=True, ttg_map=(0, 1, 2, 3), unit_options=(
+                    "hardware_backend: klippy\nk1_purge_bucket: True\nsafe_z: 40\nsafe_y: 285\n"
+                    "toolhead_runout_pin: !ToolHead:PC14\ncutter_pin: ToolHead:PC13\npurge_position: 188,303.5\n"))
+                position, moves, heat = [153., 153., 3., 0.], [], []
+                state = dict(homed_axes="xyz", axis_minimum=(-2., -2., -10.), axis_maximum=(306.5, 306., 300.))
+                hot = dict(temperature=30., target=0.)
+                box = Rig().box
+                box.uid, box.version, box.inlet_mask, box.buffer_state = UID, VERSION, 15, 0
+                box.wheel_position, box.connected_mask = 0.34148, 2 if fault == "wrong_hub" else 4
+                if continuing:
+                    box.wheel_position = 0.301
+                    box.buffer_state = 0 if fault == "continue_wrong_buffer" else 2
+                elif late:
+                    box.wheel_position, box.buffer_state = -25.633, 2
+                elif priming:
+                    box.wheel_position = -26.64 if fault == "prime_wrong_wheel" else -25.64
+                    box.buffer_state = 0 if neutral or fault == "prime_wrong_buffer" else 1
+
+                def temperature(value):
+                    if value:
+                        self.assertEqual(position[:3], [188., 303.5, 40.])
+                        self.assertEqual(value, 260.)
+                        hot["temperature"] = value
+                    heat.append(value)
+                    hot["target"] = value
+
+                heater = SimpleNamespace(set_temp=temperature, can_extrude=True,
+                                         get_temp=lambda now: (hot["temperature"], hot["target"]))
+
+                def move(target, speed):
+                    before = position[3]
+                    for i, value in enumerate(target):
+                        if value is not None:
+                            position[i] = value
+                    moves.append(tuple(position))
+                    if position[3] == before:
+                        return
+                    self.assertTrue(box.print_enabled)
+                    self.assertEqual(position[:3], [188., 303.5, 40.])
+                    self.assertEqual((hot["temperature"], hot["target"]), (260., 260.))
+                    step = position[3] - before
+                    self.assertIn(step, (1., 2.))
+                    self.assertEqual(speed, 2.)
+                    self.assertLessEqual(position[3], budget)
+                    p.clock.time += step / speed
+                    if fault == "pc14_loss":
+                        pc14(p.clock.now(), False)
+                    if fault == "cold":
+                        hot["temperature"] = 200.
+                    if fault == "cancel":
+                        p.mmu._cancel_slot3_trial()
+                    if late:
+                        self.assertNotEqual(fault, "prime_late_no_refill", "Extrusion before initial refill")
+                        if before == 0:
+                            self.assertEqual(box.buffer_state, 1)
+                            self.assertAlmostEqual(box.wheel_position, -25.633 - 26.)
+                        if before % 30 >= 28:
+                            self.assertEqual(step, 1.)
+                        refills, remainder = divmod(position[3], 30.)
+                        box.wheel_position = -25.633 - 26. - 30. * refills
+                        box.buffer_state = int(remainder <= 2.)
+                    elif continuing or priming:
+                        self.assertNotEqual(fault, "continue_no_refill", "Extrusion before initial refill")
+                        self.assertNotEqual(fault, "prime_unrequested_advance", "Extrusion after unexpected advance")
+                        interval = 22. if fault == "prime_six" else 26.
+                        refills, remainder = divmod(position[3], interval)
+                        if fault == "prime_no_demand":
+                            refills, remainder = 0, position[3]
+                        box.wheel_position = (-25.64 if priming else 0.301 - 26.) - interval * refills
+                        box.buffer_state = int(remainder <= 2. and not (refills and fault == "prime_no_compression"))
+                        if neutral and not refills:
+                            box.buffer_state = 0
+                        if fault == "prime_witness" and position[3] == 30.:
+                            for proof, accepted in (("e", False), ("d", True), ("d", False)):
+                                reply = p.webhooks.request("cfs_load/witness", proof=proof * 64)
+                                self.assertIs(reply["accepted"], accepted)
+                    elif fault != "no_refill":
+                        refills, remainder = divmod(position[3], 10.)
+                        box.wheel_position = 0.34148 - 10. * refills
+                        box.buffer_state = int(refills > 0 and remainder <= 2.)
+                    if fault == "tension":
+                        box.buffer_state = 2
+                    if fault == "overfeed":
+                        box.wheel_position -= 40.
+
+                p.objects["toolhead"] = SimpleNamespace(get_status=lambda now: state, get_position=lambda: position,
+                    manual_move=move, wait_moves=lambda: None, get_extruder=lambda: p.objects["extruder"])
+                for key, value in (("idle_timeout", {"state": "Ready"}), ("print_stats", {"state": "standby"}),
+                                   ("extruder", hot), ("heater_bed", {"target": 0})):
+                    p.objects[key] = SimpleNamespace(get_status=lambda now, v=value: v)
+                p.objects["extruder"].get_heater = lambda: heater
+                p.ready()
+                pc14 = p.buttons[("!ToolHead:PC14",)]
+                pc14(0, True)
+                p.buttons[("ToolHead:PC13",)](0, False)
+
+                def respond(frame):
+                    self.assertTrue(p.mmu.get_status(0)["motion_locked"])
+                    self.assertIn(frame.function, (0xA2, 0x14, Command.FILAMENT_SENSORS, Command.BUFFER_STATE,
+                                                   Command.MEASURING_WHEEL, Command.BOX_STATE, Command.BOX_MODE))
+                    if frame.function == Command.BOX_MODE and frame.data == b"\x04\x00":
+                        self.assertEqual((hot["target"], position), (260., [188., 303.5, 40., 0.]))
+                        if ((continuing and fault != "continue_no_refill")
+                                or (late and fault != "prime_late_no_refill")):
+                            box.wheel_position -= 26.
+                            box.buffer_state = 1
+                        elif fault == "prime_unrequested_advance":
+                            box.wheel_position -= 4.
+                    reply = box.handle(frame)
+                    if frame.function == Command.BOX_MODE:
+                        if fault == ("lost_print" if box.print_enabled else "lost_idle"):
+                            return None
+                    if box.print_enabled and fault == "bad_mode" and frame.function == Command.BOX_STATE:
+                        return replace(reply, data=b"\x00\x00\x00\x00")
+                    return reply
+
+                port = MotionPort(respond)
+                p.mmu.hardware.opener = port.open
+                previous = dict(motion_locked=True, cfs_serial_open=False, cfs_slot3_trial="complete",
+                    filament="Unknown", ttg_map=[0, 1, 2, 3],
+                    cfs_sensor_levels=dict(toolhead_runout_pin=True, cutter_pin=False),
+                    cfs_load=dict(arrival=dict(stage6_completed=True, buffer_state=1, pc14="present",
+                        hub_mask="0x04", wheel=0.34148, parked=[188., 303.5, 40.],
+                        wheel_settled_seconds=1.1, settled_span_mm=0.001),
+                        trace=[dict(event="baseline", inlets=15)],
+                        grip=dict(neutral=True, extruded_mm=2, temperature=261., wheel_span=0.001)))
+                recorded = time.time() - (86400. if fault == "stale" else 0.)
+                args = dict(operation="NOZZLE", confirmation="AT_CUTOFF", proof="d" * 64,
+                            grip_record=json.dumps(dict(recorded=recorded, mmu=previous)))
+                if continuing:
+                    previous.update(cfs_slot3_trial="failed",
+                        reason_for_pause="CFS replenishment outside the observed buffer envelope")
+                    previous["cfs_load"].update(trace=[], nozzle=dict(commanded_mm=26, idle_ack=True,
+                        idle_verified=False, samples=[dict(e=e, buffer=0, forward_mm=e * .001)
+                                                      for e in range(0, 27, 2)]))
+                    exit_time = time.time() - (86400. if fault == "continue_stale_exit" else 0.)
+                    stopped = dict(recorded=time.time()-2., mmu=previous, exit=dict(recorded=exit_time,
+                        reading=dict(pc14_present=True, hub_mask=4, inlet_mask=15, buffer=2, wheel=.301, wheel_span=0.)))
+                    args = dict(operation="CONTINUE", confirmation="AT_CUTOFF", proof="d" * 64,
+                                stopped_record=json.dumps(stopped))
+                elif late:
+                    previous.update(cfs_slot3_trial="failed",
+                        reason_for_pause="No qualifying slot 3 refill within the observation window")
+                    # Neutral at the last observation. Tension appeared only after returning to IDLE.
+                    start = time.monotonic() - 30.
+                    samples = [dict(e=e, t=start + i * 1.34, buffer=0, forward_mm=.014 * e / 26.)
+                               for i, e in enumerate(range(0, 27, 2))]
+                    end = samples[-1]["t"]
+                    samples.extend(dict(e=26, t=end + i * .083, buffer=0, forward_mm=.014)
+                                   for i in range(1, 23))
+                    previous["cfs_load"].update(trace=[], nozzle=dict(previous_mm=26, commanded_mm=26,
+                        idle_ack=True, idle_verified=False, start_buffer=0, refill_count=1, refills=[], samples=samples))
+                    now = time.time()
+                    settled = dict(recorded=now - 1., quiet=fault != "prime_late_not_quiet",
+                        no_edges=fault != "prime_late_edge",
+                        reading=dict(pc14_present=True, hub_mask=4, inlet_mask=15, buffer=2, wheel=-25.633, wheel_span=0.),
+                        modes=[dict(mode=0, hub=4, buffer=2, wheel=-25.633) for _ in range(2)])
+                    if fault != "prime_late_no_prior":
+                        prior = dict(pc14_present=True, hub_mask=2 if fault == "prime_late_route" else 4,
+                                     inlet_mask=15, buffer=0, wheel=-25.618, wheel_span=0.)
+                        settled["prior"] = dict(recorded=now - 15., reading=prior)
+                    refill = dict(recorded=now - 10., mmu=previous, settled=settled)
+                    args = dict(operation="PRIME", confirmation="AT_CUTOFF", proof="d" * 64,
+                                refill_record=json.dumps(refill))
+                elif priming:
+                    previous.update(cfs_slot3_trial="failed",
+                        reason_for_pause="No settled compression refill from the stopped tension state")
+                    # The stopped refill relaxed slightly while the extruder remained stationary.
+                    observations = [(2, 5.84), (0, 12.08), (0, 24.02)]
+                    observations.extend((1, 26.036 - .065 * i / 19.) for i in range(20))
+                    start = time.monotonic() - 12.
+                    samples = [dict(t=start + i * .083, e=0, buffer=state, forward_mm=distance)
+                               for i, (state, distance) in enumerate(observations)]
+                    if fault == "prime_prior_e":
+                        samples[8]["e"] = 2
+                    previous["cfs_load"].update(trace=[], nozzle=dict(commanded_mm=0, previous_mm=26,
+                        idle_ack=fault != "prime_missing_ack", idle_verified=False, samples=samples))
+                    recorded_buffer = 0 if neutral else 1
+                    modes = [dict(mode=0, hub=4, buffer=recorded_buffer, wheel=-25.64) for _ in range(2)]
+                    if fault == "prime_missing_idle":
+                        modes.pop()
+                    now = time.time() - (86400. if fault == "prime_stale" else 0.)
+                    settled = dict(recorded=now - 1., modes=modes, quiet=fault != "prime_not_quiet",
+                        reading=dict(pc14_present=True, hub_mask=4, inlet_mask=15,
+                                     buffer=recorded_buffer, wheel=-25.64, wheel_span=0.))
+                    if neutral:
+                        settled["no_edges"] = fault != "prime_neutral_edge"
+                        if fault != "prime_neutral_no_prior":
+                            compressed = dict(pc14_present=True, hub_mask=4, inlet_mask=15,
+                                              buffer=1, wheel=-25.641, wheel_span=0.)
+                            if fault == "prime_neutral_drift":
+                                compressed["wheel"] = -25.644
+                            if fault == "prime_neutral_prior_hub":
+                                compressed["hub_mask"] = 2
+                            settled["compressed"] = dict(recorded=now - 5., reading=compressed)
+                    refill = dict(recorded=now - 10., mmu=previous, settled=settled)
+                    args = dict(operation="PRIME", confirmation="AT_CUTOFF", proof="d" * 64,
+                                refill_record=json.dumps(refill))
+                self.assertFalse(p.webhooks.request("cfs_load/attend", **args)["accepted"])
+                marker = Path(home) / (".cfs-hh-attended-" + args["operation"].lower())
+                marker.write_text(args["proof"])
+                marker.chmod(0o600)
+                result = p.webhooks.request("cfs_load/attend", **args)
+                marker.unlink()
+                if fault in ("stale", "continue_stale_exit", *invalid_refills):
+                    self.assertFalse(result["accepted"])
+                    self.assertFalse(moves or heat or port.opened)
+                    continue
+                self.assertTrue(result["accepted"], result)
+                command = "CFS_SUPERVISED_TRIAL OP=" + args["operation"] + " PERMIT=" + result["permit"]
+                if success:
+                    p.run(command)
+                    self.assertEqual(moves[:3], [(153., 153., 40., 0.), (188., 153., 40., 0.), (188., 303.5, 40., 0.)])
+                    self.assertEqual(moves[-2:], [(188., 303.5, 40., budget), (188., 285., 40., budget)])
+                    prime_advance = {"prime_witness": 26., "prime_six": 110.}.get(fault, 104.)
+                    expected_wheel = {"NOZZLE": 0.34148 - 80., "CONTINUE": 0.301 - 78.,
+                                      "PRIME": -25.633 - 26. - 90. if late else -25.64 - prime_advance}
+                    self.assertAlmostEqual(box.wheel_position, expected_wheel[args["operation"]])
+                else:
+                    with self.assertRaises(gcode.CommandError):
+                        p.run(command)
+                    if fault in bad_start:
+                        self.assertFalse(heat)
+                        self.assertEqual(position[3], 0.)
+                    elif fault in ("lost_print", "bad_mode", "continue_no_refill", "prime_unrequested_advance"):
+                        self.assertEqual(position[3], 0.)
+                    elif fault == "prime_late_no_refill":
+                        self.assertEqual(position[3], 0.)
+                        self.assertAlmostEqual(box.wheel_position, -25.633)
+                    elif fault == "lost_idle":
+                        self.assertEqual(position, [188., 303.5, 40., 80.])
+                    elif fault == "prime_no_demand":
+                        self.assertGreaterEqual(position[3], 4.)
+                        self.assertLessEqual(position[3], 28.)
+                        self.assertAlmostEqual(box.wheel_position, -25.64)
+                    elif fault == "prime_no_compression":
+                        self.assertEqual(position[3], 26.)
+                        self.assertAlmostEqual(box.wheel_position, -25.64 - 26.)
+                        self.assertEqual(box.buffer_state, 0)
+                    else:
+                        self.assertGreater(position[3], 0.)
+                        self.assertLess(position[3], 80.)
+                        if fault == "pc14_loss":
+                            self.assertLessEqual(position[3], 2.)
+                if fault not in bad_start:
+                    self.assertEqual(heat, [260., 0.])
+                self.assertEqual(hot["target"], 0.)
+                self.assertEqual(box.print_enabled, fault == "lost_print")
+                status = p.mmu.get_status(0)
+                self.assertEqual(status["cfs_load"]["nozzle"].get("idle_verified", False), success)
+                if priming and success:
+                    nozzle = status["cfs_load"]["nozzle"]
+                    self.assertEqual(nozzle["refill_count"], {"prime_witness": 2, "prime_six": 6}.get(fault, 5))
+                    if late:
+                        self.assertEqual(nozzle["commanded_mm"], 96.)
+                    if fault == "prime_witness":
+                        self.assertTrue(nozzle["output_seen"])
+                        self.assertEqual(nozzle["commanded_mm"], 30.)
+                        self.assertFalse(p.webhooks.request("cfs_load/witness", proof="d" * 64)["accepted"])
+                expected_state = "complete" if success else "cancelled" if fault == "cancel" else "failed"
+                self.assertEqual(status["cfs_slot3_trial"], expected_state)
+                self.assertEqual(status["filament"], "Unknown")
+                self.assertTrue(status["motion_locked"])
+                self.assertFalse(status["cfs_serial_open"])
+                self.assertEqual(port.closed, len(port.opened))
+                with self.assertRaises(gcode.CommandError):
+                    p.run(command)
+                self.assertEqual([f.data for f in port.frames if f.function == Command.BOX_MODE],
+                                 [] if fault in bad_start
+                                 else [b"\x04\x00"] if fault == "lost_print"
+                                 else [b"\x04\x00", b"\x00\x01"])
+
+    def test_attended_slot3_roundtrip(self):
+        invalid_pull = ("pull_clear", "pull_missing_idle", "pull_failed_cut", "pull_stale",
+                        "pull_edge", "pull_not_quiet")
+        for fault in ("none", "already_cut", "missing_trigger", "stuck_cutter", "lost_start", "no_tension",
+                      "decline_start", "failed_finish", "pc14_present", "decline_finish", "decline_arrival",
+                      "pull_ok", "pull_wheel", "pull_hub", "pull_decline_start", *invalid_pull):
+            with self.subTest(fault=fault), TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
+                after_pull = fault.startswith("pull_")
+                success = fault in ("none", "pull_ok")
+                p = FixturePrinter(pinned=True, ttg_map=(0, 1, 2, 3), unit_options=(
+                    "hardware_backend: klippy\nk1_purge_bucket: True\nsafe_z: 40\nsafe_y: 285\n"
+                    "toolhead_runout_pin: !ToolHead:PC14\ncutter_pin: ToolHead:PC13\n"
+                    "cut_start_position: 39, 290\ncut_position: 39, 302\npurge_position: 188, 303.5\n"))
+                position, xy, heat, reports, extrusion = [153., 153., 3., 0.], [], [], [], []
+                geometry = dict(homed_axes="xyz", axis_minimum=(-2., -2., -10.), axis_maximum=(306.5, 306., 300.))
+                hot = dict(temperature=30., target=0.)
+                box = Rig().box
+                box.uid, box.version = UID, VERSION
+                box.inlet_mask, box.connected_mask, box.buffer_state, box.wheel_position = 15, 4, 0, -131.251
+                if after_pull:
+                    box.wheel_position = -119.408 if fault == "pull_wheel" else -120.408
+                    box.connected_mask = 2 if fault == "pull_hub" else 4
+                    box.buffer_state = 2
+                proof = "a" * 64
+                bucket = [188., 303.5, 40.]
+                stroke = [(39., 290.), (39., 302.), (39., 290.)]
+                prime_origin = None
+
+                def temperature(value):
+                    self.assertIn(value, (0., 260.))
+                    hot["target"] = value
+                    if value:
+                        hot["temperature"] = value
+                    heat.append(value)
+
+                heater = SimpleNamespace(set_temp=temperature, can_extrude=True,
+                                         get_temp=lambda now: (hot["temperature"], hot["target"]))
+
+                def move(target, speed):
+                    before = position[3]
+                    for i, value in enumerate(target):
+                        if value is not None:
+                            position[i] = value
+                    self.assertTrue(p.mmu.get_status(0)["motion_locked"])
+                    if position[3] == before:
+                        self.assertGreaterEqual(position[2], 40.)
+                        if target[0] is not None or target[1] is not None:
+                            point = tuple(position[:2])
+                            xy.append(point)
+                            if after_pull:
+                                self.assertNotIn(point, stroke)
+                            if point == (39., 302.):
+                                self.assertEqual(xy[-2:], stroke[:2])
+                                self.assertEqual((hot["temperature"], hot["target"]), (260., 260.))
+                                if fault != "missing_trigger":
+                                    cutter(p.clock.now(), True)
+                            elif xy[-3:] == stroke and fault != "stuck_cutter":
+                                cutter(p.clock.now(), False)
+                        return
+                    self.assertEqual(position[:3], bucket)
+                    self.assertEqual((hot["temperature"], hot["target"]), (260., 260.))
+                    step = position[3] - before
+                    extrusion.append(step)
+                    if step < 0:
+                        self.assertEqual((reports, extrusion, speed), (["START"], [-12.], 5.))
+                        self.assertEqual(box.buffer_state, 2)
+                    elif not box.print_enabled:
+                        self.assertEqual(reports, ["START", "FINISH", "ARRIVAL"])
+                        self.assertEqual((step, speed, box.buffer_state), (1., 1., 1))
+                        self.assertIn(len(extrusion), (2, 3))
+                        if len(extrusion) == 3:
+                            box.buffer_state = 0
+                    else:
+                        self.assertEqual(extrusion[:3], [-12., 1., 1.])
+                        self.assertIn(step, (1., 2.))
+                        self.assertEqual(speed, 2.)
+                        draw = position[3] + 10.  # E was -12 + 2 at PRINT entry.
+                        self.assertLessEqual(draw, 148.)
+                        refills, remainder = divmod(draw, 27.)
+                        box.wheel_position = prime_origin - 27. * refills
+                        box.buffer_state = int(refills > 0 and remainder <= 2.)
+                    p.clock.time += abs(step) / speed
+
+                p.objects["toolhead"] = SimpleNamespace(get_status=lambda now: geometry, get_position=lambda: position,
+                    manual_move=move, wait_moves=lambda: None, get_extruder=lambda: p.objects["extruder"])
+                for key, value in (("idle_timeout", {"state": "Ready"}), ("print_stats", {"state": "standby"}),
+                                   ("extruder", hot), ("heater_bed", {"target": 0})):
+                    p.objects[key] = SimpleNamespace(get_status=lambda now, v=value: v)
+                p.objects["extruder"].get_heater = lambda: heater
+                p.ready()
+                pc14 = p.buttons[("!ToolHead:PC14",)]
+                cutter = p.buttons[("ToolHead:PC13",)]
+                pc14(p.clock.now(), fault != "pull_clear")
+                cutter(p.clock.now(), fault == "already_cut")
+
+                def wait(stage, deadline, active, *, proof=None):
+                    self.assertEqual(proof, args["proof"])
+                    self.assertTrue(active())
+                    self.assertGreater(deadline, p.clock.now())
+                    self.assertEqual(stage.name, ("START", "FINISH", "ARRIVAL")[len(reports)])
+                    self.assertEqual(extrusion, [] if stage.name == "START" else [-12.])
+                    self.assertEqual(box.connected_mask, 0 if stage.name == "FINISH" else 4)
+                    if after_pull and stage.name == "START":
+                        self.assertEqual(position[:3], bucket)
+                        self.assertEqual((box.buffer_state, box.wheel_position), (2, -120.408))
+                    reports.append(stage.name)
+                    return fault != ("pull_" if after_pull else "") + "decline_" + stage.name.lower()
+
+                def respond(frame):
+                    nonlocal prime_origin
+                    self.assertTrue(p.mmu.get_status(0)["motion_locked"])
+                    self.assertIn(frame.function, (0xA2, 0x14, Command.FILAMENT_SENSORS, Command.BUFFER_STATE,
+                        Command.MEASURING_WHEEL, Command.BOX_STATE, Command.BOX_MODE, Command.RETRACT, Command.FEED))
+                    reply = box.handle(frame)
+                    if frame.function == Command.RETRACT:
+                        self.assertEqual(position[:3], bucket)
+                        if after_pull:
+                            self.assertEqual(frame.data, b"\x04\x01")
+                            self.assertEqual(xy, [(188., 153.), (188., 303.5)])
+                        else:
+                            self.assertEqual(xy[-6:], stroke + [(39., 285.), (188., 285.), (188., 303.5)])
+                        self.assertFalse(p.mmu.cfs_inputs["cutter_pin"].level)
+                        if frame.data == b"\x04\x00":
+                            self.assertFalse(reports or extrusion)
+                            box.wheel_position += 24.09
+                            box.buffer_state = 0 if fault == "no_tension" else 2
+                            if fault == "lost_start":
+                                return None
+                        else:
+                            self.assertEqual(frame.data, b"\x04\x01")
+                            self.assertEqual((reports, extrusion), (["START"], [-12.]))
+                            box.wheel_position += 1018.4
+                            if fault != "pc14_present":
+                                pc14(p.clock.now(), False)
+                            if fault == "failed_finish":
+                                return replace(reply, status=0x13)
+                    elif frame.function == Command.FEED:
+                        self.assertEqual(position[:3], bucket)
+                        self.assertEqual(reports, ["START", "FINISH"])
+                        self.assertEqual(frame.data[0], 4)
+                        if frame.data[1] == 0:
+                            return replace(reply, data=b"\0")
+                        if frame.data[1] == 5 and box.polls == 104:
+                            pc14(p.clock.now(), True)
+                        if frame.data[1] == 6:
+                            box.buffer_state = 1
+                    elif frame.function == Command.BOX_MODE and box.print_enabled:
+                        self.assertEqual((frame.data, extrusion), (b"\x04\x00", [-12., 1., 1.]))
+                        prime_origin = box.wheel_position
+                    return reply
+
+                p.mmu._rewind_operator.wait = wait
+                # Exercise Johnny's existing switch owner. Manual moves must
+                # not look like a print runout, including on the failure path.
+                sensor = dict(enabled=True, smart=False)
+                key = "filament_switch_sensor toolhead_sensor"
+                p.objects[key] = SimpleNamespace(get_status=lambda now: sensor)
+                p.mmu.hardware.legacy_inputs["toolhead_runout_pin"] = key
+                def set_sensor(gcmd):
+                    self.assertEqual(gcmd.get("SENSOR"), "toolhead_sensor")
+                    sensor["smart"] = bool(gcmd.get_int("SMART"))
+                p.mmu.gcode.register_command("SET_FILAMENT_SENSOR", set_sensor)
+                port = MotionPort(respond)
+                p.mmu.hardware.opener = port.open
+                previous = dict(motion_locked=True, cfs_serial_open=False, cfs_slot3_trial="complete",
+                    filament="Unknown", ttg_map=[0, 1, 2, 3],
+                    cfs_sensor_levels=dict(toolhead_runout_pin=True, cutter_pin=False),
+                    cfs_load=dict(trace=[], arrival=dict(stage6_completed=True, buffer_state=1, pc14="present",
+                        hub_mask="0x04", wheel=0.34148, parked=[188., 303.5, 40.],
+                        wheel_settled_seconds=1.1, settled_span_mm=0.001),
+                        grip=dict(neutral=True, extruded_mm=2, temperature=261., wheel_span=0.001),
+                        nozzle=dict(commanded_mm=96, previous_mm=52, forward_mm=105.617, refill_count=5,
+                            buffer=0, settled_seconds=1.065, wheel_span=0., idle_ack=True, idle_verified=True)))
+                args = dict(operation="ROUNDTRIP", confirmation="LOADED_AT_CUTOFF", proof=proof,
+                            loaded_record=json.dumps(dict(recorded=time.time() - 10., mmu=previous)))
+                if after_pull:
+                    cycle = dict(baseline=-131.25042724609375, full_depth=fault != "pull_failed_cut",
+                                 released_after_cut=True, released_before_cut=True, stage="pull",
+                                 start_seconds=.541623917)
+                    previous.update(cfs_slot3_trial="failed",
+                        reason_for_pause="Unexpected wheel travel or sample gap after retract",
+                        cfs_load=dict(cycle=cycle, nozzle={}, grip={}, arrival={}, motion_attempted=True))
+                    now = time.time() - (86400. if fault == "pull_stale" else 0.)
+                    modes = [dict(mode=0, hub=4, buffer=2, wheel=-120.408) for _ in range(2)]
+                    if fault == "pull_missing_idle":
+                        modes.pop()
+                    settled = dict(recorded=now - 1., modes=modes, quiet=fault != "pull_not_quiet",
+                        no_edges=fault != "pull_edge", reading=dict(pc14_present=True, hub_mask=4,
+                            inlet_mask=15, buffer=2, wheel=-120.408, wheel_span=0.))
+                    args = dict(operation="AFTER_PULL", confirmation="QUIET_AT_CUTOFF", proof=proof,
+                        pull_record=json.dumps(dict(recorded=now - 10., mmu=previous, settled=settled)))
+                self.assertFalse(p.webhooks.request("cfs_load/attend", **args)["accepted"])
+                marker = Path(home) / (".cfs-hh-attended-" + args["operation"].lower())
+                marker.write_text(proof)
+                marker.chmod(0o600)
+                result = p.webhooks.request("cfs_load/attend", **args)
+                marker.unlink()
+                if fault == "already_cut" or fault in invalid_pull:
+                    self.assertFalse(result["accepted"])
+                    self.assertFalse(xy or heat or port.opened)
+                    continue
+                self.assertTrue(result["accepted"], result)
+                command = "CFS_SUPERVISED_TRIAL OP=" + args["operation"] + " PERMIT=" + result["permit"]
+                if success:
+                    p.run(command)
+                    self.assertEqual(reports, ["START", "FINISH", "ARRIVAL"])
+                    self.assertEqual(sum(extrusion[3:]), 148.)
+                    self.assertAlmostEqual(box.wheel_position, prime_origin - 135.)
+                    self.assertEqual(position, [188., 285., 40., 138.])
+                else:
+                    with self.assertRaises(gcode.CommandError):
+                        p.run(command)
+                    self.assertIsNone(prime_origin)
+                    self.assertEqual(extrusion, [-12.] if fault in
+                        ("failed_finish", "pc14_present", "decline_finish", "decline_arrival") else [])
+                retracts = [f.data for f in port.frames if f.function == Command.RETRACT]
+                self.assertEqual(sensor, dict(enabled=True, smart=False))
+                if after_pull:
+                    self.assertEqual(retracts, [b"\x04\x01"] if success else [])
+                    if fault in ("pull_wheel", "pull_hub"):
+                        self.assertFalse(reports or heat)
+                    if fault == "pull_decline_start":
+                        self.assertEqual(reports, ["START"])
+                elif fault in ("missing_trigger", "stuck_cutter"):
+                    self.assertIn((39., 302.), xy)
+                    self.assertFalse(retracts)
+                elif fault in ("lost_start", "no_tension", "decline_start"):
+                    self.assertEqual(retracts, [b"\x04\x00"])
+                else:
+                    self.assertEqual(retracts, [b"\x04\x00", b"\x04\x01"])
+                stages = [f.data[1] for f in port.frames if f.function == Command.FEED]
+                self.assertEqual(stages, [0, 4] + [5] * 104 + [6] if success or fault == "decline_arrival" else [])
+                modes = [f.data for f in port.frames if f.function == Command.BOX_MODE]
+                if after_pull:
+                    self.assertEqual(modes, [b"\x04\x00", b"\x00\x01"] if success else [])
+                elif fault == "none":
+                    self.assertEqual(modes, [b"\x00\x01", b"\x04\x00", b"\x00\x01"])
+                else:
+                    self.assertIn(modes, ([], [b"\x00\x01"]))
+                self.assertEqual(hot["target"], 0.)
+                self.assertFalse(box.print_enabled)
+                status = p.mmu.get_status(0)
+                self.assertEqual(status["cfs_slot3_trial"], "complete" if success else "failed")
+                self.assertEqual(status["filament"], "Unknown")
+                self.assertTrue(status["motion_locked"])
+                self.assertFalse(status["cfs_serial_open"])
+                self.assertEqual(port.closed, len(port.opened))
+                with self.assertRaises(gcode.CommandError):
+                    p.run(command)
+
     def test_read_only_reconciliation_after_attended_finish(self):
         for fault in ("none", "missing_finish", "changed_map", "inlet", "hub", "edge", "drift", "stale"):
             with self.subTest(fault=fault), TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
@@ -571,6 +1251,8 @@ class PinnedLifecycleTests(unittest.TestCase):
         p.ready()
 
         def respond(frame):
+            if frame.function in (Command.FEED, Command.RETRACT):
+                self.assertEqual(position[:3], [188., 303.5, 40.])
             reply = rig.box.handle(frame)
             if frame.function == Command.FEED and frame.data[1] == 5 and rig.box.polls == 3:
                 pc14(p.clock.now(), True)
@@ -925,7 +1607,7 @@ purge_position: 188, 303.5
         extruder = SimpleNamespace(get_heater=lambda: heater)
         toolhead = SimpleNamespace(get_status=lambda _time: status, get_position=lambda: position,
                                    manual_move=move, wait_moves=lambda: None, get_extruder=lambda: extruder)
-        adapter = KlippyToolhead(toolhead, p.clock, unit.toolhead, unit.inputs, permit_motion=lambda: allowed,
+        adapter = KlippyToolhead(toolhead, ReactorClock(p.clock), unit.toolhead, unit.inputs, permit_motion=lambda: allowed,
                                  xy_speed=100., z_speed=10., purge=Extrusion(6., 2.))
         p.buttons[("ToolHead:PC13",)](p.clock.now(), False)
         heater.can_extrude = False
@@ -938,8 +1620,12 @@ purge_position: 188, 303.5
         self.assertTrue(adapter.cutter.level)
         adapter.execute(Action.CUT_WITHDRAW, None, None)
         self.assertFalse(adapter.cutter.level)
+        with self.assertRaisesRegex(CfsError, "parking at the purge bucket"):
+            adapter.execute(Action.PURGE, None, None)
+        adapter.park_for_load(None)
         adapter.execute(Action.PURGE, None, None)
         adapter.execute(Action.RESTORE, None, None)
+        self.assertEqual(p.clock.now(), 1.)
         self.assertEqual(calls, [(100., 75., 40., 11.), (39., 75., 40., 11.), (39., 290., 40., 11.),
                                  (39., 302., 40., 11.), (39., 290., 40., 11.), (39., 285., 40., 11.),
                                  (188., 285., 40., 11.), (188., 303.5, 40., 11.), (188., 303.5, 40., 17.),
@@ -1030,6 +1716,7 @@ purge_position: 188, 303.5
 cutter_pin: toolhead:PC13
 bypass_runout_pin: ^PA1
 k1_purge_bucket: True
+safe_y: 185
 cut_start_position: 25, 20
 cut_position: 27, 20
 purge_position: 3, 200
@@ -1047,7 +1734,7 @@ purge_position: 3, 200
                                    manual_move=lambda point, speed: calls.append((point, speed)),
                                    wait_moves=lambda: None)
         unit.toolhead.move_to(toolhead, 0, "purge_position", xy_speed=100, z_speed=10)
-        self.assertEqual(calls, [([None, None, 40.0], 10), ([3.0, 200.0, None], 100)])
+        self.assertEqual(calls, [([None, None, 40.0], 10), ([3.0, 40, None], 100), ([3.0, 200.0, None], 100)])
         calls.clear()
         position[2] = 62
         unit.toolhead.move_to(toolhead, 0, "cut_position", xy_speed=100, z_speed=10)
@@ -1090,7 +1777,7 @@ purge_position: 3, 200
         motion.reconnect(SimTransport(rig.clock, rig.box.handle))
         p.run("MMU_RECOVER LOADED=0")
         p.run("MMU_LOAD TOOL=0 RESTORE=0")
-        self.assertEqual(calls, [(40, 40, 40.0), (3.0, 200.0, 40.0)])
+        self.assertEqual(calls, [(40, 40, 40.0), (3.0, 40, 40.0), (3.0, 200.0, 40.0)])
         p.run("MMU_UNLOAD RESTORE=0")
         self.assertEqual(calls[-3:], [(25.0, 20.0, 40.0), (27.0, 20.0, 40.0), (25.0, 20.0, 40.0)])
         self.assertEqual(p.mmu.get_status(0)["filament"], "Unloaded")

@@ -8,9 +8,28 @@
 | --- | --- |
 | Identity and status reads | Verified on Johnny, the K1 Max test printer. `CFS_READ` closes the port after one diagnostic. |
 | [Supervised slot 3 rewind](docs/supervised-slot3-cycle.md#attended-slot-3-rewind) | One cold rewind completed on Johnny with an operator at the cutoff. The strand had reached the arrival switch above the gears. Separate read-only verification confirmed an empty hub and an unloaded path. |
-| Geared loading, cutting, full unloading and automatic tool changes | Tested in simulation. These operations still need hardware validation before printing. |
+| [Slot 3 arrival and gear uptake](docs/supervised-slot3-load.md#happy-hare-attended-load-on-12-december-2026) | On Johnny a fresh PC14 edge triggered stage 6. After the operator confirmed the stop, two 1 mm extruder steps at a 260 °C target released compression to neutral. The CFS wheel stayed within 0.001 mm during uptake. |
+| [Stock buffer control and extrusion](docs/supervised-slot3-load.md#completed-attended-prime-on-johnny) | The operator confirmed nozzle output on Johnny after 150 mm of cumulative commanded E and five stock refills. During the last run, top-ups occurred at 27, 55 and 82 mm after the initial refill. Independent checks confirmed IDLE and a stationary wheel. |
+| [Cut, rewind, reload and purge](docs/supervised-slot3-cycle.md#completed-geared-rewind-reload-and-purge) | Johnny completed one slot 3 cycle in two supervised runs. A diagnostic stop after START required an inspected continuation. The operator confirmed orange PETG output, clean purge discharge and hopper return. |
+| Automatic tool changes and unattended printing | Locked on hardware. The offline suite exercises tool changes with simulated evidence. |
 
 The archived profile uses a CH340 USB-to-RS-485 adapter at 230400 baud, 8N1, box address 1, and a version prefix of `113`, consistent with application 1.1.3. Johnny's identity was verified on the printer and stays in its local config. Tests use synthetic identity and calibration data. The [handshake runbook](docs/read-handshake.md) covers cutover, expected replies, stop conditions, and return to AFC.
+
+## Check compatibility first
+
+From the project directory on a Linux host with Python 3.11 or newer and Git, run this read-only check.
+
+```bash
+python3 tools/install_offline.py check
+```
+
+It looks for Kalico in `~/klipper` and Happy Hare in `~/Happy-Hare`. To select different source directories, use `python3 tools/install_offline.py check --kalico "$KALICO" --happy-hare "$HH"`. The check reads local files only. It leaves services, configuration and the serial adapter alone.
+
+* **Supported sources** means the two pinned source trees match and the install paths are free. Continue with a disposable copy below.
+* **Already installed** means the installed files match their local manifest and the Kalico sources match. This check does not require a separate Happy Hare checkout or check for an update.
+* **Check failed** means the check could not verify the sources or found a conflict. Preserve existing files. Use a separate copy of the supported revisions for testing.
+
+Stock Klipper and other revisions are currently unsupported. A successful check does not establish printer compatibility or enable motion.
 
 ## Install and roll back in a disposable tree
 
@@ -37,7 +56,7 @@ Set `cut_position` and `purge_position` to absolute Klipper machine coordinates 
 
 Set `safe_z` to the lowest numeric Z at which the printer can cross the cut and purge areas. With `k1_purge_bucket: True`, the default and minimum `safe_z` are 40 mm. The guarded travel helper verifies XYZ homing and the printer's axis limits before moving, reaches safe Z before moving in XY, and preserves an already higher Z during the crossing. An explicit position Z must meet the configured minimum. The coordinates and 40 mm policy are independent of the user's G-code offsets. Verify final coordinates and clearances for the individual printer before attaching a motion backend. [Klipper position and travel limits](https://www.klipper3d.org/Status_Reference.html#toolhead)
 
-Set `safe_y` where a printer needs a clear route in front of rear service hardware. With that option, lateral travel into or out of the rear area crosses on the safe side of that Y. The configured cutter stroke and withdrawal still follow their direct approach-to-cut path. Restoration below `safe_z` requires a destination outside the rear service strip.
+Set `safe_y` in front of rear service hardware. K1 purge-bucket travel requires this value and `purge_position`. After reaching Z clearance, the head moves forward if necessary, crosses in X on the clear side of `safe_y`, and enters the bucket along Y. It parks before feed even with purge skipped. The configured cutter stroke and withdrawal still follow their direct approach-to-cut path. Before restoring position, the head leaves the bucket along Y, completes the move and waits one second for the hopper to return. Restoration below `safe_z` requires a destination outside the rear service strip.
 
 `hardware_backend: klippy` selects the locked hardware backend. It requires pinned identity and `safe_z`. The pinned reader and rewind preflight each open and close an exclusive connection on demand. Selecting this backend binds Klippy's toolhead and sensor interfaces while all motion commands stay locked. If PC14 or the cutter pin is already owned by a native Klippy section, specify `toolhead_sensor` or `cutter_button` by its existing object name alongside the matching pin in the CFS config. The controller verifies each matching pin and reuses the existing object. The legacy cutter button supplies its reported level for locked diagnostics. The raw cutter pin configuration supplies edge history when it owns the pin.
 
@@ -49,7 +68,7 @@ The real backend lets a qualified in-process supervisor bind the configured seri
 
 The supervisor supplies the motion profile, calibrated Klippy movement speeds, purge extrusion, and independent live reports for drive idle, shared-path clearance, handoffs and grip. The guarded full-motion path needs edge-aware arrival and cutter inputs. The slot 3 one-shot can use the same hardware binding while ordinary motion stays locked. Each command uses the configured tool map and native Klippy machine coordinates, including the 40 mm K1 purge-bucket clearance where configured. There is no startup activation, background polling or automatic motion retry.
 
-AFC DEV on Johnny uses a Klippy-owned reactor transport and calls the CFS driver from its lane load and unload handlers. This bridge follows that ownership model with Happy Hare's tool map and path state as the source of truth. Johnny has an attended supervisor for the single cold rewind. The normal command path remains inactive until the grip, cutter and motor handoffs are qualified. [AFC CFS driver](https://github.com/AFCProject/AFC-Klipper-Add-On/blob/c95258bd1942d36a0dd80a0103cb9adf0dbf91aa/extras/AFC_CFS.py)
+The [AFC CFS driver](https://github.com/AFCProject/AFC-Klipper-Add-On/blob/c95258bd1942d36a0dd80a0103cb9adf0dbf91aa/extras/AFC_CFS.py) uses a Klippy-owned reactor transport and calls the driver from lane load and unload handlers. This bridge follows that ownership model with Happy Hare's tool map and path state as the source of truth. Johnny's attended operations cover cold rewind, arrival, gear capture, nozzle priming and a loaded-to-loaded slot 3 cycle. The operator still confirms drive stops, and the normal command path stays locked. AFC was disabled throughout these tests.
 
 To build a reproducible source bundle, run `python tools/install_offline.py bundle cfs-happy-hare-read-first.zip`. The bundle includes the integration, patches, example config, runbook, and test fixtures. Upstream source trees are obtained separately.
 
@@ -100,11 +119,13 @@ The PTY and fake endpoints exercise framing, ordering, and host I/O. They cannot
 
 The [supervised buffer grip trial](docs/buffer-grip-test.md) describes the planned tension and compression checks, the prerequisites for putting load on the filament path, and an offline evidence evaluator with a synthetic replay.
 
-The [supervised slot 3 cycle](docs/supervised-slot3-cycle.md) records Johnny's load and unload preflight, the PETG target temperature, and the boundaries exercised by the pinned Happy Hare rehearsal.
+The [supervised slot 3 cycle](docs/supervised-slot3-cycle.md) records Johnny's unload and the pinned Happy Hare rehearsal. The [attended load record](docs/supervised-slot3-load.md) covers the K1 Max bucket route, separate arrival and grip permits, and the nozzle trials. Only the supervised nozzle operations can temporarily enable the slot 3 CFS buffer loop. These tests use Johnny's sensor layout, PETG target and travel estimates.
 
 The fork’s buffer-aware pre-cut option pairs each bounded pre-cut extruder retract with a CFS buffer retrude trigger. It needs separate validation of buffer travel, motor handoff, and retained extruder grip at cut time before inclusion in the sequence. [Fork toolchange macro](https://github.com/Riccorbypro/cfs-klipper/blob/3d789d0384e97baa4225536a7fb2e10f4b6966b7/macros/direct_toolchange.cfg)
 
 ## Provenance
+
+- The [prime replay fixture](tests/fixtures/k1_max_prime_observations.json) contains relative measurements from the attended K1 Max run on 12 December 2026. It omits the device identity and local permit data.
 
 - The wire framing and candidate original-CFS commands follow the pinned K1C reference. The [frame fixtures](tests/fixtures/k1c_wire_examples.json) identify which vectors were republished from `ityshchenko/klipper-cfs` captures and which came from the K1C project’s tests. [Protocol reference](https://github.com/tomaspakosta/k1c-cfs-klipper/blob/127ed025d8e53ba3fbeeab8c7f4a1e0b3c60466e/docs/PROTOCOL.md) · [Upstream test vectors](https://github.com/tomaspakosta/k1c-cfs-klipper/blob/127ed025d8e53ba3fbeeab8c7f4a1e0b3c60466e/tests/test_protocol.py)
 - The load and unload choreography was cross-checked against AFC’s `AFC_CFS.py`, including the local Johnny checkout at `d453a77cbac3e29dd95d7b09ead53957e43c24de`. Copyright © 2026 AFCProject. The source credits Mikeinredding and Jean-Claude Van Code for the original CFS support. [Pinned AFC driver](https://github.com/AFCProject/AFC-Klipper-Add-On/blob/bf301ada6406612072815013f7524fbe863fd3ec/extras/AFC_CFS.py) · [Local checkout revision](https://github.com/mikeinredding/afc-creality-cfs/tree/d453a77cbac3e29dd95d7b09ead53957e43c24de)

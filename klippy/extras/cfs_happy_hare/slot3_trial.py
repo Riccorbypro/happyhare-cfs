@@ -13,7 +13,8 @@ from .slot3_rewind import AttendedRewind, RewindQualification, rewind_from_pc14
 from .unit import Calibration, ExternalCfsUnit, Mechanism, Path, Selection
 
 
-OPERATIONS = ("UNLOAD", "CYCLE", "REWIND")
+LOAD_STEPS = ("ARRIVAL", "GRIP", "NOZZLE", "CONTINUE", "PRIME", "ROUNDTRIP", "AFTER_PULL")
+OPERATIONS = ("UNLOAD", "CYCLE", "REWIND", *LOAD_STEPS)
 
 
 class TrialTransport(Transport, Protocol):
@@ -52,13 +53,18 @@ class Slot3Trial:
         self._rewind_cutoff = None
 
     def offer(self, operation, backend, deadline):
-        if self.state != "unavailable" or self.identity is None:
+        following_arrival = (self.state == "complete" and self._operation == "ARRIVAL"
+                             and operation == "GRIP" and backend is self._backend)
+        if ((self.state != "unavailable" and not following_arrival) or self.identity is None
+                or (operation == "GRIP" and not following_arrival)):
             raise CfsError("A slot 3 permit cannot be issued again in this Klippy session")
         if operation not in OPERATIONS:
-            raise CfsError("Slot 3 operation must be UNLOAD, CYCLE or REWIND")
+            raise CfsError("Unknown slot 3 operation")
+        if operation in LOAD_STEPS and backend is not self.host._attended_load:
+            raise CfsError("The load requires the local attended supervisor")
         if operation == "REWIND" and backend.rewind is None:
             raise CfsError("The slot 3 rewind requires qualified PC14-only evidence and an independent cutoff")
-        if operation != "REWIND" and (backend.calibration is None or isinstance(backend.rewind, AttendedRewind)):
+        if operation in ("UNLOAD", "CYCLE") and (backend.calibration is None or isinstance(backend.rewind, AttendedRewind)):
             raise CfsError("Only the cold slot 3 rewind is available without toolhead calibration")
         if not isfinite(deadline) or deadline <= backend.clock.now():
             raise CfsError("The slot 3 permit needs a future deadline")
@@ -70,7 +76,7 @@ class Slot3Trial:
         return self._token
 
     def cancel(self):
-        if self.state in ("offered", "running"):
+        if self.state in ("offered", "running") or (self.state == "complete" and self._operation == "ARRIVAL"):
             self._token = None
             self.state = "cancelled"
             self._trip_rewind_cutoff()
@@ -128,6 +134,10 @@ class Slot3Trial:
 
     def _run_operation(self):
         backend = self._backend
+        if self._operation in LOAD_STEPS:
+            backend.run(self._operation, self._deadline)
+            self._check_deadline()
+            return
         self._check()
         tools = [tool for tool, gate in enumerate(self.host.ttg_map) if gate == 2]
         if len(tools) != 1:

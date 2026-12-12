@@ -25,6 +25,7 @@ compat.install()
 
 from klippy.extras import mmu_machine, pause_resume
 from klippy.extras.cfs_happy_hare.driver import Command, Retract
+from klippy.extras.cfs_happy_hare.fluidd_cycle import prior_path
 from klippy.extras.cfs_happy_hare.klippy_backend import KlippyHardwareBackend, KlippyToolhead
 from klippy.extras.cfs_happy_hare.mmu_cycle import LOAD, UNLOAD, prior_wheel
 from klippy.extras.cfs_happy_hare.read_first import ReactorClock, ReadFirstCfs
@@ -972,6 +973,7 @@ class PinnedLifecycleTests(unittest.TestCase):
                         self.assertEqual((pos, hot["target"]), ([188.,285.,40.,final_e], 0.))
                         self.assertFalse(box.print_enabled)
                         args = SimpleNamespace(klippy_socket=None, action="confirm", after_arrival=True, mmu_cycle=False,
+                            fluidd_load=False, fluidd_unload=False,
                             stage="OUTPUT", challenge=prompt["challenge"], answer="ABORT" if fault == "abort" else "PURGED")
                         self.assertTrue(helper._operator_prompt(args)["accepted"])
                     p.clock.callback = observe
@@ -1075,7 +1077,24 @@ class PinnedLifecycleTests(unittest.TestCase):
                       "decline_start", "failed_finish", "pc14_present", "decline_finish", "decline_arrival",
                       "pull_ok", "pull_wheel", "pull_hub", "pull_decline_start", *invalid_pull))
 
-    def _roundtrip_cases(self, *, paired, faults, invalid_pull=()):
+    def test_fluidd_supervised_two_separate_button_commands(self):
+        self._roundtrip_cases(paired=True, buttons=True, faults=("none", "fresh_load"))
+
+    def test_fluidd_button_and_authorization_faults(self):
+        self._roundtrip_cases(paired=True, buttons=True, faults=(
+            "no_cutoff", "bad_history", "wrong_gate", "wrong_profile", "stale_wheel", "already_cut",
+            "button_timeout", "prompt_timeout", "cancel_prompt", "dismiss", "lost_operator", "pause_prompt",
+            "pc14_bounce", "position_change", "restart_prompt", "sd_prompt", "busy_prompt", "hub_change",
+            "cancel_hot", "invalid_click"))
+
+    def test_fluidd_independent_motion_and_observation_failures(self):
+        self._roundtrip_cases(paired=True, buttons=True, faults=(
+            "missing_trigger", "lost_at_start", "lost_start", "no_tension", "failed_finish", "pc14_present",
+            "decline_finish", "unload_drift", "clear_bounce", "disabled_pc14", "changed_wheel",
+            "changed_inlet", "lost_during_feed",
+            "no_grip", "lost_in_print", "reject_output", "missing_output", "final_drift"))
+
+    def _roundtrip_cases(self, *, paired, faults, invalid_pull=(), buttons=False):
         for fault in faults:
             with self.subTest(fault=fault), TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
                 after_pull = fault.startswith("pull_")
@@ -1107,6 +1126,10 @@ class PinnedLifecycleTests(unittest.TestCase):
                 dispatches, selections = [], []
 
                 def observed():
+                    if buttons:
+                        windows = p.mmu._fluidd.cycle["windows"]
+                        return (["START", "FINISH"] if p.mmu._fluidd.loading else []) + [
+                            name for name in ("START", "FINISH", "ARRIVAL") if name in windows]
                     if paired:
                         windows = p.mmu._attended_load.cycle["windows"]
                         return [name for name in ("START", "FINISH", "ARRIVAL") if name in windows]
@@ -1153,13 +1176,14 @@ class PinnedLifecycleTests(unittest.TestCase):
                     elif not box.print_enabled:
                         self.assertEqual(observed(), ["START", "FINISH", "ARRIVAL"])
                         self.assertEqual((step, speed, box.buffer_state), (1., 1., 1))
-                        if len(extrusion) == 1 + uptake and fault != "no_grip":
+                        if len(extrusion) == int(fault != "fresh_load") + uptake and fault != "no_grip":
                             box.buffer_state = 0
                     else:
-                        self.assertEqual(extrusion[:1+uptake], [-12.] + [1.] * uptake)
+                        release = [] if fault == "fresh_load" else [-12.]
+                        self.assertEqual(extrusion[:len(release)+uptake], release + [1.] * uptake)
                         self.assertIn(step, (1., 2.))
                         self.assertEqual(speed, 2.)
-                        draw = position[3] + 12. - uptake
+                        draw = position[3] - sum(release) - uptake
                         self.assertLessEqual(draw, 150. - uptake)
                         if paired and fault != "early_six":
                             # Replay demand positions from the previous geared
@@ -1213,7 +1237,20 @@ class PinnedLifecycleTests(unittest.TestCase):
                 def respond(frame):
                     nonlocal prime_origin
                     self.assertTrue(p.mmu.get_status(0)["motion_locked"])
-                    if paired and frame.function == 0xA2:
+                    if buttons:
+                        self.assertTrue(p.gcode.get_mutex().test())
+                    if buttons and frame.function == 0xA2:
+                        action = p.mmu._fluidd
+                        if action.loading and action.phase == "running":
+                            if fault == "changed_inlet":
+                                box.inlet_mask = 4
+                            if fault == "changed_wheel":
+                                box.wheel_position += .01
+                        if fault == "final_drift" and reports == ["FINISH", "OUTPUT"]:
+                            box.wheel_position -= 1.
+                        if fault == "unload_drift" and reports == ["FINISH"]:
+                            box.wheel_position += .01
+                    elif paired and frame.function == 0xA2:
                         if len(port.opened) == 3:
                             if fault == "changed_inlet":
                                 box.inlet_mask = 4
@@ -1273,7 +1310,8 @@ class PinnedLifecycleTests(unittest.TestCase):
                         if frame.data[1] == 6:
                             box.buffer_state = 1
                     elif frame.function == Command.BOX_MODE and box.print_enabled:
-                        self.assertEqual((frame.data, extrusion), (b"\x04\x00", [-12.] + [1.] * uptake))
+                        release = [] if fault == "fresh_load" else [-12.]
+                        self.assertEqual((frame.data, extrusion), (b"\x04\x00", release + [1.] * uptake))
                         prime_origin = box.wheel_position
                         if fault == "lost_in_print":
                             p.webhooks.closed = True
@@ -1304,6 +1342,10 @@ class PinnedLifecycleTests(unittest.TestCase):
                     prior = history()
                     if fault == "bad_history":
                         prior["cfs_load"]["nozzle"]["commanded_mm"] = 148
+                    if buttons:
+                        self._button_pair(p, home, fault, prior, hot, box, port, position, pc14, sensor,
+                                          xy, heat, extrusion, reports)
+                        continue
                     args.update(operation="MMU_CYCLE", supervision="" if fault == "no_cutoff" else "WATCHING_BOTH_STOPS",
                                 loaded_record=json.dumps(dict(recorded=time.time()-86400., mmu=prior)))
                 if after_pull:
@@ -1483,6 +1525,250 @@ class PinnedLifecycleTests(unittest.TestCase):
                 self.assertEqual(port.closed, len(port.opened))
                 with self.assertRaises(gcode.CommandError):
                     p.run(command)
+
+    def _button_pair(self, p, home, fault, prior, hot, box, port, position, pc14, sensor,
+                     xy, heat, extrusion, reports):
+        """Drive Fluidd's exact bare G-code and the buttons emitted by the controller."""
+        def status():
+            return p.mmu.get_status(p.clock.now())
+
+        def blocked(*lines):
+            for line in lines:
+                with self.subTest(line=line), self.assertRaises(gcode.CommandError):
+                    if p.gcode.get_mutex().test():
+                        p.run(line)
+                    else:
+                        p.gcode.run_script(line)
+
+        def commands(fn):
+            return [f.data for f in port.frames if f.function == fn]
+
+        p.gcode.mutex = reactor.ReactorMutex(p.clock, False)
+        subscribed = set(status())
+        self.assertEqual(status()["cfs_fluidd"]["phase"], "unavailable")
+        p.mmu.panel.path = Path(home) / "cfs-gate-profiles.json"
+        p.gcode.run_script(FluiddGateTests.edit.replace("260", "250" if fault == "wrong_profile" else "260"))
+        p.gcode.run_script("MMU_SELECT GATE=" + ("1" if fault == "wrong_gate" else "2"))
+        blocked("MMU_LOAD", "MMU_UNLOAD", "CFS_FLUIDD_CONFIRM ACTION=UNLOAD ID=stale")
+        self.assertFalse(port.opened or heat or xy)
+        clicks, dispatches = [], []
+        for name in ("MMU_LOAD", "MMU_UNLOAD"):
+            original = p.gcode.gcode_handlers[name]
+
+            def observe(gcmd, original=original):
+                if p.mmu._pending_filament is not None:
+                    dispatches.append(gcmd.get_commandline())
+                return original(gcmd)
+            p.gcode.gcode_handlers[name] = observe
+
+        def supervise(verb, source):
+            loading = verb == "LOAD"
+            op = "FLUIDD_" + verb
+            proof = ("b" if loading else "a") * 64
+            args = dict(operation=op, proof=proof,
+                        confirmation="CLEAR_AT_CUTOFF" if loading else "LOADED_AT_CUTOFF",
+                        supervision="" if fault == "no_cutoff" else "WATCHING_BOTH_STOPS",
+                        record=json.dumps(dict(recorded=time.time(), mmu=source)))
+            marker = Path(home) / (".cfs-hh-attended-" + op.lower())
+            endpoint = "cfs_fluidd/attend"
+            self.assertFalse(p.webhooks.request(endpoint, **args)["complete"])
+            marker.write_text(proof)
+            marker.chmod(0o600)
+            self.assertFalse(p.webhooks.request("cfs_load/attend", **args)["accepted"])
+            self.assertFalse(p.webhooks.request("cfs_load/run_cycle", operation=op, permit="0")["complete"])
+            before = (list(xy), list(heat), list(extrusion))
+            notified = False
+
+            def on_wait():
+                nonlocal notified
+                phase = status()["cfs_fluidd"]["phase"]
+                if phase == "button" and fault != "button_timeout":
+                    self.assertEqual(subscribed, set(status()))
+                    self.assertIn("Click " + verb.title(), status()["action"])
+                    self.assertFalse(p.gcode.get_mutex().test())
+                    self.assertEqual(status()["filament_pos"], 0 if loading else 10)
+                    self.assertEqual(status()["gate"], 2)
+                    self.assertFalse(status()["cfs_serial_open"])
+                    self.assertEqual((xy, heat, extrusion), before)
+                    wrong = "MMU_UNLOAD" if loading else "MMU_LOAD"
+                    bare = "MMU_" + verb
+                    blocked(wrong, bare + " RESTORE=0", bare + " TOOL=2", "MMU_UNLOAD SKIP_TIP=1",
+                            "MMU_LOAD SKIP_PURGE=1", "T2", "MMU_CHANGE_TOOL GATE=2", "MMU_SELECT GATE=1",
+                            "MMU_CHECK_GATES", "CFS_READ MODE=PINNED", "CFS_REWIND_CHECK",
+                            "CFS_SUPERVISED_TRIAL OP=" + op + " PERMIT=0")
+                    p.gcode.run_script(bare)
+                    self.assertEqual(status()["cfs_fluidd"]["phase"], "confirm")
+                    self.assertEqual((xy, heat, extrusion), before)
+                    buttons = [line.split("|")[1] for line in p.output if "action:prompt_footer_button " in line]
+                    cancel, accept = buttons[-2:]
+                    self.assertTrue(accept.startswith("CFS_FLUIDD_CONFIRM ACTION=" + verb + " ID="))
+                    self.assertNotIn(proof, str(p.output) + str(status()))
+                    blocked(bare, accept + " EXTRA=1", accept[:-1], accept.replace(verb, "WRONG"), *clicks)
+                    clicks.append(accept)
+                    if fault == "prompt_timeout":
+                        pass
+                    elif fault == "dismiss":
+                        p.gcode.respond_info("action:prompt_end")
+                        blocked(accept)
+                    elif fault in ("cancel_hot", "invalid_click"):
+                        hot["target"] = 10.
+                        if fault == "cancel_hot":
+                            p.gcode.run_script(cancel)
+                        else:
+                            blocked(accept)
+                        hot["target"] = 0.
+                        blocked(accept)
+                    elif fault == "pause_prompt":
+                        p.run("PAUSE")
+                    elif fault == "restart_prompt":
+                        p.send_event("gcode:request_restart", "restart")
+                    elif fault == "lost_operator":
+                        p.webhooks.closed = True
+                    else:
+                        p.gcode.run_script(cancel if fault == "cancel_prompt" else accept)
+                        blocked(accept, cancel, bare)
+                        if fault == "position_change":
+                            position[0] += 1.
+                        if fault == "hub_change":
+                            box.connected_mask = 1
+                        if fault == "pc14_bounce":
+                            pc14(p.clock.now(), False)
+                            pc14(p.clock.now(), True)
+                        if fault == "sd_prompt":
+                            p.vsd.current_file = object()
+                        if fault == "busy_prompt":
+                            p.objects["idle_timeout"] = SimpleNamespace(get_status=lambda t: {"state": "Printing"})
+                if phase == "running" and not notified:
+                    notified = True
+                    blocked("MMU_LOAD", "MMU_UNLOAD", *clicks)
+                prompt = p.webhooks.request("cfs_rewind/stop_prompt")
+                if prompt["pending"] and not (loading and fault == "missing_output"):
+                    self.assertTrue(p.gcode.get_mutex().test())
+                    self.assertIn("Witness", status()["action"])
+                    stage = "OUTPUT" if loading else "FINISH"
+                    self.assertEqual(prompt["stage"], stage)
+                    self.assertEqual(position[:3], [188., 285. if loading else 303.5, 40.])
+                    self.assertEqual((hot["target"], box.print_enabled, sensor["smart"]), (0., False, False))
+                    self.assertEqual(port.closed, len(port.opened))
+                    self.assertEqual(status()["filament"], "Unknown")
+                    answer = "PURGED" if loading else "STOPPED"
+                    if (loading and fault == "reject_output") or (not loading and fault == "decline_finish"):
+                        answer = "ABORT"
+                    params = dict(stage=stage, challenge=prompt["challenge"], answer=answer)
+                    confirm = "cfs_rewind/confirm_stop"
+                    self.assertFalse(p.webhooks.request(confirm, proof="wrong", **params)["accepted"])
+                    self.assertTrue(p.webhooks.request(confirm, proof=proof, **params)["accepted"])
+                    self.assertFalse(p.webhooks.request(confirm, proof=proof, **params)["accepted"])
+                    reports.append(stage)
+                p.clock.callback = on_wait
+
+            p.clock.callback = on_wait
+            if fault == "none":
+                # Exercise both sides of the operator API with the real
+                # credential, receipt checks, HH handlers and mock hardware.
+                with patch.object(sys, "path", [str(EXAMPLE.parents[1] / "tools"), *sys.path]):
+                    import cfs_load_operator as helper
+                marker.unlink()
+                path = Path(home) / (verb + "-source.json")
+                path.write_text(json.dumps(source))
+                path.chmod(0o600)
+
+                def query(sock, method, params, **kwargs):
+                    if method == "objects/query":
+                        return dict(status=dict(mmu=status(), extruder=hot, heater_bed=dict(target=0),
+                            webhooks=dict(state="ready"), print_stats=dict(state="standby"),
+                            pause_resume=dict(is_paused=False), virtual_sdcard=dict(is_active=False, file_path=None),
+                            motion_report=dict(live_velocity=0., live_extruder_velocity=0.)))
+                    self.assertEqual(method, endpoint)
+                    return p.webhooks.request(method, **params)
+
+                options = {"from_unload" if loading else "from_cycle": path}
+                with (patch.object(helper, "_preflight"), patch.object(helper, "assert_released"),
+                      patch.object(helper, "token_hex", return_value=proof),
+                      patch.object(helper, "query", side_effect=query)):
+                    self.assertEqual(helper.run_local(None, op, watching_both_stops=True, **options), status())
+                self.assertFalse(marker.exists())
+                response = dict(complete=True)
+            else:
+                response = p.webhooks.request(endpoint, **args)
+                marker.unlink()
+            p.clock.callback = None
+            self.assertTrue(status()["motion_locked"])
+            self.assertFalse(status()["cfs_serial_open"])
+            self.assertIsNone(p.mmu._pending_filament)
+            self.assertEqual(port.closed, len(port.opened))
+            self.assertEqual(hot["target"], 0.)
+            self.assertFalse(box.print_enabled or sensor["smart"])
+            blocked("MMU_LOAD", "MMU_UNLOAD", *clicks)
+            if not response["complete"]:
+                self.assertEqual(status()["filament"], "Unknown")
+            return response
+
+        load_cases = ("none", "clear_bounce", "disabled_pc14", "changed_wheel", "changed_inlet", "lost_during_feed",
+                      "no_grip", "lost_in_print", "reject_output", "missing_output", "final_drift")
+        if fault == "fresh_load":
+            from test_fluidd_evidence import unloaded
+            source = unloaded()
+            pc14(p.clock.now(), False)
+            box.wheel_position, box.connected_mask = 769., 0
+        else:
+            result = supervise("UNLOAD", prior)
+            self.assertEqual(result["complete"], fault in load_cases, result)
+            self.assertFalse(commands(Command.FEED))
+            self.assertNotIn(b"\x04\x00", commands(Command.BOX_MODE))
+            if fault in ("no_cutoff", "bad_history", "wrong_gate", "wrong_profile", "already_cut"):
+                self.assertFalse(port.opened)
+            if fault not in load_cases:
+                if fault not in ("missing_trigger", "lost_start", "lost_at_start", "no_tension",
+                                 "failed_finish", "pc14_present", "decline_finish", "unload_drift"):
+                    self.assertFalse(heat or xy or extrusion or commands(Command.BOX_MODE) or commands(Command.RETRACT))
+                self.assertTrue(len(commands(Command.RETRACT)) <= 2)
+                return
+            self.assertEqual(commands(Command.RETRACT), [b"\x04\x00", b"\x04\x01"])
+            self.assertEqual(dispatches, [UNLOAD])
+            self.assertEqual(reports, ["FINISH"])
+            self.assertEqual(extrusion, [-12.])
+            self.assertEqual(position, [188., 285., 40., -12.])
+            source = status()
+            self.assertEqual(source["filament_pos"], 0)
+            self.assertFalse(source["cfs_sensor_levels"]["toolhead_runout_pin"])
+            if fault == "clear_bounce":
+                pc14(p.clock.now(), True)
+                pc14(p.clock.now(), False)
+                self.assertEqual(status()["filament_pos"], -1)
+            if fault == "disabled_pc14":
+                switch = p.objects["filament_switch_sensor toolhead_sensor"].runout_helper
+                switch.sensor_enabled = False
+                self.assertEqual(status()["filament_pos"], -1)
+                switch.sensor_enabled = True
+                self.assertEqual(status()["filament_pos"], -1)
+        hot["temperature"] = 30.
+        cuts, pulls, prior_e = xy.count((39., 302.)), commands(Command.RETRACT), sum(extrusion)
+        result = supervise("LOAD", source)
+        self.assertEqual(result["complete"], fault in ("none", "fresh_load"), result)
+        self.assertEqual(cuts, xy.count((39., 302.)))
+        self.assertEqual(pulls, commands(Command.RETRACT))
+        feed = commands(Command.FEED)
+        if fault in ("changed_inlet", "changed_wheel", "clear_bounce", "disabled_pc14"):
+            self.assertFalse(feed)
+            return
+        self.assertTrue(all(data[0] == 4 for data in feed))
+        self.assertEqual([data[1] for data in feed], [0, 4] + [5] * 104 + [6])
+        self.assertEqual(dispatches[-1], LOAD)
+        if result["complete"]:
+            self.assertEqual(position[:3], [188., 285., 40.])
+            self.assertEqual(sum(extrusion) - prior_e, 150.)
+            self.assertEqual(status()["filament_pos"], 10)
+            self.assertEqual(reports[-1], "OUTPUT")
+            record = json.dumps(dict(recorded=time.time(), mmu=status()))
+            self.assertAlmostEqual(prior_path("FLUIDD_UNLOAD", record, p.mmu.hardware.layout),
+                                   box.wheel_position, places=3)
+            p.gcode.run_script("MMU_CHECK_GATES")
+            self.assertEqual(status()["gate_status"], [1] * 4)
+            self.assertEqual(status()["filament_pos"], 10)
+            box.connected_mask = 0
+            blocked("MMU_CHECK_GATE", "MMU_UNLOAD")
+            self.assertEqual(status()["filament_pos"], -1)
 
     def test_read_only_reconciliation_after_attended_finish(self):
         for fault in ("none", "missing_finish", "changed_map", "inlet", "hub", "edge", "drift", "stale"):

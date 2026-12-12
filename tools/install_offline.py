@@ -203,7 +203,12 @@ def bundle(target):
         files.update(file.relative_to(ROOT).as_posix() for file in (ROOT / path).rglob(pattern))
     with ZipFile(target, "x") as archive:
         for name in sorted(files):
-            archive.writestr(ZipInfo(name), (ROOT / name).read_bytes(), compress_type=ZIP_DEFLATED)
+            # Make the creator and file mode independent of the build OS.
+            entry = ZipInfo(name)
+            entry.create_system = 3
+            entry.external_attr = 0o100600 << 16
+            archive.writestr(entry, (ROOT / name).read_bytes().replace(b"\r\n", b"\n"),
+                             compress_type=ZIP_DEFLATED)
 
 
 def main():

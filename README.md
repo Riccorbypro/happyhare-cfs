@@ -7,7 +7,8 @@
 | Capability | Validation |
 | --- | --- |
 | Identity and status reads | Verified on Johnny, the K1 Max test printer. `CFS_READ` closes the port after one diagnostic. |
-| [Fluidd MMU panel](docs/fluidd.md) | Read inlet and hub occupancy, highlight a gate and edit persistent filament profiles. No heating, feeding or physical tool selection. |
+| [Fluidd MMU panel](docs/fluidd.md) | Johnny verified a live Check Gate, gate 2 selection and a saved PETG profile. These controls leave the heaters and drives off. |
+| [Supervised Fluidd Load and Unload](docs/fluidd.md#supervised-slot-3-buttons) | Tested offline through Kalico. Each button needs its own local operator session and a verified starting path. Only physical slot 3 is eligible. |
 | [Supervised slot 3 rewind](docs/supervised-slot3-cycle.md#attended-slot-3-rewind) | One cold rewind completed on Johnny with an operator at the cutoff. The strand had reached the arrival switch above the gears. Separate read-only verification confirmed an empty hub and an unloaded path. |
 | [Slot 3 arrival and gear uptake](docs/supervised-slot3-load.md#happy-hare-attended-load-on-12-december-2026) | On Johnny a fresh PC14 edge triggered stage 6. After the operator confirmed the stop, two 1 mm extruder steps at a 260 °C target released compression to neutral. The CFS wheel stayed within 0.001 mm during uptake. |
 | [Stock buffer control and extrusion](docs/supervised-slot3-load.md#completed-attended-prime-on-johnny) | The operator confirmed nozzle output on Johnny after 150 mm of cumulative commanded E and five stock refills. During the last run, top-ups occurred at 27, 55 and 82 mm after the initial refill. Independent checks confirmed IDLE and a stationary wheel. |

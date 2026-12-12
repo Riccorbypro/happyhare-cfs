@@ -12,6 +12,7 @@ from ..mmu.mmu_constants import FILAMENT_POS_LOADED, FILAMENT_POS_UNKNOWN, FILAM
 from ..mmu.mmu_gate_maps import MmuGateMaps
 from ..mmu.mmu_print_state_machine import MmuPrintStateMachine
 from .gate_ui import COMMANDS as GATE_COMMANDS, GatePanel
+from .fluidd_cycle import CONFIRM, FluiddOperation
 from .happy_hare import ExternalFilamentCommands, ExternalToolChange, FILAMENT_COMMANDS
 from .klippy_backend import KlippyHardwareBackend
 from .load_operator import AttendedLoad
@@ -19,7 +20,7 @@ from .protocol import CfsError
 from .read_first import MOTION_LOCKED, ReactorClock, ReadFirstCfs, valid_uid, valid_version
 from .rewind_check import check_rewind_start
 from .rewind_operator import AttendedSupervisor, RewindOperator
-from .slot3_trial import MMU_STEPS, OPERATIONS, Slot3Trial
+from .slot3_trial import FLUIDD_STEPS, MMU_STEPS, OPERATIONS, Slot3Trial
 from .toolhead_config import ToolheadConfig
 from .unit import ExternalCfsUnit, Path, Selection
 
@@ -97,7 +98,7 @@ class CfsReadOnlyController:
         if not config.has_section("pause_resume"):
             raise config.error("Read-only CFS requires [pause_resume]")
         protected = LOCKED_COMMANDS.union(OVERRIDES, READ_COMMANDS, FILAMENT_COMMANDS, GATE_COMMANDS,
-                                          (SLOT3_COMMAND, REWIND_CHECK))
+                                          (SLOT3_COMMAND, REWIND_CHECK, CONFIRM))
         for section in config.get_prefix_sections(""):
             name = section.get_name().upper()
             if name == "AFC" or name.startswith(("AFC_", "AFC ", "CREALITY_CFS", "CFS_KLIPPER")):
@@ -132,6 +133,7 @@ class CfsReadOnlyController:
         self._rewind_operator = RewindOperator(clock) if self.hardware is not None else None
         self._attended = AttendedSupervisor(self) if self.hardware is not None else None
         self._attended_load = AttendedLoad(self) if self.hardware is not None else None
+        self._fluidd = None
         try:
             self.panel = GatePanel(self) if self.hardware is not None else None
         except CfsError as error:
@@ -152,6 +154,10 @@ class CfsReadOnlyController:
         if self._slot3_trial is not None:
             self.gcode.register_command(SLOT3_COMMAND, self.run_slot3_trial, desc="Consume a supervised slot 3 permit")
             self.gcode.register_command(REWIND_CHECK, self.check_rewind, desc="Read the slot 3 rewind starting conditions")
+            self.gcode.register_command(CONFIRM, self.fluidd_button, desc="Answer the active slot 3 prompt")
+            self.gcode.register_output_handler(self._fluidd_output)
+            self.printer.lookup_object("webhooks").register_endpoint(
+                "cfs_fluidd/attend", lambda request: FluiddOperation(self).attend(request))
             self._rewind_operator.register(self.printer.lookup_object("webhooks"))
             self.printer.lookup_object("webhooks").register_endpoint("cfs_rewind/attend", self._attended.prepare)
             self.printer.lookup_object("webhooks").register_endpoint("cfs_rewind/verify", self._attended.verify)
@@ -169,6 +175,9 @@ class CfsReadOnlyController:
 
     @property
     def selection(self):
+        if (self._fluidd is not None and self._slot3_trial.state == "complete"
+                and not self._fluidd.path_unchanged()):
+            return Selection(Path.UNKNOWN)
         return self._selection
 
     def _attach_motion(self, driver, mechanism, calibration, *, xy_speed=None, z_speed=None):
@@ -228,13 +237,33 @@ class CfsReadOnlyController:
                 return commands.run(gcmd)
             except (OSError, ImportError) as error:
                 raise gcmd.error(str(error)) from error
+        if (self._fluidd is not None and gcmd.get_command() in ("MMU_LOAD", "MMU_UNLOAD")
+                and self._slot3_trial.state == "running"):
+            return self.fluidd_button(gcmd)
         if self._filament_commands is None:
+            if (self.panel and gcmd.get_command() in ("MMU_LOAD", "MMU_UNLOAD")
+                    and not gcmd.get_command_parameters()):
+                raise gcmd.error("CFS motion locked. Select gate 2 and wait for a verified slot 3 session.")
             self.reject_motion(gcmd)
         self._filament_commands.run(gcmd)
 
+    def _fluidd_output(self, message):
+        # Closing the dialog in Fluidd sends RESPOND instead of a Cancel click.
+        if self._fluidd is not None and message.strip() == "// action:prompt_end":
+            self._fluidd.dismiss()
+
+    def fluidd_button(self, gcmd):
+        if self._fluidd is None or self._slot3_trial.state != "running":
+            self.reject_motion(gcmd)
+        try:
+            self._fluidd.button(gcmd)
+        except CfsError as error:
+            raise gcmd.error(str(error)) from error
+
     def _dispatch_cycle_command(self, line, unit):
         trial = self._slot3_trial
-        if (trial is None or trial.state != "running" or trial._operation not in MMU_STEPS
+        if (trial is None or trial.state != "running" or trial._operation not in MMU_STEPS + FLUIDD_STEPS
+                or (trial._operation in FLUIDD_STEPS and line != self._fluidd.line)
                 or (trial._operation == "AFTER_ARRIVAL" and line != "MMU_LOAD TOOL=2 RESTORE=0")
                 or self._motion is not None or self._pending_filament is not None):
             raise CfsError(MOTION_LOCKED)
@@ -420,6 +449,11 @@ class CfsReadOnlyController:
         return {
             **self.gate_maps.get_status(eventtime),
             **panel,
+            # Kalico fixes the keys of an all-fields subscription on first read.
+            **(self._fluidd.ui_status() if self._fluidd else {
+                "action": "CFS motion locked" if locked else "Idle",
+                "cfs_fluidd": {"operation": None, "phase": "unavailable"},
+            }),
             "enabled": self.is_enabled, "num_gates": self.num_gates,
             "print_state": self.psm.print_state, "reason_for_pause": self.psm.reason_for_pause,
             "tool": TOOL_GATE_UNKNOWN if selection.tool is None else selection.tool,
@@ -432,7 +466,7 @@ class CfsReadOnlyController:
             "cfs_sensor_levels": {name: switch.level for name, switch in self.cfs_inputs.items()},
             "cfs_read_state": self.cfs.state,
             "cfs_rewind": {k: v.copy() for k, v in self._attended.observations.items()} if self._attended else {},
-            "cfs_load": self._attended_load.status() if self._attended_load else {},
+            "cfs_load": (self._fluidd or self._attended_load).status() if self._attended_load else {},
             "cfs_slot3_trial": self._slot3_trial.state if self._slot3_trial is not None else "unavailable",
             "cfs_serial_open": self.cfs.transport is not None or normal_serial_open or (
                 self._slot3_trial is not None and self._slot3_trial.transport_open),

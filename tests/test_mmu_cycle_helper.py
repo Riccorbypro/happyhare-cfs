@@ -162,6 +162,11 @@ class CycleHelperTests(unittest.TestCase):
         self.status.assert_not_called()
         self.reply = {"complete": True}
         self.source, self.used = self.home / "other.json", self.home / "other.json.mmu_cycle-used"
+        with self.assertRaisesRegex(RuntimeError, "already been consumed"):
+            self.run_cycle()
+        # A distinct completed cycle can be considered, but a positive
+        # reply still needs the matching physical result.
+        self.prior["cfs_load"]["cycle"]["baseline"] = -131.25
         self.state["mmu"] = self.prior
         with self.assertRaises(ValueError):
             self.run_cycle()

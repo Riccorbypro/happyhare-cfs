@@ -47,10 +47,16 @@ class GatePanel:
             setattr(maps, attr, column)
         maps.update_gate_color_rgb()
 
-    def _require_idle(self):
+    def _can_read(self):
+        trial = self.host._slot3_trial
+        return (trial.state == "unavailable" or
+                (trial.state == "complete" and self.host._fluidd is not None and not trial.busy))
+
+    def _require_idle(self, *, check=False):
         host = self.host
         host._require_slot3_host_idle()
-        if (host.pause_resume.is_paused or host._slot3_trial.state != "unavailable"
+        eligible = self._can_read() if check else host._slot3_trial.state == "unavailable"
+        if (host.pause_resume.is_paused or not eligible
                 or host.cfs.state not in ("unread", "matched")
                 or host.hardware.motion_transport is not None):
             raise CfsError("CFS gate controls require an idle, locked controller without a trial")
@@ -61,8 +67,8 @@ class GatePanel:
 
     def command(self, gcmd):
         try:
-            self._require_idle()
             command = gcmd.get_command()
+            self._require_idle(check=command in ("MMU_CHECK_GATE", "MMU_CHECK_GATES"))
             keys = set(gcmd.get_command_parameters())
             if command == "MMU_GATE_MAP":
                 self._edit(gcmd, keys)
@@ -98,7 +104,9 @@ class GatePanel:
         self.snapshot = None
         try:
             reading = read_gates(self.host.hardware)
-            self._require_idle()
+            self._require_idle(check=True)
+            if self.host._fluidd:
+                self.host._fluidd.check_snapshot(reading)
         except CfsError:
             self.clear()
             raise
@@ -125,7 +133,7 @@ class GatePanel:
     def status(self, eventtime):
         # Never open the adapter on a status subscription, restart or timer.
         current = self.snapshot
-        if (self.host._motion is not None or self.host._slot3_trial.state != "unavailable"
+        if (self.host._motion is not None or not self._can_read()
                 or self.host.cfs.state not in ("unread", "matched")):
             current = None
         if current and not current["captured_at"] <= eventtime < current["expires_at"]:

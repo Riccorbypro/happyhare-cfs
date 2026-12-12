@@ -49,9 +49,21 @@ def _full_prime(grip, nozzle, *, neutral_start=False, draw=False):
             and nozzle["commanded_mm"] - 32 <= forward <= nozzle["commanded_mm"] + 5)
 
 
+def _arrival_ok(arrival, anchor):
+    return (arrival["stage6_completed"] is True and arrival["pc14"] == "present"
+            and arrival["hub_mask"] == "0x04" and arrival["buffer_state"] == 1
+            and 0 < arrival["forward_mm"] <= MAX_FEED_MM
+            and arrival["wheel_settled_seconds"] >= QUIET_SECONDS
+            and 0 <= arrival["settled_span_mm"] <= STOPPED_SPAN_MM
+            and abs(anchor - arrival["wheel"]) <= .05)
+
+
 def prior_wheel(record, layout):
     """An archived cycle is provenance only. Reconcile live before committing Loaded."""
-    mmu = _source(record, layout, history=True)["mmu"]
+    return cycle_wheel(_source(record, layout, history=True)["mmu"])
+
+
+def cycle_wheel(mmu):
     load = mmu["cfs_load"]
     cycle, arrival, nozzle = load["cycle"], load["arrival"], load["nozzle"]
     after_pull = (mmu["filament"] == "Unknown" and cycle.get("continued") is True
@@ -65,12 +77,7 @@ def prior_wheel(record, layout):
             and all(cycle[k] is True for k in ("released_before_cut", "full_depth", "released_after_cut"))
             and 1. <= cycle["start_mm"] <= 32. and cycle["gear_release_mm"] == 12.
             and 950. <= cycle["finish_mm"] <= 1120.
-            and arrival["stage6_completed"] is True and arrival["pc14"] == "present"
-            and arrival["hub_mask"] == "0x04" and arrival["buffer_state"] == 1
-            and 0 < arrival["forward_mm"] <= MAX_FEED_MM
-            and arrival["wheel_settled_seconds"] >= QUIET_SECONDS
-            and 0 <= arrival["settled_span_mm"] <= STOPPED_SPAN_MM
-            and abs(cycle["grip_anchor"] - arrival["wheel"]) <= .05
+            and _arrival_ok(arrival, cycle["grip_anchor"])
             and _full_prime(load["grip"], nozzle, neutral_start=recovered and cycle.get("neutral_at_cutoff") is True,
                             draw=cycle.get("prior_draw_mm") == 7)):
         raise CfsError("Expected a completed, settled slot 3 reload and purge")
@@ -147,11 +154,23 @@ class SupervisedCycle:
                         Observation.ARRIVAL: (4, (self.held_buffer,))}[stage]
         self._window(stage.name, driver, wheel, hub, buffers)
 
-    def _read_loaded(self, name, wheel, *, buffer=0, **kwargs):
+    def _read_path(self, name, wheel, *, hub=4, buffers=(0,), **kwargs):
         owner, hw = self.owner, self.host.hardware
         # Never arm PRINT on this independent pinned connection.
         with _connected(owner, NozzleSerial(hw.path, owner.clock, owner._active, hw.opener)) as session:
-            return self._window(name, NozzleDriver(session, PROFILE), wheel, 4, (buffer,), **kwargs)
+            return self._window(name, NozzleDriver(session, PROFILE), wheel, hub, buffers, **kwargs)
+
+    def _read_loaded(self, name, wheel, *, buffer=0, **kwargs):
+        return self._read_path(name, wheel, buffers=(buffer,), **kwargs)
+
+    def check_geometry(self):
+        layout = self.adapter.layout
+        xyz = self.adapter._bucket_position(self.deadline)
+        geometry = self.owner._status("toolhead")
+        if xyz[1] > layout.safe_y or any(
+                not lo <= value <= hi for point in (layout.cut_start_position, layout.cut_position)
+                for value, lo, hi in zip(point, geometry["axis_minimum"], geometry["axis_maximum"])):
+            raise CfsError("Check the starting position and cutter clearance before the cycle")
 
     def run(self):
         owner, host = self.owner, self.host
@@ -159,13 +178,7 @@ class SupervisedCycle:
                 or not 0 < owner._status("extruder")["temperature"] <= 50.):
             raise CfsError("Expected fresh, cold slot 3 cycle conditions")
         owner._active()
-        layout = self.adapter.layout
-        xyz = self.adapter._bucket_position(self.deadline)
-        geometry = owner._status("toolhead")
-        if xyz[1] > layout.safe_y or any(
-                not lo <= value <= hi for point in (layout.cut_start_position, layout.cut_position)
-                for value, lo, hi in zip(point, geometry["axis_minimum"], geometry["axis_maximum"])):
-            raise CfsError("Check the starting position and cutter clearance before the cycle")
+        self.check_geometry()
         if self.after_arrival:
             self.baseline = self._read_loaded("held", owner.starting_wheel, buffer=self.held_buffer)
         else:
@@ -225,6 +238,10 @@ class SupervisedCycle:
                 raise CfsError("Expected immediate slot 3 load from the verified empty path")
             self.report["commands"].append(LOAD)
             _reload(owner, self.adapter, self.deadline, check_boundary=self._boundary)
+        self.verify_prime()
+
+    def verify_prime(self):
+        owner = self.owner
         if not _full_prime(owner.grip, owner.nozzle, neutral_start=self.neutral_start,
                            draw=self.report.get("prior_draw_mm") == 7):
             raise CfsError("The slot 3 purge was incomplete or not neutral")

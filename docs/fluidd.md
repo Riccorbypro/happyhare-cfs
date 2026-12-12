@@ -57,8 +57,111 @@ and whole-number temperatures. On restart only the saved labels return.
 Sensor status and UI selection are never persisted. An invalid or linked
 profile file must be corrected before Klippy can use it.
 
-The panel requires an idle printer and exclusive bus ownership. It cannot
-override a supervised trial. The ordinary load, unload, tool change,
-preload, recovery, bypass, tool mapping and gear commands remain locked.
-Some Fluidd versions display those buttons even for a locked external unit.
-Never enable AFC alongside this controller.
+The panel requires an idle printer and exclusive bus ownership. During a
+trial the gate editor, selection and sensor checks are locked. Read-only
+checks become available again after a successful supervised button action.
+Tool change, preload, eject, recovery, bypass, tool mapping and gear commands
+remain locked. Never enable AFC alongside this controller.
+
+## Supervised slot 3 buttons
+
+**Offline-tested on the pinned K1 Max configuration.** This procedure needs
+one person watching both physical stops and a local supervisor on the host.
+The supervisor can be an assistant at a second terminal. The printer starts
+locked. Loading the configuration, selecting gate 2 and checking sensors
+cannot open a motion session.
+
+Fluidd v1.38.2 sends [bare MMU commands](https://github.com/fluidd-core/fluidd/blob/v1.38.2/src/components/widgets/mmu/MmuControls.vue#L145-L184).
+It can offer **Unload** while the path is unknown. **Load** requires an
+unloaded path. The backend checks both actions independently. Treat all
+connected consoles as trusted during a supervised session. A macro can
+send the same commands as a button. The prompt ID prevents accidental
+replay and is visible in console history. The local proof stays on the host.
+
+### First installation check
+
+With AFC absent and no supervisor running, check that the printer is idle,
+both heater targets are zero, and `mmu.motion_locked` is true. Select gate 2
+and use **Check Gate**. Verify the inlet and hub masks, buffer, profile and
+toolhead sensor. With no permit the native button should return a motion
+lock error. Neither button may heat, move or open a serial session by itself.
+Keep the current filament in place for this check.
+
+The [interrupted 19 mm draw](supervised-slot3-cycle.md#live-neutral-draw-result)
+does not establish grip or an empty path. Neither powered action can start
+from that record. Recover the physical path separately under supervision.
+Never change a timestamp, bypass a sensor, or force a loaded state.
+
+### Requirements for a powered session
+
+* Use the tested K1 Max route, a pinned original CFS, T2 mapped to gate 2,
+  slot 3 PETG at 260 °C, seated PTFE, a free spool and a clear cutter,
+  bucket, plate and hopper. Keep the other slots untouched. This procedure
+  expects all four inlets occupied.
+* Home separately with the nozzle cold. Start at or forward of Y285. Wait
+  for Ready or Idle with the hotend at or below 50 °C, both targets zero,
+  no job, no pause and a released cutter. The route raises clearance to at
+  least Z40 before XY travel and exits straight to Y285 at clearance.
+* Use the original private 0600 JSON from this printer, at most 30 minutes
+  old. Unload requires a completed supervised reload and purge or a completed
+  Fluidd load. Load requires a completed Fluidd unload with a witnessed stop.
+  An interrupted run, a switch level and a panel highlight cannot qualify.
+  The helper spends the input before sending its request and records the
+  operation digest in a private `.cfs-hh-used-*` file under the host user's
+  home. Cancellation, expiry or a lost reply cannot be retried with a copy.
+* Keep both stops within reach. Stop the printer for contact, clicking or
+  extrusion trouble. Cut CFS power immediately for grinding, binding, slack
+  piling up, buckling, the wrong spool moving or driving against compression.
+  Keep the [attended timing limits](supervised-slot3-cycle.md) in force.
+  Never wait for a console response to stop a fault. A queued software
+  command can wait behind the running operation.
+
+### Run one action
+
+In the matching project checkout, define this helper in two host terminals.
+
+```bash
+slot3_operator() {
+    python3 tools/cfs_load_operator.py --klippy-socket "$HOME/printer_data/comms/klippy.sock" "$@"
+}
+```
+
+After separate approval for the chosen direction, run **one** command in
+the first terminal. Replace filenames with the qualified input and a new
+output path. Leave that client connected.
+
+| Action | Local supervision command |
+| --- | --- |
+| Unload | `slot3_operator fluidd_unload --from-cycle loaded.json --loaded-at-cutoff --watching-both-stops --output unloaded.json` |
+| Load | `slot3_operator fluidd_load --from-unload unloaded.json --clear-at-cutoff --watching-both-stops --output reloaded.json` |
+
+1. Wait for the matching **Click Unload** or **Click Load** message in
+   Fluidd. The controller checks the pinned identity, IDLE mode, wheel,
+   buffer, hub, PC14 and geometry before presenting the action. It closes
+   the port during the wait.
+2. Click the matching native button within 90 seconds. Confirm slot 3 in
+   the [Fluidd dialog](https://github.com/fluidd-core/fluidd/blob/v1.38.2/src/components/common/ActionCommandPromptDialog.vue#L68-L80)
+   within 30 seconds and before the original window ends. Use **Cancel**
+   to decline. If the dialog is missing or closes, stop and let the
+   session expire. There is no default confirmation.
+3. Unload runs one guarded cutter stroke, START, the 12 mm gear release
+   and FINISH. Check for clean take-up, a quiet powered drive and a clear
+   straight exit. Load independently checks the empty path, parks, feeds
+   through stock stages 0, 4, 5 and 6, verifies grip, then purges and exits.
+   Watch for orange output, purge discharge, hopper return and drive stop.
+   The total draw is limited to 150 mm including grip and six refills.
+4. In the second terminal run `slot3_operator status`. Only answer a live
+   challenge for the observed action within 150 seconds. Replace `ID`
+   below with the returned challenge. Use `ABORT` for any uncertainty.
+
+| Observation | Local confirmation |
+| --- | --- |
+| Unload FINISH | `slot3_operator confirm --fluidd-unload --stage FINISH --challenge ID --answer STOPPED` |
+| Load OUTPUT | `slot3_operator confirm --fluidd-load --stage OUTPUT --challenge ID --answer PURGED` |
+
+Wait for the first terminal to finish. Verify `cfs_slot3_trial=complete`,
+the correct Loaded or Unloaded state, both targets zero, adapter closed
+and normal motion locked. A subsequent opposite operation needs a new
+authorization, a cold printer, the fresh result and unchanged PC14 history.
+There is no automatic reload. After an error, inspect the printer before
+any recovery. The head can remain over the bucket.

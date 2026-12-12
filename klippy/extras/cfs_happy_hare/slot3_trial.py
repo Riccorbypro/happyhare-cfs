@@ -15,6 +15,7 @@ from .unit import Calibration, ExternalCfsUnit, Mechanism, Path, Selection
 
 LOAD_STEPS = ("ARRIVAL", "GRIP", "NOZZLE", "CONTINUE", "PRIME", "ROUNDTRIP", "AFTER_PULL")
 MMU_STEPS = ("MMU_CYCLE", "AFTER_ARRIVAL")
+FLUIDD_STEPS = ("FLUIDD_LOAD", "FLUIDD_UNLOAD")
 OPERATIONS = ("UNLOAD", "CYCLE", "REWIND", *LOAD_STEPS)
 
 
@@ -56,12 +57,19 @@ class Slot3Trial:
     def offer(self, operation, backend, deadline):
         following_arrival = (self.state == "complete" and self._operation == "ARRIVAL"
                              and operation == "GRIP" and backend is self._backend)
-        if ((self.state != "unavailable" and not following_arrival) or self.identity is None
+        # A separate local supervisor and receipt are required for each
+        # direction. A failed or cancelled permit can never transition here.
+        following_button = (self.state == "complete" and self._operation in FLUIDD_STEPS
+                            and operation in FLUIDD_STEPS and self._operation != operation
+                            and not self.busy and self._backend is not backend)
+        if ((self.state != "unavailable" and not following_arrival and not following_button) or self.identity is None
                 or (operation == "GRIP" and not following_arrival)):
             raise CfsError("A slot 3 permit cannot be issued again in this Klippy session")
         # The paired MMU commands have a private, mutex-held entry only.
-        if operation not in OPERATIONS + MMU_STEPS:
+        if operation not in OPERATIONS + MMU_STEPS + FLUIDD_STEPS:
             raise CfsError("Unknown slot 3 operation")
+        if operation in FLUIDD_STEPS and (backend is None or backend is not self.host._fluidd):
+            raise CfsError("Fluidd needs its own connected supervisor")
         if operation in LOAD_STEPS + MMU_STEPS and backend is not self.host._attended_load:
             raise CfsError("The load requires the local attended supervisor")
         if operation == "REWIND" and backend.rewind is None:
@@ -136,7 +144,7 @@ class Slot3Trial:
 
     def _run_operation(self):
         backend = self._backend
-        if self._operation in LOAD_STEPS + MMU_STEPS:
+        if self._operation in LOAD_STEPS + MMU_STEPS + FLUIDD_STEPS:
             backend.run(self._operation, self._deadline)
             self._check_deadline()
             return

@@ -24,7 +24,7 @@ class Observation(Enum):
     OUTPUT = auto()
 
 
-def _source(record, layout, *, history=False):
+def _source(record, layout, *, history=False, present=True):
     data = json.loads(record)
     mmu = data["mmu"]
     if not (0 < data["recorded"] <= time.time()
@@ -35,7 +35,7 @@ def _source(record, layout, *, history=False):
             and layout.toolhead_runout_pin == "!ToolHead:PC14" and layout.cutter_pin == "ToolHead:PC13"
             and mmu["motion_locked"] is True
             and mmu["cfs_serial_open"] is False and (history or mmu["filament"] == "Unknown")
-            and mmu["ttg_map"] == [0, 1, 2, 3] and mmu["cfs_sensor_levels"]["toolhead_runout_pin"] is True
+            and mmu["ttg_map"] == [0, 1, 2, 3] and mmu["cfs_sensor_levels"]["toolhead_runout_pin"] is present
             and mmu["cfs_sensor_levels"]["cutter_pin"] is False):
         raise CfsError("Invalid or stale slot 3 path or layout")
     return data

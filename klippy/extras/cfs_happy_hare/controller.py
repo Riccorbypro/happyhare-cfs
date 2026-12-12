@@ -8,7 +8,8 @@ from math import isfinite
 import re
 
 from ..mmu.commands import COMMAND_REGISTRY
-from ..mmu.mmu_constants import FILAMENT_POS_LOADED, FILAMENT_POS_UNKNOWN, FILAMENT_POS_UNLOADED, TOOL_GATE_UNKNOWN
+from ..mmu.mmu_constants import (FILAMENT_POS_HOMED_TS, FILAMENT_POS_IN_EXTRUDER, FILAMENT_POS_LOADED,
+                                 FILAMENT_POS_UNKNOWN, FILAMENT_POS_UNLOADED, TOOL_GATE_UNKNOWN)
 from ..mmu.mmu_gate_maps import MmuGateMaps
 from ..mmu.mmu_print_state_machine import MmuPrintStateMachine
 from .gate_ui import COMMANDS as GATE_COMMANDS, GatePanel
@@ -26,6 +27,7 @@ from .rewind_operator import AttendedSupervisor, RewindOperator
 from .slot3_trial import FLUIDD_STEPS, MMU_STEPS, OPERATIONS, Slot3Trial
 from .toolhead_config import ToolheadConfig
 from .unit import ExternalCfsUnit, Path, Selection
+from . import ui_reports
 
 
 OVERRIDES = ("PAUSE", "RESUME", "CLEAR_PAUSE", "CANCEL_PRINT", "M24", "SDCARD_PRINT_FILE")
@@ -52,6 +54,11 @@ def _read_hex(config, option, validate, required):
 class CfsReadOnlyUnit:
     def __init__(self, config):
         self.name = config.get_name().split()[-1]
+        # KlipperScreen reads the Happy Hare v4 config for its diagram.
+        # Older CFS setups omit the section. Do not construct a homing driver.
+        parameters = f"mmu_unit_parameters {self.name}"
+        if config.has_section(parameters):
+            config.getsection(parameters).getchoice("gate_homing_endstop", ["mmu_shared_exit"])
         self.vendor = config.get("vendor")
         self.show_bypass = False
         self.num_gates = config.getint("num_gates", minval=4, maxval=4)
@@ -202,7 +209,7 @@ class CfsReadOnlyController:
         self._attended_load = AttendedLoad(self) if self.hardware is not None else None
         self._fluidd = None
         try:
-            self.panel = GatePanel(self) if self.hardware is not None else None
+            self.panel = GatePanel(self, unit.native_profiles) if self.hardware is not None else None
         except CfsError as error:
             raise config.error(f"Cannot load CFS gate profiles or mapping: {error}") from error
         if unit.native_gates:
@@ -442,6 +449,10 @@ class CfsReadOnlyController:
 
     def reject_motion(self, gcmd):
         if self.native:
+            if gcmd.get_command() in ("MMU_PRELOAD", "MMU_EJECT"):
+                raise gcmd.error("CFS slot preload and ejection are unavailable. Use MMU_CHECK_GATES to read the inlets.")
+            if gcmd.get_command() in ("MMU_UNLOCK", "RESUME"):
+                raise gcmd.error("CFS motion locked. Check MMU_STATUS DETAIL=1 and inspect the path before restart.")
             raise gcmd.error("Unsupported CFS operation or motion locked. Check MMU_STATUS.")
         raise gcmd.error(MOTION_LOCKED)
 
@@ -567,13 +578,31 @@ class CfsReadOnlyController:
         return self._motion is None or self._motion.motion_locked
 
     def report_status(self, gcmd):
+        keys = set(gcmd.get_command_parameters())
+        if (keys - {"DETAIL", "SHOWCONFIG"}
+                or re.split(r"[;#]", gcmd.get_commandline(), maxsplit=1)[0].count("=") != len(keys)):
+            raise gcmd.error("Use MMU_STATUS [DETAIL=1] [SHOWCONFIG=1]")
+        detail = gcmd.get_int("DETAIL", 0, minval=0, maxval=1)
+        show_config = gcmd.get_int("SHOWCONFIG", 0, minval=0, maxval=1)
         locked = "CFS manual commands locked" if self.native else MOTION_LOCKED
         label = locked if self.locked() else "CFS manual commands ready"
         gcmd.respond_info(f"{label}; link={self.cfs.state}; "
                           f"print_state={self.psm.print_state}; tool_to_gate_map={self.ttg_map}")
+        if show_config:
+            gcmd.respond_info(ui_reports.configuration(self))
         if self.panel and self._motion is None:
+            if detail:
+                status = self.get_status(self.reactor.monotonic())
+                gcmd.respond_info(f"Selector tool={status['tool']} gate={status['gate']}, "
+                                  f"confirmed tool={status['cfs_confirmed_tool']} gate={status['cfs_confirmed_gate']}, "
+                                  f"filament={status['filament']}. -1 means unknown.")
+                gcmd.respond_info(ui_reports.mapping(self, True))
+                gcmd.respond_info(ui_reports.gates(self, status, True))
             gcmd.respond_info(self.flowguard.describe())
             if self.print_enabled:
+                if self.panel.print_map_blocked:
+                    gcmd.respond_info("Print blocked by an incomplete or changed tool map. "
+                                      "Resubmit the unchanged map or unload and save the new mapping.")
                 result = self.print_job.status() if self.print_job else self.print_result
                 gcmd.respond_info(f"CFS SD {result['phase']}, samples={result.get('samples', 0)}, "
                                   f"idle_verified={result.get('idle_verified', False)}")
@@ -586,9 +615,17 @@ class CfsReadOnlyController:
         # Fluidd highlights mmu.gate. Keep the UI target out of selection,
         # which supplies the confirmed path for all physical operations.
         confirmed = TOOL_GATE_UNKNOWN if selection.gate is None else selection.gate
+        confirmed_tool = TOOL_GATE_UNKNOWN if selection.tool is None else selection.tool
         gate = confirmed if selection.gate is not None else panel.get("cfs_selected_gate", TOOL_GATE_UNKNOWN)
+        tool = confirmed_tool
         if self.native and self.native.current:
             gate = panel["cfs_sensor_gate"]
+        elif self.native and not self.native.failed and selection.path == Path.UNKNOWN:
+            # Fluidd and Happy Hare KlipperScreen show the logical selector
+            # separately from filament_pos. Never infer a tool from a switch.
+            choice = self.panel.target_tool
+            if choice is not None and self.ttg_map[choice] == gate:
+                tool = choice
         locked = self.locked()
         normal_serial_open = self.hardware is not None and self.hardware.motion_transport is not None
         label, position = {
@@ -596,6 +633,16 @@ class CfsReadOnlyController:
             Path.EMPTY: ("Unloaded", FILAMENT_POS_UNLOADED),
             Path.LOADED: ("Loaded", FILAMENT_POS_LOADED),
         }[selection.path]
+        distance = 0.
+        if self.native and self.native.current and not self.native.failed:
+            move = self.native.current
+            distance = move.panel_travel()
+            # Intermediate positions belong to the live diagram only.
+            # Never report LOADED until the full operation commits.
+            if (move.cycle["stage"] in ("grip", "purge") and move.result
+                    and move.checkpoint is not None and move.filament.level is True
+                    and move.filament.checkpoint() == move.checkpoint):
+                position = FILAMENT_POS_IN_EXTRUDER if move.cycle["stage"] == "purge" else FILAMENT_POS_HOMED_TS
         return {
             **self.gate_maps.get_status(eventtime),
             **panel,
@@ -608,14 +655,16 @@ class CfsReadOnlyController:
             }),
             "enabled": self.is_enabled, "num_gates": self.num_gates,
             "print_state": self.psm.print_state, "reason_for_pause": self.psm.reason_for_pause,
-            "tool": TOOL_GATE_UNKNOWN if selection.tool is None else selection.tool,
+            "tool": tool, "cfs_confirmed_tool": confirmed_tool,
             "gate": gate, "cfs_confirmed_gate": confirmed,
             "unit": 0, "last_tool": TOOL_GATE_UNKNOWN, "next_tool": TOOL_GATE_UNKNOWN,
-            # The external unit has no HH gear coordinate. Keep its relative
-            # origin fixed and publish measured wheel samples under cfs_gates.
-            "filament_position": 0., "filament_direction": 0,
+            "last_toolchange": "No completed tool change since startup", "num_toolchanges": 0,
+            "filament_position": distance, "filament_direction": 0,
             "filament": label, "filament_pos": position,
-            "sync_drive": False, "is_homed": False, "is_locked": locked, "motion_locked": locked,
+            # This is the virtual MMU selector only. Printer homing remains
+            # a separate hardware precondition for every native move.
+            "is_homed": bool(self.native and not locked),
+            "sync_drive": False, "is_locked": locked, "motion_locked": locked,
             "is_paused": self.psm.is_mmu_paused(),
             "cfs_hardware_backend": "klippy" if self.hardware is not None else "read_only",
             "cfs_sensor_levels": {name: switch.level for name, switch in self.cfs_inputs.items()},

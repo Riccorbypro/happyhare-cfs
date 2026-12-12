@@ -271,6 +271,41 @@ class FluiddGateTests(unittest.TestCase):
                 self.assertEqual(self.status()["gate_status"], [-1]*4)
                 self.assertEqual((port.opened, port.closed, port.writes), (1, 1, list(GATE_REQUESTS)))
 
+    def test_fluidd_cached_mmu_reports_do_not_query_the_adapter(self):
+        port = self.port(inlet=9, hub=4)
+        self.p.run(self.edit)
+        saved = self.profiles.read_bytes()
+        self.p.run("MMU_SENSORS SENSOR=mmu_entry_0")
+        self.assertIn("mmu_entry_0=unknown", self.p.output[-1])
+        self.assertEqual(port.opened, 0)
+        self.p.run("MMU_CHECK_GATES")
+        before = self.status()
+        self.p.output.clear()
+        for line in ("MMU_SENSORS UNIT=0", "MMU_SENSORS UNIT=cfs SENSOR=cfs:mmu_shared_exit",
+                     "MMU_GATE_MAP", "MMU_GATE_MAP DETAILS=1", "MMU_TTG_MAP", "MMU_TTG_MAP DETAIL=1",
+                     "MMU_ENDLESS_SPOOL", "MMU_STATUS DETAIL=1 SHOWCONFIG=1"):
+            self.p.run(line)
+        output = "\n".join(self.p.output)
+        for phrase in ("mmu_entry_0=triggered", "mmu_entry_2=open", "mmu_exit_2=triggered", "mmu_exit_3=open",
+                       "mmu_shared_exit=triggered", "filament_compression=triggered", "filament_tension=open",
+                       "T0 -> gate 2", "Gate 2 (slot 3) present, PETG", "Orange Fillamentum PETG",
+                       "Automatic gate switching disabled", "safe_z=40", "confirmed tool=-1"):
+            self.assertIn(phrase, output)
+        for secret in (UID.hex(), VERSION.hex(), "/dev/fixture"):
+            self.assertNotIn(secret, output)
+        for bad in ("MMU_SENSORS SENSOR=mmu_entry_0 ENABLE=0", "MMU_SENSORS UNIT=1",
+                    "MMU_SENSORS SENSOR=other:mmu_exit_2", "MMU_SENSORS SENSOR=mmu_exit_4",
+                    "MMU_SENSORS SENSOR=toolhead", "MMU_SENSORS UNIT=1 UNIT=0", "MMU_GATE_MAP DETAILS=2",
+                    "MMU_STATUS SHOWCONFIG=1 RESET=1", "MMU_TTG_MAP DETAIL=1 DETAIL=0"):
+            with self.subTest(bad=bad), self.assertRaises(gcode.CommandError):
+                self.p.run(bad)
+        self.assertEqual(self.profiles.read_bytes(), saved)
+        self.assertEqual(self.status(), before)
+        self.p.clock.time += 121.
+        self.p.run("MMU_SENSORS SENSOR=mmu_exit_2")
+        self.assertIn("mmu_exit_2=unknown", self.p.output[-1])
+        self.assertEqual((port.opened, port.closed, port.writes), (1, 1, list(GATE_REQUESTS)))
+
     def test_fluidd_sensor_channel_without_selection(self):
         # A strand may still occupy the hub after clearing the spool inlet.
         for command, hub, gate, entry, exit_level in (
@@ -779,6 +814,67 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
         self.assertEqual(self.status()["filament"], "Loaded")
         self.clean()
 
+    def _fluidd_preprint(self):
+        self._prepare_sd(length=6)
+        callbacks = []
+        self.p.clock.register_callback = callbacks.append
+        groups = ",".join(map(str, self.status()["endless_spool_groups"]))
+        lines = ("MMU_SLICER_TOOL_MAP SKIP_AUTOMAP=0", 'MMU_TTG_MAP MAP="2,0,3,2" QUIET=1',
+                 f'MMU_ENDLESS_SPOOL GROUPS="{groups}" QUIET=1')
+        return lines, callbacks
+
+    def test_sd_flowguard_fluidd_loaded_map(self):
+        lines, callbacks = self._fluidd_preprint()
+        host = self.p.mmu
+        anchor, source, selection = host.native.anchor, host.native.print_source, host.selection
+        for skip in ("0", "1"):
+            self.p.gcode.run_script("\n".join(lines).replace("AUTOMAP=0", "AUTOMAP="+skip))
+            callbacks.pop()(self.p.clock.now())
+            self.assertFalse(self.status()["cfs_print_map_blocked"])
+            self.assertEqual(self.status()["cfs_counts"]["map_saves"], 0)
+            self.assertEqual((host.native.anchor, host.native.print_source, host.selection),
+                             (anchor, source, selection))
+            self.assertEqual(len(self.port.opened), self.serial_before)
+        # Fluidd starts the SD file in a separate request.
+        self.assertEqual(self._run_sd()["phase"], "complete")
+        self.assertEqual(self.mode_writes, [(4, 0), (0, 1)])
+
+    def test_sd_flowguard_fluidd_rejected_or_partial_map(self):
+        lines, callbacks = self._fluidd_preprint()
+        start, mapping, groups = lines
+        script = "\n".join(lines)
+        host = self.p.mmu
+        before = self.status()
+        anchor, source = host.native.anchor, host.native.print_source
+        other = list(before["endless_spool_groups"])
+        other[0] = (other[0] + 1) % 4
+        changed = 'MMU_ENDLESS_SPOOL GROUPS="' + ",".join(map(str, other)) + '" QUIET=1'
+        for edit in (start, start+"\n"+mapping, mapping, groups, "MMU_TTG_MAP RESET=1",
+                     start+'"', start+" SKIP_AUTOMAP=1", script+" ENABLE=1",
+                     script.replace("2,0,3,2", "0,2,3,2"), script.replace("2,0,3,2", "2,0,4,2"),
+                     script.replace(groups, changed), script.replace('MAP="2,0,3,2"', 'MAP="2,0,3,2')):
+            with self.subTest(edit=edit):
+                if edit in (start, start+"\n"+mapping):
+                    self.run_code(edit)
+                else:
+                    with self.assertRaises(self.p.gcode.error):
+                        self.run_code(edit)
+                while callbacks:
+                    callbacks.pop()(self.p.clock.now())
+                self.run_code("MMU_STATUS")
+                self.assertTrue(self.status()["cfs_print_map_blocked"])
+                # The caller may ignore the error and submit print/start anyway.
+                for _ in range(2):
+                    with self.assertRaisesRegex(self.p.gcode.error, "Print blocked"):
+                        self.run_code(self.command)
+                self.assertEqual(len(self.port.opened), self.serial_before)
+                self.assertFalse(self.mode_writes or self.queued or self.p.vsd.current_file)
+                self.assertEqual((host.native.anchor, host.native.print_source), (anchor, source))
+                for field in ("ttg_map", "endless_spool_groups", "gate", "tool", "filament", "cfs_counts"):
+                    self.assertEqual(self.status()[field], before[field])
+                self.run_code(script)
+                self.assertFalse(self.status()["cfs_print_map_blocked"])
+
     def test_sd_flowguard_rejects_conflicting_settings_before_ready(self):
         base = self.layout + "native_gates: 2\n"
         enabled = "flowguard_print: True\n"
@@ -956,6 +1052,66 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
         self.rejected("MMU_UNLOAD", "MMU_RECOVER LOADED=0", "MMU_CHANGE_TOOL GATE=2")
         self.clean()
 
+    def test_native_ui_selection_is_distinct_from_loaded_evidence(self):
+        self.setup_printer(gates="2", mapping=(0, 1, 2, 3), profiles=self.profiles)
+        self.pc14(True)
+        self.box.connected_mask = 4
+        self.run_code("MMU_CHECK_GATES")
+        before = self.status()
+        self.assertEqual((before["tool"], before["gate"], before["cfs_sensor_gate"]), (-1, -1, 2))
+        self.assertEqual(before["gate_material"], ["ASA-CF", "ABS", "PETG", "PLA"])
+        self.assertEqual(before["gate_temperature"], [270, 270, 260, 240])
+        frames = list(self.port.frames)
+        self.run_code("MMU_SELECT GATE=2")
+        status = self.status()
+        self.assertEqual((status["tool"], status["gate"]), (2, 2))
+        self.assertEqual((status["cfs_confirmed_tool"], status["cfs_confirmed_gate"]), (-1, -1))
+        self.assertTrue(status["motion_locked"])
+        self.assertFalse(status["is_homed"])
+        self.assertEqual((status["filament"], status["filament_pos"]), ("Unknown", -1))
+        self.assertIsNone(self.p.mmu.selection.tool)
+        self.run_code("MMU_SENSORS SENSOR=toolhead")
+        self.assertIn("toolhead=triggered", self.p.output[-1])
+        self.run_code("MMU_SENSORS SENSOR=cutter")
+        self.assertIn("cutter=open", self.p.output[-1])
+        self.run_code("MMU_STATUS DETAIL=1 SHOWCONFIG=1")
+        self.assertIn("Selector tool=2 gate=2, confirmed tool=-1 gate=-1", "\n".join(self.p.output))
+        self.rejected("MMU_LOAD", "MMU_UNLOAD", "T2", "MMU_PRELOAD", "MMU_EJECT", "MMU_UNLOCK")
+        self.assertEqual(self.port.frames, frames)
+        self.assertEqual((self.moves, self.heat, self.writes), ([], [], []))
+        self.run_code("PAUSE")
+        self.assertEqual(self.status()["tool"], -1)
+        self.setup_printer()
+        self.assertEqual((self.status()["tool"], self.status()["gate"]), (-1, -1))
+
+    def test_native_ui_recover_prompt_keeps_alias_until_verified(self):
+        self.run_code("MMU_SELECT TOOL=1 QUIET=1")
+        self.rejected("MMU_RECOVER TOOL=1 TOOL=3 GATE=2", "MMU_RECOVER TOOL=1 GATE=2")
+        self.run_code("MMU_RECOVER TOOL=3 GATE=2 LOADED=0")
+        self.assertIn("for T3 (gate 2)", "\n".join(self.p.output))
+        self.assertEqual((self.status()["tool"], self.status()["gate"]), (1, 0))
+        self.assertEqual(self.status()["filament"], "Unknown")
+        self.rejected("MMU_SELECT TOOL=0", "MMU_TTG_MAP RESET=1", "MMU_RECOVER TOOL=0 GATE=2")
+        self.empty()
+        status = self.status()
+        self.assertEqual((status["tool"], status["gate"], status["cfs_confirmed_tool"]), (3, 2, 3))
+        self.assertTrue(status["is_homed"])
+        self.run_code("MMU_LOAD")
+        self.assertEqual(self.status()["last_toolchange"], "Empty -> T3 (gate 2)")
+        self.run_code("MMU_CHANGE_TOOL GATE=0")
+        self.assertEqual(self.status()["last_toolchange"], "T3 -> T1 (gate 0)")
+        self.run_code("MMU_UNLOAD")
+        self.assertEqual(self.status()["last_toolchange"], "T1 -> Unloaded")
+        self.clean()
+
+    def test_native_ui_cancel_discards_recover_alias(self):
+        self.run_code("MMU_SELECT TOOL=1")
+        self.run_code("MMU_RECOVER TOOL=3 GATE=2")
+        self.p.gcode.respond_info("action:prompt_end")
+        self.assertFalse(self.p.mmu.native.empty_prompt)
+        self.empty()
+        self.assertEqual((self.status()["tool"], self.status()["gate"]), (1, 0))
+
     def test_native_ui_recover_and_gate_selection(self):
         self.run_code("MMU_SELECT TOOL=3")
         self.run_code("MMU_RECOVER")
@@ -982,6 +1138,7 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
         self.setup_printer()
         original = self.port.respond
         seen = set()
+        progress = set()
         idle_samples = {0: 0, 2: 0}
 
         def observe(frame):
@@ -1005,6 +1162,17 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
             self.assertTrue(s["motion_locked"])
             self.assertEqual((s["filament"], s["tool"], s["cfs_confirmed_gate"]), ("Unknown", -1, -1))
             self.assertEqual((s["gate"], s["cfs_sensor_gate"]), (gate, gate))
+            if stage == "feed" and s["filament_position"] > 0.:
+                progress.add("feed")
+            if stage == "gear_release" and s["filament_position"] < 0.:
+                progress.add("reverse")
+            if stage == "grip" and s["action"] == "Heating":
+                self.assertEqual(s["filament_pos"], 8)
+                self.assertEqual(s["filament_position"], move.result["forward_mm"])
+                progress.add("arrival")
+            if stage == "purge":
+                self.assertEqual(s["filament_pos"], 9)
+                progress.add("grip")
             self.assertIsNone(self.p.mmu.panel.snapshot)
             for name in ("mmu_pre_gate", "mmu_entry"):
                 self.assertIs(s["sensors"][name], True)
@@ -1025,6 +1193,8 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
         self.assertEqual(seen, {(g, stage) for g in (0, 2)
                                 for stage in ("feed", "grip", "purge", "idle_check", "pull", "gear_release", "reel")})
         self.assertEqual(self.port.frames, frames)
+        self.assertEqual(progress, {"feed", "reverse", "arrival", "grip"})
+        self.assertEqual(self.status()["filament_position"], 0.)
         self.assertTrue(all(n > 1 for n in idle_samples.values()))
         sensors = self.status()["sensors"]
         self.assertIs(sensors["mmu_gate"], False)

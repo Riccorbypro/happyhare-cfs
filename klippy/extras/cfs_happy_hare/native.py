@@ -62,6 +62,7 @@ class NativeCommands:
         self.current = self.last = self.anchor = None
         self.failed = False
         self.last_tool = -1
+        self.last_toolchange = "No completed tool change since startup"
         self.changes = 0
         self.last_motion = None
         self.recovery_edge = None
@@ -130,12 +131,21 @@ class NativeCommands:
             self.host.commit(Selection(Path.EMPTY, tool, gate), keep_snapshot=True)
         self.host.panel.target_tool = tool
 
-    def offer_empty(self, reading):
+    def offer_empty(self, reading, tool=None):
         host = self.host
         if (self.failed or self.anchor or host.panel.other_dialog or reading["hub_mask"]
                 or reading["buffer"] not in (0, 2) or host.cfs_inputs["toolhead_runout_pin"].level is not False):
             return
-        host.panel.begin("Verify the empty Happy Hare path")
+        # Fluidd's Recover dialog can name a different tool (even an alias
+        # of the same gate). Keep that choice local to this prompt until
+        # the independent empty-path verification actually succeeds.
+        self.empty_tool = host.panel.target_tool if tool is None else tool
+        if self.empty_tool is not None and host.ttg_map[self.empty_tool] not in self.gates:
+            raise CfsError("Select a tool mapped to an enabled native CFS gate")
+        title = "Verify the empty Happy Hare path"
+        if self.empty_tool is not None:
+            title += f" for T{self.empty_tool} (gate {host.ttg_map[self.empty_tool]})"
+        host.panel.begin(title)
         self.empty_prompt = True
         for part in ("text Confirm an empty shared tube, quiet drive and nozzle clear of incompatible residue. "
                      "Stay at both stops for moves.",
@@ -144,10 +154,12 @@ class NativeCommands:
             host.gcode.respond_info("action:prompt_" + part)
 
     def confirm_empty(self):
+        tool = self.host.panel.target_tool
         if self.empty_prompt:
+            tool = self.empty_tool
             self.empty_prompt = False
             self.host.gcode.respond_info("action:prompt_end")
-        self._run("recover", self.host.panel.target_tool)
+        self._run("recover", tool)
         self.host.gcode.respond_info("CFS path verified empty. Native manual commands are available.")
 
     def load(self, tool, *, purge, restore):
@@ -263,6 +275,12 @@ class NativeCommands:
             if old.path == Path.LOADED and result.tool != old.tool:
                 self.last_tool = old.tool
                 self.changes += 1
+            if move.loading or move.rewind or (old.path == Path.LOADED and result.tool != old.tool):
+                origin = f"T{old.tool}" if old.tool is not None and move.loaded else "Empty"
+                if move.finishing:
+                    origin = "Arrival"
+                end = f"T{result.tool} (gate {result.gate})" if result.path == Path.LOADED else "Unloaded"
+                self.last_toolchange = f"{origin} -> {end}"
         except _EmptyInlet:
             host.panel.publish(move.snapshot)
             raise
@@ -280,11 +298,13 @@ class NativeCommands:
         stage = move.cycle["stage"] if move else None
         action = {"cut": "Cutting Tip", "pull": "Unloading", "gear_release": "Unloading",
                   "reel": "Unloading", "feed": "Loading", "grip": "Loading", "purge": "Purging"}
+        if stage in ("grip", "purge") and move.capture.get("phase") == "warmup":
+            action[stage] = "Heating"
         direction = 1 if stage in ("feed", "grip", "purge") else -1 if stage in ("pull", "gear_release", "reel") else 0
         return dict(action=action.get(stage, "Checking" if move else "Idle"),
                     operation=move.operation if move else None, filament_direction=direction,
                     next_tool=move.destination if move and move.destination is not None else -1,
-                    last_tool=self.last_tool, num_toolchanges=self.changes,
+                    last_tool=self.last_tool, last_toolchange=self.last_toolchange, num_toolchanges=self.changes,
                     cfs_native_gates=list(self.gates), cfs_faulted=self.failed,
                     cfs_nozzle_residual=(dict(material=self.residual[0], temperature=self.residual[1])
                                          if self.residual else None))
@@ -456,6 +476,21 @@ class _NativeMove(AttendedLoad):
         finally:
             if not self.host.printer.is_shutdown():
                 move.cmd_G92(self.host.gcode.create_gcode_command("G92", "G92", {"E": str(e)}))
+
+    def panel_travel(self):
+        """Signed CFS travel for the current leg, separate from the printer E axis."""
+        stage = self.cycle["stage"]
+        if stage in ("pull", "gear_release", "reel"):
+            return -(self.cycle.get("start_mm", 0.) + self.cycle.get("finish_mm", 0.))
+        if stage in ("grip", "purge"):
+            return self.result.get("forward_mm", 0.)
+        if stage == "feed":
+            events = self.trace.events
+            if events and events[0]["event"] == "baseline":
+                for sample in reversed(events):
+                    if "position_mm" in sample:
+                        return events[0]["wheel"] - sample["position_mm"]
+        return 0.
 
     def show_gates(self, hub, buffer, wheel):
         # Only called after the owner has checked both physical masks.

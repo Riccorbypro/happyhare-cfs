@@ -102,8 +102,11 @@ qualify a load or unload.
    validates the pinned identity, checks the inlet and hub masks twice and
    closes the port. There is no background polling.
 2. Select a gate to highlight it. Gate numbers start at zero. Orange PETG in
-   physical slot 3 corresponds to **gate 2**. This choice does not move
-   filament, select a tool, change tool mapping or establish a loaded path.
+   physical slot 3 corresponds to **gate 2**. In native mode, selecting
+   that gate shows **T2** with the default map. A custom map uses the first
+   assigned tool. Use `MMU_SELECT TOOL=3` to choose a particular alias.
+   A selection moves nothing. **Unknown** still means the path is unverified.
+   Read-only mode highlights the gate without selecting a tool.
 3. Open the gate map editor, edit the material, name, color or temperature
    and save. The profile temperature is a label. Editing it cannot set a
    heater target. Spool ID and speed override are stored as metadata only.
@@ -121,18 +124,38 @@ qualify a load or unload.
 | Recover | `MMU_RECOVER` | Refresh sensors and report the path. No motor, state override, unlock or resume. |
 | Touchscreen pause | `MMU_PAUSE FORCE_IN_PRINT=1` | Lock the path through native pause without parking, restoring position or syncing a gear. A queued software command cannot replace a physical stop. |
 | Console status | `MMU_STATUS` | Report the cached reading and age without opening the port |
+| Detailed status | `MMU_STATUS DETAIL=1 SHOWCONFIG=1` | Compare the displayed and confirmed selections, gate profiles, enabled gates, service limits and cut and purge coordinates |
+| Sensor list | `MMU_SENSORS` or `MMU_SENSORS SENSOR=mmu_entry_2` | Show all switches or one named switch. Local inputs are live. CFS inputs use the last valid snapshot. |
+| Gate profiles | `MMU_GATE_MAP DETAILS=1` | List labels, presence and native eligibility by physical slot |
+| Tool assignments | `MMU_TTG_MAP DETAIL=1` or `MMU_ENDLESS_SPOOL` | Inspect assignments or group labels without changing them |
 | [FlowGuard](flowguard.md) | `MMU_FLOWGUARD` or `MMU_SYNC_FEEDBACK` | Report the last stock refill observation and any latched fault. The native gauge is active during a supervised native purge or monitored SD print. |
 
 ### Touchscreen differences
 
+New installs include the shared hub reference. When upgrading an older
+installation, update the driver and add the following section once to
+`mmu/cfs/mmu_parameters_cfs.cfg` above `[mmu_unit cfs]`. The installer
+preserves existing configuration files.
+
+```ini
+[mmu_unit_parameters cfs]
+gate_homing_endstop: mmu_shared_exit
+```
+
+Restart Klippy when the printer is idle. This tells KlipperScreen where
+to draw the shared hub. It does not home anything. In native mode the
+virtual selector reports ready through `mmu.is_homed` once the path has
+been independently verified and the controller is available. The printer's
+XYZ homing checks remain separate.
+
 Use **MMU → More** to select and check a gate while the path is unknown. The
 [spool tray](https://github.com/moggieuk/KlipperScreen-Happy-Hare-Edition/blob/77e076c8a2bd669199a678887a2f6ec5368b8abf/panels/mmu_main.py#L2728-L2785)
 offers **Load** for a selected unloaded gate and **Unload** for a selected
-loaded gate. These use the same separate slot 3 authorizations as Fluidd.
-Use the tray for these actions. The main tool-change button requests
-`MMU_CHANGE_TOOL`, which stays locked. **Manage** can disable controls
-because the external selector has no homing procedure. Its Unload button
-can also turn into Eject. A visible button does not establish eligibility.
+loaded gate. The main tool-change button requests `MMU_CHANGE_TOOL`.
+With native gates enabled these controls can move the printer once the path
+and motion checks pass. In the default mode only the separately supervised
+slot 3 buttons can move filament. **Manage** can disable controls while
+locked, and its Unload button can turn into Eject. Eject stays unavailable.
 
 The native **Filaments** editor saves one gate's material, color and spool
 ID while preserving name, temperature and speed. Use Fluidd for those
@@ -144,9 +167,11 @@ Multiple tools may share a gate. No mapping enables a drive. The supervised
 buttons require the complete identity map `0,1,2,3`.
 
 Use Recover for diagnostics. A manual recovery must agree with the tool
-map. A loaded or unloaded assertion requires an existing verified button
-result and a matching fresh read. The touchscreen can submit unknown as
-unloaded. Such an assertion cannot resolve an unknown path.
+map. On an unknown native path, an empty hub and clear toolhead can offer
+an independent empty-path check. The prompt names the proposed tool and
+gate, including aliases. Cancel discards that choice. The earlier selection
+stays in effect until verification succeeds. A screen declaration alone
+cannot establish that filament is loaded or unloaded.
 
 ## Interpreting readings
 
@@ -181,19 +206,28 @@ Moonraker exposes the sampled values under `mmu.cfs_gates`. The fields
 `inlet_mask`, `hub_mask`, `hub_gate`, `buffer_name`, `wheel`, `captured_at`
 and `expires_at` describe the last successful read. Times use the printer's
 monotonic clock. The UI uses `mmu.gate` for the highlight. Use
-`mmu.cfs_selected_gate` for operator intent and `mmu.cfs_confirmed_gate` for
-Happy Hare's confirmed selection. A value of -1 means unknown. Tool and
-filament position remain independent of the highlight.
+`mmu.cfs_selected_gate` for operator intent. A native `mmu.tool` can be a
+logical selection even with an unknown path. Use `mmu.cfs_confirmed_tool`
+and `mmu.cfs_confirmed_gate` for Happy Hare's verified selection. A value
+of -1 means unknown. Only `mmu.filament=Loaded` represents a completed load.
 
 The published `mmu.sensors` includes the highlighted inlet, shared hub,
 selected hub channel, tension, compression and configured toolhead input.
-Expired CFS values return to null. The native KlipperScreen diagram may
-say **Unknown** because this unit has no legacy homing configuration. Use
-the CFS snapshot for the actual switches and measured wheel. The ordinary
-Happy Hare gear position stays at its relative zero. It cannot measure
-CFS travel. `action=Idle` indicates that the UI can accept input. The
-separate `motion_locked` flag remains true. Read `cfs_fluidd.message` for
-the current supervised step and `cfs_counts` for session counters.
+Expired CFS values return to null. For individual slots, use `MMU_SENSORS
+SENSOR=mmu_entry_2` for the inlet and `MMU_SENSORS SENSOR=mmu_exit_2` for
+the corresponding hub channel. Change the suffix to 0, 1, 2 or 3.
+The switch list also includes `mmu_shared_exit`, `filament_tension`,
+`filament_compression` and configured local inputs. Disabling switches
+through `MMU_SENSORS` is blocked.
+
+During a native feed, the millimetre display tracks the signed wheel
+change from the feed baseline. It holds the arrival distance during grip
+and purge. Rewind uses the completed START and FINISH distances and can
+stand still while the box is busy. The display resets to zero at idle.
+It cannot measure nozzle output. The path diagram shows arrival only with
+continuous toolhead presence, then advances after grip. A fault clears
+in-progress positions. `mmu.last_toolchange` reports the last successful
+transition since startup. Check `motion_locked` separately from `action`.
 
 ## Profiles and limits
 
@@ -204,6 +238,9 @@ permissions (0600). The editor accepts simple names, 6- or 8-digit hex colors
 and whole-number temperatures. On restart only the saved labels return.
 Sensor status and UI selection are never persisted. An invalid or linked
 profile file must be corrected before Klippy can use it.
+On a fresh map, `native_profiles` fills blank material and default
+temperature fields. Saved rows take priority. A mismatch can still
+block a move.
 
 The private `cfs-tool-map.json` file beside the profiles holds assignments
 and gate groups. Apply the same backup and permission rules. A missing
@@ -213,8 +250,12 @@ Edits and checks require an idle printer and exclusive bus ownership. During
 a trial the gate editor, selection and sensor checks are locked. After a
 successful supervised button action use **Check All Gates** in Fluidd or
 **Check All** on the touchscreen to recheck the result.
-Use the dashboard map editor outside a print workflow. Automatic printing,
-tool changes, preload, eject, bypass, automatic substitution, unlock, gear
+Fluidd submits the tool map and print start separately. With supervised
+SD enabled and filament loaded, only a complete unchanged Fluidd map and
+groups pass. A changed, incomplete or invalid submission blocks print
+start. Check `mmu.cfs_print_map_blocked` or `MMU_STATUS`. Resubmit the
+unchanged map, or unload and save a new mapping before loading.
+Preload, eject, bypass, automatic substitution, forced unlock, gear
 commands, LED control and Spoolman synchronization remain unavailable.
 Keep exclusive access to the adapter.
 
@@ -330,8 +371,9 @@ any recovery. The head can remain over the bucket.
 Run the [test instructions](../README.md#run-the-tests) with the pinned
 KlipperScreen checkout at `77e076c8a2bd669199a678887a2f6ec5368b8abf`.
 The touchscreen tests execute selected upstream handlers using simulated
-GTK widgets and websocket calls. They cover selection, edits, recovery,
-button sensitivity, confirmation and dismissal. The Kalico suite dispatches
+GTK widgets and websocket calls. They cover the filament diagram with
+the shipped config, selection, edits, recovery, button sensitivity,
+confirmation and dismissal. The Kalico suite dispatches
 the clients' G-code, tests the one-shot prompts during simulated unload
 and load, and starts Klippy with a dummy MCU to verify the saved mapping.
 

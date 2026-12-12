@@ -26,6 +26,7 @@ HASHES = {
     "happy_hare/menus.conf": "90905ce00ccf071b40609be71506f3888c9392249f31b52fc9144d4d9b68c70e",
     "happy_hare/iter_check_gates.conf": "077b2009b0d5826eff41b21de3e614bde238b65e03a5b6fed7629fe4397f7adf",
     "panels/mmu_main.py": "289956815cc10ee6cebdb9b024e01edcb7ecad849ad2ca817cf2e822470a68a7",
+    "panels/mmu_mixin.py": "fd50030123cf18fc6d9c2b91096ee2aaa53116ca23b3c212df5d20b61489c012",
     "panels/mmu_manage.py": "98077a70be77f62047553df22efed0e05dfec99de0388050d421c7cba7e501b2",
     "panels/mmu_filaments.py": "b937db90b301d1ac448068543f3357e258b1ee6b88494e077cc9d991b7a32175",
     "panels/mmu_toolmap.py": "b150324001b4298104f7f61fb90581ed290e7939f04997fef9fbd89071aff8f5",
@@ -93,6 +94,57 @@ class TouchscreenTests(unittest.TestCase):
     def respond(self, response):
         _, _, _, callback, *args = self.screen.gtk.Dialog.call_args.args
         callback(self.screen.gtk.Dialog.return_value, response, *args)
+
+    def test_cfs_unit_parameters_render_the_shared_hub_and_buffer(self):
+        # Use the shipped raw config. KlipperScreen does not consult
+        # configfile.settings or mmu_machine for the gate reference itself.
+        config = ConfigParser()
+        folder = Path(__file__).resolve().parents[1] / "config"
+        config.read([folder / "mmu.cfg", folder / "mmu_parameters_cfs.cfg"], encoding="utf-8")
+        unit = config["mmu_machine"]["units"]
+        self.assertEqual(config[f"mmu_unit_parameters {unit}"]["gate_homing_endstop"], "mmu_shared_exit")
+        machine = dict(happy_hare_version=config["mmu_machine"]["happy_hare_version"],
+                       unit_0=dict(name=unit, first_gate=0, num_gates=4))
+        self.mmu.update(filament_pos=-1, filament_direction=0, gate_color=[""]*4, is_homed=False,
+                        encoder=None, sensors=dict(mmu_entry=True, mmu_exit=False, mmu_shared_exit=False,
+                                                  toolhead=False, filament_compression=False, filament_tension=False),
+                        sync_feedback_state="neutral")
+        objects = {"mmu": self.mmu, "mmu_machine": machine}
+
+        mixin = "panels/mmu_mixin.py"
+        prefixes = ("SENSOR_", "GATE_", "TOOL_GATE_", "FILAMENT_POS_", "DIRECTION_")
+        for node in _source(mixin).body:
+            if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+                name = node.targets[0].id
+                if name.startswith(prefixes) or name == "NO_FILAMENT_COLOR":
+                    self.env[name] = ast.literal_eval(node.value)
+        helpers = self.handlers(mixin, "MmuMixin", "get_mmu_unit get_happy_hare_version is_happy_hare_v4 "
+                                "check_sensor has_sensor has_buffer has_encoder")
+        main = self.handlers("panels/mmu_main.py", "Panel", "get_filament_text")
+        panel = type("Diagram", (main, helpers), {})()
+        panel._printer = SimpleNamespace(
+            get_stat=lambda key, field=None: objects[key][field] if field else objects[key],
+            get_config_section=lambda name: config[name] if name in config else False)
+        text = panel.get_filament_text()
+        self.assertIn("[ N ]", text)
+        self.assertIn(" UNKNOWN", text)
+        self.assertEqual((text.count("◉"), text.count("◯")), (1, 3))
+        self.mmu["sensors"].update(mmu_exit=True, mmu_shared_exit=True, toolhead=True, filament_compression=True)
+        self.mmu["sync_feedback_state"] = "compressed"
+        text = panel.get_filament_text()
+        self.assertIn("▷C◁", text)
+        self.assertEqual(text.count("◉"), 4)
+        self.mmu["sensors"].update(filament_compression=False, filament_tension=True)
+        self.mmu["sync_feedback_state"] = "tension"
+        self.assertIn("◁T▷", panel.get_filament_text())
+        # An expired bus sample leaves the independently wired toolhead.
+        self.mmu.update(sensors={"toolhead": True}, sync_feedback_state="inactive", gate_status=[-1]*4)
+        text = panel.get_filament_text()
+        self.assertEqual((text.count("◉"), text.count("◯")), (1, 0))
+        self.assertNotIn("◁T▷", text)
+        self.assertEqual(self.scripts, [])
+        config.remove_section(f"mmu_unit_parameters {unit}")
+        self.assertEqual(panel.get_filament_text(), "Unknown")
 
     def test_cfs_flowguard_gauge_uses_dual_switch_state_without_flow_rate(self):
         from klippy.extras.cfs_happy_hare.flowguard import FlowGuard, RefillWatch

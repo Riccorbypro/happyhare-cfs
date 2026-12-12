@@ -46,7 +46,7 @@ class PrintMonitor:
     PASS_THROUGH = frozenset((
         "M112", "RESTART", "FIRMWARE_RESTART", "TURN_OFF_HEATERS", "PAUSE",
         "CANCEL_PRINT", "_CFS_CANCEL_PRINT", "MMU_PAUSE", "MMU_STATUS",
-        "MMU_FLOWGUARD", "MMU_SYNC_FEEDBACK", "M105", "M114", "M27", "STATUS",
+        "MMU_FLOWGUARD", "MMU_SYNC_FEEDBACK", "MMU_SENSORS", "M105", "M114", "M27", "STATUS",
     ))
 
     @classmethod
@@ -81,6 +81,8 @@ class PrintMonitor:
                     or gcmd.get_commandline().count("=") != 1):
                 raise CfsError("Use SDCARD_PRINT_FILE FILENAME=<verified file>")
             host.panel._require_idle()
+            if host.panel.print_map_blocked or host.panel.pending is not None:
+                raise CfsError("Print blocked. Resubmit the unchanged Fluidd tool map or unload and remap")
             native = host.native
             if (not host.print_enabled or not host.flowguard.enabled or host.flowguard.active
                     or native.failed or native.print_source is None or host.selection.path != Path.LOADED):

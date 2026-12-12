@@ -1,0 +1,75 @@
+{
+  "source": "synthetic",
+  "lane": 2,
+  "setup_notes": "Synthetic states and budgets for offline regression only.",
+  "prerequisites": {
+    "pinned_identity": true,
+    "afc_disabled": true,
+    "exclusive_bus": true,
+    "mapped_with_motors_idle": true,
+    "path_checked_free_before_capture": true,
+    "motion_limits_enforced_by_actuators": true,
+    "independent_motor_idle_observation": true
+  },
+  "buffer_mapping": {
+    "neutral": 0,
+    "tension": 2,
+    "compression": 1
+  },
+  "limits": {
+    "max_sample_gap_s": 0.3,
+    "stable_s": 0.75,
+    "minimum_measured_motion_mm": 1.0,
+    "max_drift_mm": 0.1,
+    "max_stop_latency_s": 0.5,
+    "max_stop_overrun_mm": 0.5,
+    "max_seconds": {
+      "baseline": 2.0,
+      "feed": 3.0,
+      "capture": 3.0,
+      "tension": 3.0,
+      "compression": 3.0
+    },
+    "max_mm": {
+      "feed": 15.0,
+      "capture": 4.0,
+      "tension": 5.0,
+      "compression": 8.0
+    }
+  },
+  "samples":[
+    {"phase":"baseline","time_s":0.0,"buffer_raw":0,"arrival":false,"arrival_edges":0,"connection_mask":0,"cfs_idle":true,"extruder_idle":true,"extruder_holding":false,"cutter_released":true,"cfs_filament_mm":0,"inlet_mark_mm":0,"outlet_mm":0},
+    {"phase":"baseline","time_s":0.25,"buffer_raw":0,"arrival":false,"arrival_edges":0,"connection_mask":0,"cfs_idle":true,"extruder_idle":true,"extruder_holding":false,"cutter_released":true,"cfs_filament_mm":0,"inlet_mark_mm":0,"outlet_mm":0},
+    {"phase":"baseline","time_s":0.5,"buffer_raw":0,"arrival":false,"arrival_edges":0,"connection_mask":0,"cfs_idle":true,"extruder_idle":true,"extruder_holding":false,"cutter_released":true,"cfs_filament_mm":0,"inlet_mark_mm":0,"outlet_mm":0},
+    {"phase":"baseline","time_s":0.75,"buffer_raw":0,"arrival":false,"arrival_edges":0,"connection_mask":0,"cfs_idle":true,"extruder_idle":true,"extruder_holding":false,"cutter_released":true,"cfs_filament_mm":0,"inlet_mark_mm":0,"outlet_mm":0},
+    {"phase":"feed","time_s":1.0,"buffer_raw":0,"arrival":false,"arrival_edges":0,"connection_mask":0,"cfs_idle":true,"extruder_idle":true,"extruder_holding":false,"cutter_released":true,"cfs_filament_mm":0,"inlet_mark_mm":0,"outlet_mm":0},
+    {"phase":"feed","time_s":1.25,"buffer_raw":0,"arrival":false,"arrival_edges":0,"connection_mask":4,"cfs_idle":false,"extruder_idle":true,"extruder_holding":false,"cutter_released":true,"cfs_filament_mm":4,"inlet_mark_mm":1,"outlet_mm":0},
+    {"phase":"feed","time_s":1.5,"buffer_raw":0,"arrival":false,"arrival_edges":0,"connection_mask":4,"cfs_idle":false,"extruder_idle":true,"extruder_holding":false,"cutter_released":true,"cfs_filament_mm":8,"inlet_mark_mm":2,"outlet_mm":0},
+    {"phase":"feed","time_s":1.75,"buffer_raw":0,"arrival":true,"arrival_edges":1,"connection_mask":4,"cfs_idle":false,"extruder_idle":true,"extruder_holding":false,"cutter_released":true,"cfs_filament_mm":12,"inlet_mark_mm":3,"outlet_mm":0},
+    {"phase":"feed","time_s":2.0,"buffer_raw":0,"arrival":true,"arrival_edges":1,"connection_mask":4,"cfs_idle":true,"extruder_idle":true,"extruder_holding":false,"cutter_released":true,"cfs_filament_mm":12.25,"inlet_mark_mm":3.25,"outlet_mm":0},
+    {"phase":"feed","time_s":2.25,"buffer_raw":0,"arrival":true,"arrival_edges":1,"connection_mask":4,"cfs_idle":true,"extruder_idle":true,"extruder_holding":false,"cutter_released":true,"cfs_filament_mm":12.25,"inlet_mark_mm":3.25,"outlet_mm":0},
+    {"phase":"feed","time_s":2.5,"buffer_raw":0,"arrival":true,"arrival_edges":1,"connection_mask":4,"cfs_idle":true,"extruder_idle":true,"extruder_holding":false,"cutter_released":true,"cfs_filament_mm":12.25,"inlet_mark_mm":3.25,"outlet_mm":0},
+    {"phase":"feed","time_s":2.75,"buffer_raw":0,"arrival":true,"arrival_edges":1,"connection_mask":4,"cfs_idle":true,"extruder_idle":true,"extruder_holding":false,"cutter_released":true,"cfs_filament_mm":12.25,"inlet_mark_mm":3.25,"outlet_mm":0},
+    {"phase":"capture","time_s":3.0,"buffer_raw":0,"arrival":true,"arrival_edges":1,"connection_mask":4,"cfs_idle":true,"extruder_idle":true,"extruder_holding":false,"cutter_released":true,"cfs_filament_mm":12.25,"inlet_mark_mm":3.25,"outlet_mm":0},
+    {"phase":"capture","time_s":3.25,"buffer_raw":0,"arrival":true,"arrival_edges":1,"connection_mask":4,"cfs_idle":true,"extruder_idle":false,"extruder_holding":true,"cutter_released":true,"cfs_filament_mm":12.25,"inlet_mark_mm":4.25,"outlet_mm":1},
+    {"phase":"capture","time_s":3.5,"buffer_raw":0,"arrival":true,"arrival_edges":1,"connection_mask":4,"cfs_idle":true,"extruder_idle":true,"extruder_holding":true,"cutter_released":true,"cfs_filament_mm":12.25,"inlet_mark_mm":5.25,"outlet_mm":2},
+    {"phase":"capture","time_s":3.75,"buffer_raw":0,"arrival":true,"arrival_edges":1,"connection_mask":4,"cfs_idle":true,"extruder_idle":true,"extruder_holding":true,"cutter_released":true,"cfs_filament_mm":12.25,"inlet_mark_mm":5.25,"outlet_mm":2},
+    {"phase":"capture","time_s":4.0,"buffer_raw":0,"arrival":true,"arrival_edges":1,"connection_mask":4,"cfs_idle":true,"extruder_idle":true,"extruder_holding":true,"cutter_released":true,"cfs_filament_mm":12.25,"inlet_mark_mm":5.25,"outlet_mm":2},
+    {"phase":"capture","time_s":4.25,"buffer_raw":0,"arrival":true,"arrival_edges":1,"connection_mask":4,"cfs_idle":true,"extruder_idle":true,"extruder_holding":true,"cutter_released":true,"cfs_filament_mm":12.25,"inlet_mark_mm":5.25,"outlet_mm":2},
+    {"phase":"tension","time_s":4.5,"buffer_raw":0,"arrival":true,"arrival_edges":1,"connection_mask":4,"cfs_idle":true,"extruder_idle":true,"extruder_holding":true,"cutter_released":true,"cfs_filament_mm":12.25,"inlet_mark_mm":5.25,"outlet_mm":2},
+    {"phase":"tension","time_s":4.75,"buffer_raw":0,"arrival":true,"arrival_edges":1,"connection_mask":4,"cfs_idle":false,"extruder_idle":true,"extruder_holding":true,"cutter_released":true,"cfs_filament_mm":11.25,"inlet_mark_mm":5.25,"outlet_mm":2},
+    {"phase":"tension","time_s":5.0,"buffer_raw":2,"arrival":true,"arrival_edges":1,"connection_mask":4,"cfs_idle":false,"extruder_idle":true,"extruder_holding":true,"cutter_released":true,"cfs_filament_mm":10.25,"inlet_mark_mm":5.25,"outlet_mm":2},
+    {"phase":"tension","time_s":5.25,"buffer_raw":2,"arrival":true,"arrival_edges":1,"connection_mask":4,"cfs_idle":true,"extruder_idle":true,"extruder_holding":true,"cutter_released":true,"cfs_filament_mm":10,"inlet_mark_mm":5.25,"outlet_mm":2},
+    {"phase":"tension","time_s":5.5,"buffer_raw":2,"arrival":true,"arrival_edges":1,"connection_mask":4,"cfs_idle":true,"extruder_idle":true,"extruder_holding":true,"cutter_released":true,"cfs_filament_mm":10,"inlet_mark_mm":5.25,"outlet_mm":2},
+    {"phase":"tension","time_s":5.75,"buffer_raw":2,"arrival":true,"arrival_edges":1,"connection_mask":4,"cfs_idle":true,"extruder_idle":true,"extruder_holding":true,"cutter_released":true,"cfs_filament_mm":10,"inlet_mark_mm":5.25,"outlet_mm":2},
+    {"phase":"tension","time_s":6.0,"buffer_raw":2,"arrival":true,"arrival_edges":1,"connection_mask":4,"cfs_idle":true,"extruder_idle":true,"extruder_holding":true,"cutter_released":true,"cfs_filament_mm":10,"inlet_mark_mm":5.25,"outlet_mm":2},
+    {"phase":"compression","time_s":6.25,"buffer_raw":2,"arrival":true,"arrival_edges":1,"connection_mask":4,"cfs_idle":true,"extruder_idle":true,"extruder_holding":true,"cutter_released":true,"cfs_filament_mm":10,"inlet_mark_mm":5.25,"outlet_mm":2},
+    {"phase":"compression","time_s":6.5,"buffer_raw":2,"arrival":true,"arrival_edges":1,"connection_mask":4,"cfs_idle":false,"extruder_idle":true,"extruder_holding":true,"cutter_released":true,"cfs_filament_mm":11,"inlet_mark_mm":5.25,"outlet_mm":2},
+    {"phase":"compression","time_s":6.75,"buffer_raw":0,"arrival":true,"arrival_edges":1,"connection_mask":4,"cfs_idle":false,"extruder_idle":true,"extruder_holding":true,"cutter_released":true,"cfs_filament_mm":12,"inlet_mark_mm":5.25,"outlet_mm":2},
+    {"phase":"compression","time_s":7.0,"buffer_raw":1,"arrival":true,"arrival_edges":1,"connection_mask":4,"cfs_idle":false,"extruder_idle":true,"extruder_holding":true,"cutter_released":true,"cfs_filament_mm":14,"inlet_mark_mm":5.25,"outlet_mm":2},
+    {"phase":"compression","time_s":7.25,"buffer_raw":1,"arrival":true,"arrival_edges":1,"connection_mask":4,"cfs_idle":true,"extruder_idle":true,"extruder_holding":true,"cutter_released":true,"cfs_filament_mm":14.25,"inlet_mark_mm":5.25,"outlet_mm":2},
+    {"phase":"compression","time_s":7.5,"buffer_raw":1,"arrival":true,"arrival_edges":1,"connection_mask":4,"cfs_idle":true,"extruder_idle":true,"extruder_holding":true,"cutter_released":true,"cfs_filament_mm":14.25,"inlet_mark_mm":5.25,"outlet_mm":2},
+    {"phase":"compression","time_s":7.75,"buffer_raw":1,"arrival":true,"arrival_edges":1,"connection_mask":4,"cfs_idle":true,"extruder_idle":true,"extruder_holding":true,"cutter_released":true,"cfs_filament_mm":14.25,"inlet_mark_mm":5.25,"outlet_mm":2},
+    {"phase":"compression","time_s":8.0,"buffer_raw":1,"arrival":true,"arrival_edges":1,"connection_mask":4,"cfs_idle":true,"extruder_idle":true,"extruder_holding":true,"cutter_released":true,"cfs_filament_mm":14.25,"inlet_mark_mm":5.25,"outlet_mm":2}
+  ]
+}

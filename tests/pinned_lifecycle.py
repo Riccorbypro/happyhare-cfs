@@ -1,0 +1,1267 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Run in Linux against a disposable Kalico checkout after installing the overlay."""
+
+from configparser import RawConfigParser
+from contextlib import nullcontext
+from dataclasses import replace
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import termios
+from threading import Thread
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from klippy import compat, configfile, gcode, reactor
+
+compat.install()
+
+from klippy.extras import mmu_machine, pause_resume
+from klippy.extras.cfs_happy_hare.driver import Command, Retract
+from klippy.extras.cfs_happy_hare.klippy_backend import KlippyHardwareBackend, KlippyToolhead
+from klippy.extras.cfs_happy_hare.read_first import ReactorClock, ReadFirstCfs
+from klippy.extras.cfs_happy_hare.protocol import CfsError, FrameParser
+from klippy.extras.cfs_happy_hare.slot3_rewind import RewindQualification
+from klippy.extras.cfs_happy_hare.slot3_trial import QualifiedSlot3Backend
+from klippy.extras.cfs_happy_hare.unit import Action, Extrusion
+from sim import CALIBRATION, PROFILE, Rig, SimTransport
+from test_read_first import Clock, Endpoint, REPLIES, TX, UID, VERSION
+
+
+EXAMPLE = Path(__file__).resolve().parents[1] / "config/cfs-read-only.cfg"
+
+
+class Webhooks:
+    def __init__(self):
+        self.endpoints = {}
+
+    def register_endpoint(self, name, callback):
+        self.endpoints[name] = callback
+
+    def request(self, name, **params):
+        responses = []
+        self.endpoints[name](SimpleNamespace(get_str=params.get, send=responses.append))
+        response, = responses
+        return response
+
+
+class VirtualSd:
+    def __init__(self):
+        self.current_file = None
+        self.calls = []
+
+    def is_active(self):
+        return self.current_file == "printing"
+
+    def do_pause(self):
+        self.calls.append("pause")
+        self.current_file = "paused"
+
+    def do_cancel(self):
+        self.calls.append("cancel")
+        self.current_file = None
+
+
+class MotionPort:
+    def __init__(self, respond):
+        self.respond = respond
+        self.parser = FrameParser()
+        self.pending = b""
+        self.opened = []
+        self.closed = 0
+        self.frames = []
+
+    def open(self, path):
+        self.opened.append(path)
+        return self
+
+    def read(self, length):
+        data, self.pending = self.pending[:length], self.pending[length:]
+        return data
+
+    def write(self, data):
+        frame, = self.parser.feed(data)
+        self.frames.append(frame)
+        reply = self.respond(frame)
+        self.pending = reply.encode() if reply is not None else b""
+        return len(data)
+
+    def close(self):
+        self.closed += 1
+
+
+class FixturePrinter:
+    config_error = configfile.error
+
+    def __init__(self, *, pinned=False, extra_config="", unit_options="", ttg_map=(2, 0, 3, 1)):
+        self.handlers = {}
+        self.clock = Clock()
+        self.clock.mutex = nullcontext
+        self.vsd = VirtualSd()
+        self.webhooks = Webhooks()
+        self.exit_requested = None
+        self.buttons = {}
+        toolhead = SimpleNamespace(
+            get_last_move_time=lambda: 0.0, dwell=lambda _delay: None, wait_moves=lambda: None,
+        )
+        self.objects = {"virtual_sdcard": self.vsd, "webhooks": self.webhooks, "toolhead": toolhead}
+        self.gcode = self.objects["gcode"] = gcode.GCodeDispatch(self)
+        self.output = []
+        self.gcode.register_output_handler(self.output.append)
+
+        parser = RawConfigParser()
+        content = EXAMPLE.read_text(encoding="utf-8").replace(
+            "REPLACE_WITH_CONFIRMED_LINUX_DEVICE_PATH", "/dev/fixture-never-opened"
+        ).replace("default_ttg_map: 0, 1, 2, 3", "default_ttg_map: " + ", ".join(map(str, ttg_map)))
+        if pinned:
+            content = content.replace("identity_mode: discover", "identity_mode: pinned")
+            content += f"\nexpected_uid_hex: {UID.hex()}\nexpected_version_serial_hex: {VERSION.hex()}\n"
+        parser.read_string(content + "\n" + unit_options + "\n[pause_resume]\n" + extra_config)
+        config = configfile.ConfigWrapper(self, parser, {}, "mmu_machine")
+        # Native Klippy pause module first. Register handlers that would expose
+        # any unexpected position save, restore, sync, print launch or motion.
+        self.pause = self.objects["pause_resume"] = pause_resume.load_config(config.getsection("pause_resume"))
+        for name in ("SAVE_GCODE_STATE", "RESTORE_GCODE_STATE", "G1", "M24", "SDCARD_PRINT_FILE"):
+            self.gcode.register_command(name, self.unexpected_motion)
+        self.machine = self.objects["mmu_machine"] = mmu_machine.load_config(config)
+        self.mmu = self.lookup_object("mmu")
+        self.endpoint = Endpoint(self.clock)
+        self.mmu.cfs.opener = self.endpoint.open
+        self.run = self.gcode.run_script_from_command
+
+    def get_start_args(self):
+        return {}
+
+    def add_object(self, name, obj):
+        self.objects[name] = obj
+
+    def lookup_object(self, name, *default):
+        return self.objects[name] if not default else self.objects.get(name, default[0])
+
+    def get_reactor(self):
+        return self.clock
+
+    def load_object(self, _config, name):
+        if name != "buttons":
+            raise AssertionError(name)
+        return SimpleNamespace(register_buttons=lambda pins, callback: self.buttons.update({tuple(pins): callback}))
+
+    def register_event_handler(self, name, callback):
+        self.handlers.setdefault(name, []).append(callback)
+
+    def send_event(self, name, *args):
+        for callback in self.handlers.get(name, []):
+            callback(*args)
+
+    def ready(self):
+        self.send_event("klippy:connect")
+        self.send_event("klippy:ready")
+
+    def invoke_shutdown(self, reason):
+        raise AssertionError(reason)
+
+    def request_exit(self, reason):
+        self.exit_requested = reason
+
+    def unexpected_motion(self, gcmd):
+        raise AssertionError(f"Unexpected fallback to {gcmd.get_command()}")
+
+
+class PinnedLifecycleTests(unittest.TestCase):
+    def test_read_only_reconciliation_after_attended_finish(self):
+        for fault in ("none", "missing_finish", "changed_map", "inlet", "hub", "edge", "drift", "stale"):
+            with self.subTest(fault=fault), TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
+                p = FixturePrinter(pinned=True, ttg_map=(0, 1, 2, 3), unit_options=(
+                    "hardware_backend: klippy\nk1_purge_bucket: True\nsafe_z: 40\n"
+                    "toolhead_runout_pin: !ToolHead:PC14\n"))
+                for obj, status in (("idle_timeout", {"state": "Idle"}), ("print_stats", {"state": "standby"}),
+                                    ("extruder", {"target": 0}), ("heater_bed", {"target": 0}),
+                                    ("stepper_enable", {"steppers": {"extruder": False}})):
+                    p.objects[obj] = SimpleNamespace(get_status=lambda t, s=status: s)
+                p.ready()
+                pc14 = p.buttons[("!ToolHead:PC14",)]
+                pc14(p.clock.now(), False)
+                box = Rig().box
+                box.uid, box.version, box.buffer_state = UID, VERSION, 2
+                box.wheel_position = 1042.513671875 if fault != "drift" else 1042.5
+                if fault == "hub":
+                    box.connected_mask = 4
+                if fault == "inlet":
+                    box.inlet_mask = 11
+                port = MotionPort(box.handle)
+                p.mmu.hardware.opener = port.open
+                measured = {
+                    "baseline": dict(inlet=15, hub=4, pc14=True, wheel=23.913183212280273),
+                    "dispatch": dict(finish_requested=True),
+                    "finish": dict(inlet=15, hub=0, pc14=False, wheel=1042.5159912109375, buffer=2,
+                                   wheel_delta=1018.6028079986572, reply_seconds=9.295, pc14_clear_after_motion_s=.482)}
+                if fault == "missing_finish":
+                    del measured["finish"]
+                record = {"recorded": time.time() - (3600 if fault == "stale" else 0), "status": {"mmu": {
+                    "motion_locked": True, "cfs_serial_open": False, "cfs_slot3_trial": "failed",
+                    "ttg_map": [0, 2, 1, 3] if fault == "changed_map" else [0, 1, 2, 3],
+                    "filament": "Unknown", "cfs_rewind": measured,
+                    "reason_for_pause": "FINISH needs fresh reverse travel followed by a stationary wheel"}}}
+                marker = Path(home) / ".cfs-hh-attended-rewind"
+                proof = "a" * 64
+                marker.write_text(proof)
+                marker.chmod(0o600)
+                if fault == "edge":
+                    p.clock.callback = lambda: pc14(p.clock.now(), True)
+                params = dict(proof=proof, finish_record=json.dumps(record))
+                self.assertFalse(p.webhooks.request("cfs_rewind/verify", observation="ABORT", **params)["accepted"])
+                self.assertFalse(port.opened)
+                result = p.webhooks.request("cfs_rewind/verify", observation="STOPPED", **params)
+                self.assertEqual(result["accepted"], fault == "none")
+                self.assertTrue(all(f.function in (0xa2, 0x14, 0x05, 0x08, 0x0e) for f in port.frames))
+                self.assertEqual(port.closed, len(port.opened))
+                status = p.mmu.get_status(0)
+                self.assertTrue(status["motion_locked"])
+                self.assertFalse(status["cfs_serial_open"])
+                self.assertEqual(status["filament"], "Unloaded" if fault == "none" else "Unknown")
+                if fault == "none":
+                    self.assertEqual((port.closed, status["tool"], status["gate"]), (2, 2, 2))
+                    self.assertEqual(status["cfs_slot3_trial"], "reconciled")
+                    self.assertFalse(p.webhooks.request("cfs_rewind/attend", proof=proof)["accepted"])
+                    with self.assertRaisesRegex(gcode.CommandError, "motion locked"):
+                        p.run("MMU_LOAD TOOL=2")
+
+    def test_attended_rewind_requires_local_authority_and_fresh_phase_reports(self):
+        for fault in ("none", "early_clear", "abort", "expired", "tension", "wrong_route", "error",
+                      "free_end", "free_abort", "no_reverse", "other_error", "invalid_status_data",
+                      "finish_only", "finish_settled", "finish_wheel", "finish_buffer", "finish_bounce", "start_bounce",
+                      "timeout", "forward", "creep", "settling", "run_on", "no_edge", "hub_stuck", "inlet_changed"):
+            with self.subTest(fault=fault), TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
+                p = FixturePrinter(pinned=True, ttg_map=(0, 1, 2, 3), unit_options=(
+                    "hardware_backend: klippy\nk1_purge_bucket: True\nsafe_z: 40\n"
+                    "toolhead_runout_pin: !ToolHead:PC14\n"))
+                for obj, status in (("idle_timeout", {"state": "Idle"}), ("print_stats", {"state": "standby"}),
+                                    ("extruder", {"target": 0}), ("heater_bed", {"target": 0}),
+                                    ("stepper_enable", {"steppers": {"extruder": False}})):
+                    p.objects[obj] = SimpleNamespace(get_status=lambda t, s=status: s)
+                p.ready()
+                pc14 = p.buttons[("!ToolHead:PC14",)]
+                pc14(p.clock.now(), True)
+                rig = Rig()
+                box = rig.box
+                box.uid, box.version, box.connected_mask = UID, VERSION, 4
+                continuation = fault.startswith("finish_")
+                if continuation:
+                    box.buffer_state = 0 if fault == "finish_buffer" else 2
+                    # The record, like the live read, contains a decoded binary32 value.
+                    box.wheel_position = {"finish_wheel": 6., "finish_settled": 4.75}.get(fault, 5.)
+                if fault == "tension":
+                    box.buffer_state = 2
+                reports = []
+
+                def respond(frame):
+                    self.assertTrue(p.mmu.get_status(0)["motion_locked"])
+                    reply = box.handle(frame)
+                    if frame.function == Command.RETRACT:
+                        if frame.data == b"\x04\x00":
+                            self.assertEqual(reports, ["BASELINE"])
+                            if fault == "timeout":
+                                return None
+                            box.wheel_position = {"forward": -5., "no_reverse": 0.}.get(fault, 5.)
+                            if fault in ("early_clear", "free_end", "free_abort", "no_reverse",
+                                         "other_error", "invalid_status_data"):
+                                pc14(p.clock.now(), False)
+                            if fault in ("error", "free_end", "free_abort", "no_reverse"):
+                                return replace(reply, status=0x13)
+                            if fault == "other_error":
+                                return replace(reply, status=0x1a)
+                            if fault == "invalid_status_data":
+                                return replace(reply, status=0x13, data=b"x")
+                            if fault == "wrong_route":
+                                box.connected_mask = 5
+                        else:
+                            self.assertEqual(reports, ["FINISH_ONLY"] if continuation else
+                                             ["BASELINE", "FREE_END" if fault == "free_end" else "START"])
+                            if fault not in ("no_edge", "early_clear"):
+                                pc14(p.clock.now(), False)
+                            box.wheel_position, box.buffer_state = 1700., 2
+                            if fault == "hub_stuck":
+                                box.connected_mask = 4
+                            if fault == "inlet_changed":
+                                box.inlet_mask = 11
+                    return reply
+
+                port = MotionPort(respond)
+                p.mmu.hardware.opener = port.open
+                proof = "b" * 64
+                api = p.webhooks.request
+                params = {"proof": proof}
+                if continuation:
+                    prior = {"baseline": {"pc14": True, "inlet": 15, "hub": 4, "buffer": 0, "wheel": 0.},
+                             "start": {"pc14": True, "inlet": 15, "hub": 4, "buffer": 2, "wheel": 5.,
+                                       "wheel_delta": 5., "status": 0}}
+                    record = {"recorded": time.time(), "status": {"mmu": {
+                        "cfs_slot3_trial": "failed", "motion_locked": True, "cfs_serial_open": False,
+                        "filament": "Unknown", "cfs_rewind": prior,
+                        "reason_for_pause": "The PC14 rewind transition was missing, stale or reversed"}}}
+                    if fault == "finish_settled":
+                        record["settled_after_buffer_contact"] = {
+                            "inlet_mask": 15, "hub_mask": 4, "buffer": 2, "pc14_present": True,
+                            "wheel_span": 0., "wheel": 4.75}
+                    params["start_record"] = json.dumps(record)
+                prepare = lambda: api("cfs_rewind/attend", **params)
+                self.assertFalse(prepare()["accepted"])
+                marker = Path(home) / ".cfs-hh-attended-rewind"
+                marker.write_text(proof)
+                marker.chmod(0o600)
+                if continuation:
+                    self.assertFalse(api("cfs_rewind/attend", proof=proof, start_record="{}")["accepted"])
+                    if fault == "finish_settled":
+                        for key, value in (("wheel_span", .1), ("wheel", 0), ("wheel", 5.1), ("hub_mask", 5),
+                                           ("pc14_present", False), ("buffer", 0)):
+                            invalid = json.loads(params["start_record"])
+                            invalid["settled_after_buffer_contact"][key] = value
+                            self.assertFalse(api("cfs_rewind/attend", proof=proof,
+                                                 start_record=json.dumps(invalid))["accepted"])
+                    self.assertFalse(api("cfs_rewind/attend", proof=proof, start_record=json.dumps(
+                        dict(record, recorded=time.time()-3600)))["accepted"])
+                    prior["dispatch"] = {"finish_requested": True}
+                    self.assertFalse(api("cfs_rewind/attend", proof=proof, start_record=json.dumps(record))["accepted"])
+                offer = prepare()
+                self.assertTrue(offer["accepted"])
+                self.assertFalse(prepare()["accepted"])
+                self.assertFalse(port.opened)
+
+                def operator():
+                    prompt = api("cfs_rewind/stop_prompt")
+                    if prompt["pending"]:
+                        stage = prompt["stage"]
+                        answer = "ABORT" if stage == "START" and fault == "abort" else "STOPPED"
+                        params = dict(stage=stage, challenge=prompt["challenge"], answer=answer)
+                        self.assertFalse(api("cfs_rewind/confirm_stop", proof="invalid", **params)["accepted"])
+                        if stage == "FREE_END":
+                            self.assertFalse(api("cfs_rewind/confirm_stop", proof=proof, **params)["accepted"])
+                            params["answer"] = "RECOVER" if fault == "free_end" else "ABORT"
+                        if stage == "FINISH_ONLY":
+                            self.assertFalse(api("cfs_rewind/confirm_stop", proof=proof, **params)["accepted"])
+                            params["answer"] = "CONTINUE"
+                        if (stage, fault) in (("START", "start_bounce"), ("FINISH_ONLY", "finish_bounce")):
+                            pc14(p.clock.now(), False)
+                            pc14(p.clock.now(), True)
+                        if fault == "expired" and stage == "START":
+                            return
+                        self.assertTrue(api("cfs_rewind/confirm_stop", proof=proof, **params)["accepted"])
+                        reports.append(stage)
+                        if stage == "START" and fault == "creep":
+                            box.wheel_position += 1.
+                        if stage == "FINISH" and fault in ("settling", "run_on"):
+                            box.wheel_position -= .00232 if fault == "settling" else .005
+                    p.clock.callback = operator
+
+                p.clock.callback = operator
+                command = "CFS_SUPERVISED_TRIAL OP=REWIND PERMIT=" + offer["permit"]
+                success = fault in ("none", "early_clear", "free_end", "finish_only", "finish_settled", "settling")
+                with nullcontext() if success else self.assertRaises(gcode.CommandError):
+                    p.run(command)
+                with self.assertRaisesRegex(gcode.CommandError, "No unused"):
+                    p.run(command)
+                expected = [] if fault == "tension" else [(Command.BOX_MODE, b"\0\1"), (Command.RETRACT, b"\4\0")]
+                if fault == "free_end":
+                    expected.append((Command.BOX_MODE, b"\0\1"))
+                if continuation:
+                    expected = [(Command.BOX_MODE, b"\0\1")] if success else []
+                if success or fault in ("no_edge", "hub_stuck", "inlet_changed", "run_on"):
+                    expected.append((Command.RETRACT, b"\4\1"))
+                reads = {0xa2, 0x14, Command.FILAMENT_SENSORS, Command.MEASURING_WHEEL, Command.BUFFER_STATE}
+                self.assertEqual([(f.function, f.data) for f in port.frames if f.function not in reads], expected)
+                status = p.mmu.get_status(0)
+                self.assertEqual(status["filament"], "Unloaded" if success else "Unknown")
+                self.assertTrue(status["motion_locked"])
+                self.assertFalse(status["cfs_serial_open"])
+                self.assertEqual(port.closed, 1)
+                if success:
+                    self.assertEqual(reports, ["FINISH_ONLY", "FINISH"] if continuation else
+                                     ["BASELINE", "FREE_END" if fault == "free_end" else "START", "FINISH"])
+                    delta = 1695.25 if fault == "finish_settled" else 1695. if continuation else 1700.
+                    self.assertEqual(status["cfs_rewind"]["finish"]["wheel_delta"], delta)
+                    self.assertEqual(status["cfs_rewind"]["finish"]["hub"], 0)
+
+    def slot3_fixture(self, *, occupied=True):
+        p = FixturePrinter(pinned=True, ttg_map=(0, 1, 2, 3),
+                           unit_options="hardware_backend: klippy\nk1_purge_bucket: True\nsafe_z: 40\n")
+        p.ready()
+        rig = Rig()
+        rig.box.uid, rig.box.version = UID, VERSION
+        if occupied:
+            rig.box.connected_mask = 0x04
+            rig.mechanism.filament.observe(True)
+            rig.mechanism.path_clear = False
+
+        from_wire = rig.box.handle
+
+        def respond(frame):
+            self.assertTrue(p.mmu.get_status(0)["motion_locked"])
+            return from_wire(frame)
+
+        class ClosableTransport(SimTransport):
+            def close(self):
+                self.closed += 1
+                self.offline = True
+
+        transport = ClosableTransport(rig.clock, respond)
+        transport.closed = 0
+        opened = []
+
+        def open_transport():
+            opened.append(True)
+            return transport
+
+        execute = rig.mechanism.execute
+        current_action = None
+        rig.mechanism.unit = SimpleNamespace(permits=lambda action: action is current_action)
+
+        def execute_checked(action, extrusion, deadline):
+            nonlocal current_action
+            status = p.mmu.get_status(0)
+            self.assertTrue(status["motion_locked"])
+            self.assertTrue(status["cfs_serial_open"])
+            self.assertGreater(deadline, rig.clock.now())
+            current_action = action
+            try:
+                execute(action, extrusion, deadline)
+            finally:
+                current_action = None
+
+        rig.mechanism.execute = execute_checked
+        backend = QualifiedSlot3Backend(rig.clock, PROFILE, CALIBRATION, rig.mechanism, open_transport,
+                                       safe_to_continue=lambda: True, loaded_path_verified=lambda: occupied)
+        return p, rig, backend, transport, opened
+
+    def test_hardware_bridge_uses_configured_serial_and_native_pc14(self):
+        p = FixturePrinter(pinned=True, ttg_map=(0, 1, 2, 3), unit_options=(
+            "hardware_backend: klippy\nk1_purge_bucket: True\nsafe_z: 40\n"
+            "toolhead_runout_pin: !ToolHead:PC14\n"))
+        p.ready()
+        pc14 = p.buttons[("!ToolHead:PC14",)]
+        pc14(p.clock.now(), True)
+        rig = Rig()
+        rig.box.uid, rig.box.version = UID, VERSION
+        rig.box.connected_mask = 0x04
+        rig.mechanism.path_clear = False
+        rig.mechanism.safe_to_continue = lambda: True
+        rig.mechanism.loaded_path_verified = lambda: False
+        cutoff = []
+        setup = RewindQualification(lambda: True, lambda: cutoff.append("armed") is None,
+                                    lambda: cutoff.append("tripped"), lambda: cutoff.append("disarmed"),
+                                    1., 1., 0., 120.)
+
+        def respond(frame):
+            status = p.mmu.get_status(p.clock.now())
+            self.assertTrue(status["motion_locked"] and status["cfs_serial_open"])
+            reply = rig.box.handle(frame)
+            if frame.function == Command.RETRACT:
+                if frame.data[1] == Retract.START:
+                    rig.mechanism.motor_idle = True
+                    rig.box.wheel_position = 8.
+                else:
+                    rig.box.wheel_position = 110.
+                    pc14(p.clock.now(), False)
+            return reply
+
+        endpoint = MotionPort(respond)
+        p.mmu.hardware.opener = endpoint.open
+        token = p.mmu._offer_hardware_slot3_trial("REWIND", PROFILE, CALIBRATION, rig.mechanism,
+                                                deadline=p.clock.now() + 15., rewind=setup, operator_timeout=1.)
+        accepted = []
+
+        def report_stop():
+            prompt = p.webhooks.request("cfs_rewind/stop_prompt")
+            if prompt["pending"]:
+                reply = p.webhooks.request("cfs_rewind/confirm_stop", stage=prompt["stage"],
+                                           challenge="stale", answer="STOPPED")
+                self.assertFalse(reply["accepted"])
+                reply = p.webhooks.request("cfs_rewind/confirm_stop", stage=prompt["stage"],
+                                           challenge=prompt["challenge"], answer="STOPPED")
+                self.assertTrue(reply["accepted"])
+                accepted.append(prompt["stage"])
+            if len(accepted) < 3:
+                p.clock.callback = report_stop
+
+        self.assertEqual(endpoint.opened, [])
+        p.clock.callback = report_stop
+        p.run(f"CFS_SUPERVISED_TRIAL OP=REWIND PERMIT={token}")
+        self.assertEqual(accepted, ["BASELINE", "START", "FINISH"])
+        self.assertFalse(p.webhooks.request("cfs_rewind/stop_prompt")["pending"])
+        self.assertEqual(endpoint.opened, ["/dev/fixture-never-opened"])
+        self.assertEqual(endpoint.closed, 1)
+        self.assertEqual([frame.data for frame in endpoint.frames if frame.function == Command.RETRACT],
+                         [b"\x04\x00", b"\x04\x01"])
+        self.assertEqual(cutoff, ["armed", "disarmed"])
+        status = p.mmu.get_status(p.clock.now())
+        self.assertEqual((status["filament"], status["cfs_slot3_trial"]), ("Unloaded", "complete"))
+        self.assertFalse(status["cfs_sensor_levels"]["toolhead_runout_pin"])
+        self.assertTrue(status["motion_locked"])
+        self.assertFalse(status["cfs_serial_open"])
+
+    def test_live_rewind_check_reports_starting_conditions_with_read_frames_only(self):
+        p = FixturePrinter(pinned=True, unit_options=(
+            "hardware_backend: klippy\nk1_purge_bucket: True\nsafe_z: 40\n"
+            "toolhead_runout_pin: !ToolHead:PC14\n"))
+        p.ready()
+        pc14 = p.buttons[("!ToolHead:PC14",)]
+        pc14(p.clock.now(), True)
+        rig = Rig()
+        rig.box.uid, rig.box.version = UID, VERSION
+        rig.box.connected_mask = 4
+        port = MotionPort(rig.box.handle)
+        p.mmu.hardware.opener = port.open
+        with self.assertRaisesRegex(gcode.CommandError, "takes no parameters"):
+            p.run("CFS_REWIND_CHECK MODE=RUN")
+        self.assertEqual(port.opened, [])
+        p.run("CFS_REWIND_CHECK")
+        prefix = "CFS rewind check "
+        payload = p.output[-1].partition(prefix)[2]
+        self.assertEqual(json.loads(payload), {"pc14_present": True, "inlet_mask": 15, "hub_mask": 4,
+                                               "buffer": 0, "wheel": 0., "wheel_span": 0., "slot3_path_present": True,
+                                               "permit": "unavailable"})
+        self.assertEqual(port.closed, 1)
+        self.assertEqual({frame.function for frame in port.frames}, {0xa2, 0x14, 0x08, 0x05, 0x0e})
+        status = p.mmu.get_status(p.clock.now())
+        self.assertTrue(status["motion_locked"])
+        self.assertFalse(status["cfs_serial_open"])
+        self.assertEqual(status["cfs_read_state"], "unread")
+
+    def test_normal_happy_hare_commands_use_native_motion_bridge(self):
+        p = FixturePrinter(pinned=True, ttg_map=(0, 1, 2, 3), unit_options=(
+            "hardware_backend: klippy\nk1_purge_bucket: True\nsafe_z: 40\nsafe_y: 285\n"
+            "toolhead_runout_pin: !ToolHead:PC14\ncutter_pin: ToolHead:PC13\n"
+            "cut_start_position: 39, 290\ncut_position: 39, 302\npurge_position: 188, 303.5\n"))
+        rig = Rig()
+        rig.box.uid, rig.box.version = UID, VERSION
+        rig.mechanism.safe_to_continue = lambda: True
+        status = {"homed_axes": "xyz", "axis_minimum": (-2., -2., -10.), "axis_maximum": (306.5, 306., 300.)}
+        position = [100., 75., 4., 0.]
+        extrusion = []
+        pc14 = p.buttons[("!ToolHead:PC14",)]
+        cutter = p.buttons[("ToolHead:PC13",)]
+        pc14(p.clock.now(), False)
+        cutter(p.clock.now(), False)
+
+        def manual_move(coords, _speed):
+            previous_e = position[3]
+            for axis, value in enumerate(coords):
+                if value is not None:
+                    position[axis] = value
+            if coords[0] is not None:
+                self.assertGreaterEqual(position[2], 40.)
+                cutter(p.clock.now(), position[:2] == [39., 302.])
+            if position[3] != previous_e:
+                extrusion.append(position[3] - previous_e)
+                if extrusion[-1] > 0:
+                    rig.mechanism.grip_count += 1
+                else:
+                    pc14(p.clock.now(), False)
+
+        p.objects["toolhead"] = SimpleNamespace(get_status=lambda _: status, get_position=lambda: position,
+                                                 manual_move=manual_move, wait_moves=lambda: None,
+                                                 get_extruder=lambda: SimpleNamespace(
+                                                     get_heater=lambda: SimpleNamespace(can_extrude=True)))
+        p.ready()
+
+        def respond(frame):
+            reply = rig.box.handle(frame)
+            if frame.function == Command.FEED and frame.data[1] == 5 and rig.box.polls == 3:
+                pc14(p.clock.now(), True)
+            return reply
+
+        port = MotionPort(respond)
+        p.mmu.hardware.opener = port.open
+        self.assertEqual(port.opened, [])
+        motion = p.mmu._connect_hardware_motion(PROFILE, CALIBRATION, rig.mechanism,
+                                                xy_speed=100., z_speed=10., purge=Extrusion(6., 2.))
+        rig.mechanism.unit = motion
+        self.assertEqual([frame.encode() for frame in port.frames], list(TX[:2]))
+        self.assertTrue(p.mmu.get_status(p.clock.now())["motion_locked"])
+        with self.assertRaisesRegex(gcode.CommandError, "locked or busy"):
+            p.run("MMU_LOAD TOOL=2")
+        p.run("MMU_RECOVER LOADED=0")
+        p.run("MMU_LOAD TOOL=2 SKIP_PURGE=1")
+        self.assertEqual(p.mmu.get_status(p.clock.now())["gate"], 2)
+        p.run("MMU_UNLOAD")
+        self.assertEqual(p.mmu.get_status(p.clock.now())["filament"], "Unloaded")
+        self.assertEqual(extrusion, [2., 1., -1.5])
+        p.run("PAUSE")
+        status = p.mmu.get_status(p.clock.now())
+        self.assertTrue(status["motion_locked"])
+        self.assertFalse(status["cfs_serial_open"])
+        self.assertEqual(port.closed, 1)
+
+    def test_pc14_only_rewind_follows_stock_stages_and_never_calls_toolhead(self):
+        p, rig, backend, transport, opened = self.slot3_fixture()
+        with self.assertRaisesRegex(CfsError, "requires qualified PC14-only evidence"):
+            p.mmu._offer_slot3_trial("REWIND", backend, deadline=rig.clock.now() + 45)
+        cutoff = []
+        stop_observations = []
+        setup = RewindQualification(lambda: True, lambda: cutoff.append("arm") is None,
+                                    lambda: cutoff.append("trip"), lambda: cutoff.append("disarm"),
+                                    2., 27., 0., 105.,
+                                    confirm_drive_stopped=lambda stage: stop_observations.append(stage) is None)
+        backend = replace(backend, profile=replace(PROFILE, motor_timeout=28.), rewind=setup)
+        # A level-only cutter is sufficient for the box-only path. The fixture
+        # gives neither the cut path nor any toolhead callback to the rewind.
+        rig.mechanism.cutter = SimpleNamespace(level=False)
+        rig.mechanism.execute = lambda *_: self.fail("Box-only rewind called the toolhead")
+        rig.mechanism.motion_idle = lambda: self.fail("Operator witness should provide the stop observation")
+        respond = transport.on_frame
+
+        def replay(frame):
+            transport.delay = 0.01
+            if frame.function == Command.RETRACT:
+                self.assertEqual(cutoff, ["arm"])
+                if frame.data == b"\x04\x00":
+                    self.assertEqual(stop_observations, [None])
+                    transport.delay = 0.946
+                    rig.box.wheel_position = 5.0
+                else:
+                    self.assertEqual(frame.data, b"\x04\x01")
+                    self.assertEqual(stop_observations, [None, Retract.START])
+                    transport.delay = 24.899
+                    rig.clock.schedule(0.3, lambda: rig.mechanism.filament.observe(False))
+                    rig.box.wheel_position = 100.0
+            return respond(frame)
+
+        transport.on_frame = replay
+        token = p.mmu._offer_slot3_trial("REWIND", backend, deadline=rig.clock.now() + 45)
+        run = f"CFS_SUPERVISED_TRIAL OP=REWIND PERMIT={token}"
+        p.run(run)
+        with self.assertRaisesRegex(gcode.CommandError, "No unused"):
+            p.run(run)
+        self.assertEqual(opened, [True])
+        self.assertEqual(transport.closed, 1)
+        self.assertEqual(cutoff, ["arm", "disarm"])
+        self.assertEqual(stop_observations, [None, Retract.START, Retract.FINISH])
+        reads = {0xa2, 0x14, Command.FILAMENT_SENSORS, Command.MEASURING_WHEEL}
+        self.assertEqual([(frame.function, frame.data) for frame in transport.sent if frame.function not in reads],
+                         [(Command.BOX_MODE, b"\x00\x01"), (Command.RETRACT, b"\x04\x00"),
+                          (Command.RETRACT, b"\x04\x01")])
+        self.assertFalse(rig.mechanism.filament.level)
+        self.assertEqual(rig.box.connected_mask, 0)
+        state = p.mmu.get_status(0)
+        self.assertEqual((state["cfs_slot3_trial"], state["filament"]), ("complete", "Unloaded"))
+        self.assertTrue(state["motion_locked"])
+        self.assertFalse(state["cfs_serial_open"])
+
+    def test_pc14_only_rewind_stops_on_failed_evidence(self):
+        cases = (
+            ("unproven", "clear of the extruder", [], []),
+            ("cutoff", "did not arm", ["arm"], []),
+            ("start_idle", "Independent CFS drive idle", ["arm", "trip"], [0]),
+            ("wrong_hub", "expected route", ["arm", "trip"], [0]),
+            ("forward", "qualified travel envelope", ["arm", "trip"], [0]),
+            ("start_timeout", "timed out", ["arm", "trip"], [0]),
+            ("finish_timeout", "timed out", ["arm", "trip"], [0, 1]),
+            ("pc14", "PC14 rewind transition", ["arm", "trip"], [0, 1]),
+            ("stale_pc14", "PC14 rewind transition", ["arm", "trip"], [0, 1]),
+            ("end_idle", "Independent CFS drive idle", ["arm", "trip"], [0, 1]),
+            ("operator_start", "Independent CFS drive idle", ["arm", "trip"], [0]),
+            ("operator_finish", "Independent CFS drive idle", ["arm", "trip"], [0, 1]),
+            ("operator_creep", "stationary band", ["arm", "trip"], [0]),
+            ("creep", "stationary band", ["arm", "trip"], [0, 1]),
+            ("interlock", "conditions were lost", ["arm", "trip"], [0, 1]),
+            ("pause", "cancelled", ["arm", "trip"], [0, 1]),
+        )
+        for fault, message, expected_cutoff, expected_stages in cases:
+            with self.subTest(fault=fault):
+                p, rig, backend, transport, opened = self.slot3_fixture()
+                cutoff = []
+                supervision = SimpleNamespace(active=True)
+
+                def arm():
+                    cutoff.append("arm")
+                    return fault != "cutoff"
+
+                setup = RewindQualification(lambda: fault != "unproven", arm, lambda: cutoff.append("trip"),
+                                            lambda: cutoff.append("disarm"), 1., 1., 0., 105.)
+                if fault.startswith("operator_"):
+                    missing_stop = {"operator_start": Retract.START, "operator_finish": Retract.FINISH}.get(fault)
+                    setup = replace(setup, confirm_drive_stopped=lambda stage: missing_stop is None or stage is not missing_stop)
+                backend = replace(backend, rewind=setup, safe_to_continue=lambda: supervision.active)
+                rig.mechanism.execute = lambda *_: self.fail("Box-only rewind called the toolhead")
+                respond = transport.on_frame
+
+                def inject_fault(frame):
+                    response = respond(frame)
+                    if frame.function != Command.RETRACT:
+                        return response
+                    if frame.data == b"\x04\x00":
+                        rig.mechanism.motor_idle = fault != "start_idle"
+                        rig.box.connected_mask = 0x05 if fault == "wrong_hub" else 0x04
+                        rig.box.wheel_position = -1.0 if fault == "forward" else 5.0
+                        if fault == "operator_creep":
+                            rig.clock.schedule(0.2, lambda: setattr(rig.box, "wheel_position", 6.))
+                        return None if fault == "start_timeout" else response
+                    if fault == "finish_timeout":
+                        return None
+                    if fault == "interlock":
+                        rig.clock.schedule(0.1, lambda: setattr(supervision, "active", False))
+                        return None
+                    if fault != "pc14":
+                        rig.mechanism.filament.observe(False, eventtime=0 if fault == "stale_pc14" else None)
+                    rig.mechanism.motor_idle = fault != "end_idle"
+                    rig.box.wheel_position = 100.
+                    if fault == "creep":
+                        rig.clock.schedule(0.3, lambda: setattr(rig.box, "wheel_position", 101.))
+                    if fault == "pause":
+                        rig.clock.schedule(0.005, lambda: p.run("PAUSE"))
+                    return response
+
+                transport.on_frame = inject_fault
+                token = p.mmu._offer_slot3_trial("REWIND", backend, deadline=rig.clock.now() + 15)
+                run = f"CFS_SUPERVISED_TRIAL OP=REWIND PERMIT={token}"
+                with self.assertRaisesRegex(gcode.CommandError, message):
+                    p.run(run)
+                self.assertEqual(cutoff, expected_cutoff)
+                self.assertEqual(transport.closed, len(opened))
+                self.assertEqual([frame.data for frame in transport.sent if frame.function == Command.RETRACT],
+                                 [bytes((0x04, stage)) for stage in expected_stages])
+                state = p.mmu.get_status(0)
+                self.assertEqual(state["filament"], "Unknown")
+                self.assertTrue(state["motion_locked"])
+                self.assertFalse(state["cfs_serial_open"])
+
+    def test_slot3_recovery_unloads_once_without_enabling_the_normal_dispatcher(self):
+        p, rig, backend, transport, opened = self.slot3_fixture()
+        with self.assertRaisesRegex(gcode.CommandError, "No unused"):
+            p.run("CFS_SUPERVISED_TRIAL OP=UNLOAD PERMIT=unissued")
+        offer = p.mmu._offer_slot3_trial
+        token = offer("UNLOAD", backend, deadline=rig.clock.now() + 10)
+        run = f"CFS_SUPERVISED_TRIAL OP=UNLOAD PERMIT={token}"
+        with self.assertRaisesRegex(gcode.CommandError, "does not match"):
+            p.run(f"CFS_SUPERVISED_TRIAL OP=CYCLE PERMIT={token}")
+        self.assertFalse(opened)
+
+        def during_retract():
+            for command in ("MMU_LOAD TOOL=2", "MMU_UNLOAD", "T2", "RESUME"):
+                with self.assertRaisesRegex(gcode.CommandError, "motion locked"):
+                    p.run(command)
+            for command in (run, "CFS_READ MODE=PINNED"):
+                with self.assertRaisesRegex(gcode.CommandError, "owns"):
+                    p.run(command)
+
+        respond = transport.on_frame
+
+        def check_during_retract(frame):
+            if frame.function == Command.RETRACT:
+                during_retract()
+            return respond(frame)
+
+        transport.on_frame = check_during_retract
+        p.run(run)
+        with self.assertRaisesRegex(gcode.CommandError, "No unused"):
+            p.run(run)
+        with self.assertRaisesRegex(CfsError, "cannot be issued again"):
+            offer("UNLOAD", backend, deadline=rig.clock.now() + 10)
+        self.assertEqual(opened, [True])
+        self.assertEqual(transport.closed, 1)
+        self.assertFalse(any(frame.function == Command.FEED for frame in transport.sent))
+        self.assertEqual([frame.data for frame in transport.sent if frame.function == Command.RETRACT],
+                         [b"\x04\x00", b"\x04\x01"])
+        self.assertEqual(rig.box.connected_mask, 0)
+        self.assertFalse(rig.mechanism.filament.level)
+        state = p.mmu.get_status(0)
+        self.assertEqual((state["cfs_slot3_trial"], state["filament"]), ("complete", "Unloaded"))
+        self.assertTrue(state["motion_locked"])
+        self.assertFalse(state["cfs_serial_open"])
+        p.send_event("klippy:disconnect")
+        fresh, *_ = self.slot3_fixture()
+        with self.assertRaisesRegex(gcode.CommandError, "No unused"):
+            fresh.run(run)
+
+    def test_slot3_cycle_faults_consume_permit_and_preserve_normal_lock(self):
+        for fault, expected in ((None, None), ("finish", "timed out"), ("pause", "cancelled")):
+            with self.subTest(fault=fault):
+                p, rig, backend, transport, opened = self.slot3_fixture(occupied=False)
+                if fault == "finish":
+                    rig.faults.omitted_replies.add((Command.RETRACT, b"\x04\x01"))
+                if fault == "pause":
+                    respond = transport.on_frame
+
+                    def pause_after_start(frame):
+                        if frame.function == Command.RETRACT:
+                            rig.clock.schedule(0.001, lambda: p.run("PAUSE"))
+                        return respond(frame)
+
+                    transport.on_frame = pause_after_start
+                token = p.mmu._offer_slot3_trial("CYCLE", backend, deadline=rig.clock.now() + 10)
+                run = f"CFS_SUPERVISED_TRIAL OP=CYCLE PERMIT={token}"
+                if expected is None:
+                    p.run(run)
+                else:
+                    with self.assertRaisesRegex(gcode.CommandError, expected):
+                        p.run(run)
+                with self.assertRaisesRegex(gcode.CommandError, "No unused"):
+                    p.run(run)
+                self.assertEqual(opened, [True])
+                self.assertEqual(transport.closed, 1)
+                motion_frames = [f for f in transport.sent if f.function in (Command.FEED, Command.RETRACT)]
+                self.assertTrue(all(f.data[0] == 0x04 for f in motion_frames))
+                self.assertEqual([f.data[1] for f in motion_frames if f.function == Command.FEED], [0, 4, 5, 5, 5, 6])
+                self.assertEqual([f.data[1] for f in motion_frames if f.function == Command.RETRACT],
+                                 [0] if fault == "pause" else [0, 1])
+                if expected is not None:
+                    self.assertEqual(transport.sent[-1].function, Command.RETRACT)
+                state = p.mmu.get_status(0)
+                self.assertEqual(state["filament"], "Unloaded" if expected is None else "Unknown")
+                self.assertTrue(state["motion_locked"])
+                self.assertFalse(state["cfs_serial_open"])
+
+    def test_slot3_recovery_withholds_motion_on_unverified_start(self):
+        for fault, expected in (("expired", "expired"), ("wrong_hub", "slot 3 only"),
+                                ("unproven", "independent confirmation"), ("uid", "ID mismatch"),
+                                ("cutter", "edge recorder"), ("cold", "conditions were lost")):
+            with self.subTest(fault=fault):
+                p, rig, backend, transport, opened = self.slot3_fixture()
+                now = rig.clock.now()
+                if fault == "wrong_hub":
+                    rig.box.connected_mask = 0x0c
+                elif fault == "unproven":
+                    backend = replace(backend, loaded_path_verified=lambda: False)
+                elif fault == "uid":
+                    rig.box.uid = b"unexpected"
+                elif fault == "cutter":
+                    rig.mechanism.cutter = SimpleNamespace(level=False)
+                elif fault == "cold":
+                    backend = replace(backend, safe_to_continue=lambda: False)
+                token = p.mmu._offer_slot3_trial("UNLOAD", backend, deadline=now + 10)
+                if fault == "expired":
+                    rig.clock.sleep(10)
+                with self.assertRaisesRegex(gcode.CommandError, expected):
+                    p.run(f"CFS_SUPERVISED_TRIAL OP=UNLOAD PERMIT={token}")
+                self.assertFalse(any(f.function in (Command.FEED, Command.RETRACT, Command.BOX_MODE)
+                                     for f in transport.sent))
+                self.assertEqual(transport.closed, len(opened))
+                self.assertEqual(p.mmu.get_status(0)["filament"], "Unknown")
+                self.assertTrue(p.mmu.get_status(0)["motion_locked"])
+
+    def test_locked_klippy_backend_binds_sensors_and_keeps_serial_closed_until_read(self):
+        options = ("hardware_backend: klippy\nk1_purge_bucket: True\nsafe_z: 40\n"
+                   "toolhead_runout_pin: !ToolHead:PC14\ncutter_pin: ToolHead:PC13\n")
+        with self.assertRaisesRegex(configfile.error, "requires pinned identity"):
+            FixturePrinter(unit_options=options)
+        p = FixturePrinter(pinned=True, unit_options=options)
+        p.ready()
+        status = p.mmu.get_status(0)
+        self.assertIsInstance(p.mmu.cfs, KlippyHardwareBackend)
+        self.assertEqual(status["cfs_hardware_backend"], "klippy")
+        self.assertTrue(status["motion_locked"])
+        self.assertFalse(status["cfs_serial_open"])
+        self.assertEqual(p.endpoint.opened, 0)
+        self.assertIsNone(p.mmu.hardware.toolhead_adapter.filament.level)
+        p.buttons[("!ToolHead:PC14",)](2., False)
+        self.assertFalse(p.mmu.hardware.toolhead_adapter.filament.level)
+        with self.assertRaisesRegex(CfsError, "motion locked"):
+            p.mmu.hardware.toolhead_adapter.execute(Action.PARK, None, None)
+        for command in ("MMU_LOAD TOOL=0", "MMU_UNLOAD", "MMU_RECOVER LOADED=0", "T0"):
+            with self.subTest(command=command), self.assertRaisesRegex(gcode.CommandError, "motion locked"):
+                p.run(command)
+        p.run("CFS_READ MODE=PINNED")
+        self.assertEqual(p.endpoint.writes, list(TX))
+        self.assertEqual(p.endpoint.closed, 1)
+        self.assertTrue(p.mmu.get_status(0)["motion_locked"])
+        p.run("RESTART")
+        self.assertIsNone(p.mmu.hardware.toolhead_adapter.filament.level)
+        self.assertEqual(p.mmu.cfs.state, "stopped")
+
+    def test_locked_backend_reuses_johnnys_existing_sensor_owners(self):
+        options = ("hardware_backend: klippy\nk1_purge_bucket: True\nsafe_z: 40\nsafe_y: 285\n"
+                   "toolhead_runout_pin: !ToolHead:PC14\ncutter_pin: ToolHead:PC13\n"
+                   "toolhead_sensor: toolhead_sensor\ncutter_button: Cutter\n"
+                   "cut_start_position: 39, 290\ncut_position: 39, 302\npurge_position: 188, 303.5\n")
+        owners = ("\n[filament_switch_sensor toolhead_sensor]\nswitch_pin: !ToolHead:PC14\n"
+                  "[gcode_button Cutter]\npin: ToolHead:PC13\n")
+        with self.assertRaisesRegex(configfile.error, "same cutter_pin"):
+            FixturePrinter(pinned=True, unit_options=options, extra_config=owners.replace("PC13", "PC15"))
+        p = FixturePrinter(pinned=True, unit_options=options, extra_config=owners)
+        p.objects["filament_switch_sensor toolhead_sensor"] = SimpleNamespace(
+            runout_helper=SimpleNamespace(sensor_enabled=True, min_event_systime=0),
+            get_status=lambda _time: {"filament_detected": False},
+        )
+        p.objects["gcode_button Cutter"] = SimpleNamespace(get_status=lambda _time: {"state": "RELEASED"})
+        p.ready()
+        self.assertEqual(p.buttons, {})
+        unit = p.machine.units[0]
+        self.assertEqual(p.mmu.get_status(0)["cfs_sensor_levels"],
+                         {"toolhead_runout_pin": False, "cutter_pin": False})
+        self.assertNotIn("sensor_levels", p.machine.get_status(0)["unit_0"])
+        self.assertEqual((unit.toolhead.safe_y, unit.toolhead.safe_z), (285., 40.))
+        self.assertEqual(p.endpoint.opened, 0)
+
+    def test_hardware_actions_use_native_toolhead_coordinates_and_fail_closed(self):
+        p = FixturePrinter(unit_options="""toolhead_runout_pin: !ToolHead:PC14
+cutter_pin: ToolHead:PC13
+k1_purge_bucket: True
+safe_y: 285
+cut_start_position: 39, 290
+cut_position: 39, 302
+purge_position: 188, 303.5
+""")
+        unit = p.machine.units[0]
+        calls, position = [], [100., 75., 4., 11.]
+        status = {"homed_axes": "xyz", "axis_minimum": (-2, -2, -10), "axis_maximum": (306.5, 306, 300)}
+        heater = SimpleNamespace(can_extrude=True)
+        allowed = True
+
+        def move(coords, speed):
+            for axis, value in enumerate(coords):
+                if value is not None:
+                    position[axis] = value
+            calls.append(tuple(position))
+            if coords[0] is not None:
+                self.assertGreaterEqual(position[2], 40.)
+                p.buttons[("ToolHead:PC13",)](p.clock.now(), position[:2] == [39., 302.])
+
+        extruder = SimpleNamespace(get_heater=lambda: heater)
+        toolhead = SimpleNamespace(get_status=lambda _time: status, get_position=lambda: position,
+                                   manual_move=move, wait_moves=lambda: None, get_extruder=lambda: extruder)
+        adapter = KlippyToolhead(toolhead, p.clock, unit.toolhead, unit.inputs, permit_motion=lambda: allowed,
+                                 xy_speed=100., z_speed=10., purge=Extrusion(6., 2.))
+        p.buttons[("ToolHead:PC13",)](p.clock.now(), False)
+        heater.can_extrude = False
+        with self.assertRaisesRegex(CfsError, "minimum extrusion"):
+            adapter.execute(Action.PURGE, None, None)
+        self.assertEqual(calls, [])
+        heater.can_extrude = True
+        adapter.execute(Action.PARK, None, None)
+        adapter.execute(Action.CUT_ADVANCE, None, None)
+        self.assertTrue(adapter.cutter.level)
+        adapter.execute(Action.CUT_WITHDRAW, None, None)
+        self.assertFalse(adapter.cutter.level)
+        adapter.execute(Action.PURGE, None, None)
+        adapter.execute(Action.RESTORE, None, None)
+        self.assertEqual(calls, [(100., 75., 40., 11.), (39., 75., 40., 11.), (39., 290., 40., 11.),
+                                 (39., 302., 40., 11.), (39., 290., 40., 11.), (39., 285., 40., 11.),
+                                 (188., 285., 40., 11.), (188., 303.5, 40., 11.), (188., 303.5, 40., 17.),
+                                 (188., 285., 40., 17.), (100., 285., 40., 17.), (100., 75., 40., 17.),
+                                 (100., 75., 4., 17.)])
+        allowed = False
+        with self.assertRaisesRegex(CfsError, "motion locked"):
+            adapter.execute(Action.RELEASE, Extrusion(-1., 1.), None)
+        self.assertEqual(len(calls), 13)
+
+    def test_installed_controller_routes_translation_through_real_gcode(self):
+        p = FixturePrinter(pinned=True)
+        p.ready()
+        rig = Rig()
+        motion = p.mmu._attach_motion(rig.unit.driver, rig.mechanism, CALIBRATION)
+        rig.mechanism.unit = motion
+        motion.reconnect(SimTransport(rig.clock, rig.box.handle))
+        with self.assertRaisesRegex(gcode.CommandError, "locked or busy"):
+            p.run("T0")
+        with self.assertRaisesRegex(gcode.CommandError, "motion backend owns"):
+            p.run("CFS_READ MODE=PINNED")
+        p.run("MMU_RECOVER LOADED=0")
+        p.run("MMU_LOAD TOOL=0 SKIP_PURGE=1 RESTORE=0")
+        status = p.mmu.get_status(0)
+        self.assertEqual((status["tool"], status["gate"], status["filament"]), (0, 2, "Loaded"))
+        self.assertFalse(any(action[0] == "move" and action[1] == Action.PURGE for action in rig.log))
+        with self.assertRaisesRegex(gcode.CommandError, "different gate"):
+            p.run("MMU_LOAD TOOL=1")
+        p.run("MMU_UNLOAD RESTORE=0")
+        self.assertEqual(p.mmu.get_status(0)["filament"], "Unloaded")
+        p.run("MMU_LOAD SKIP_PURGE=1")
+        p.run("T1")
+        self.assertEqual(p.mmu.get_status(0)["gate"], 0)
+        rig.faults.cutter_trigger = "missing"
+        with self.assertRaisesRegex(gcode.CommandError, "full-depth"):
+            p.run("MMU_UNLOAD")
+        self.assertEqual((p.mmu.get_status(0)["filament"], p.mmu.psm.print_state), ("Unknown", "pause_locked"))
+        self.assertTrue(p.mmu.get_status(0)["motion_locked"])
+        self.assertTrue(p.pause.is_paused)
+        self.assertEqual(p.endpoint.opened, 0)
+
+    def test_johnny_slot3_load_unload_rehearsal(self):
+        for finish_replies in (True, False):
+            with self.subTest(finish_replies=finish_replies):
+                p = FixturePrinter(pinned=True, ttg_map=(0, 1, 2, 3))
+                p.ready()
+                rig = Rig()
+                motion = p.mmu._attach_motion(rig.unit.driver, rig.mechanism, CALIBRATION)
+                rig.mechanism.unit = motion
+                transport = SimTransport(rig.clock, rig.box.handle)
+                motion.reconnect(transport)
+                p.run("MMU_RECOVER LOADED=0")
+                rig.log.clear()
+
+                p.run("MMU_LOAD TOOL=2 SKIP_PURGE=1 RESTORE=1")
+                state = p.mmu.get_status(0)
+                self.assertEqual((state["tool"], state["gate"], state["filament"]), (2, 2, "Loaded"))
+                finish = (Command.RETRACT, b"\x04\x01")
+                if finish_replies:
+                    p.run("MMU_UNLOAD RESTORE=1")
+                    self.assertEqual(p.mmu.get_status(0)["filament"], "Unloaded")
+                    self.assertFalse(rig.mechanism.filament.level)
+                    self.assertEqual(rig.box.connected_mask, 0)
+                    self.assertTrue(rig.mechanism.motion_idle())
+                else:
+                    rig.faults.omitted_replies.add(finish)
+                    with self.assertRaisesRegex(gcode.CommandError, "timed out"):
+                        p.run("MMU_UNLOAD RESTORE=1")
+                    self.assertEqual(rig.log[-1], ("tx", *finish))
+                    self.assertEqual(p.mmu.get_status(0)["filament"], "Unknown")
+                    self.assertTrue(p.mmu.get_status(0)["motion_locked"])
+
+                requests = [(entry[1], entry[2]) for entry in rig.log if entry[0] == "tx"]
+                stages = [(fn, data[0], data[1]) for fn, data in requests if fn in (Command.FEED, Command.RETRACT)]
+                self.assertEqual(stages, [(Command.FEED, 0x04, stage) for stage in (0, 4, 5, 5, 5, 6)] +
+                                 [(Command.RETRACT, 0x04, 0), (Command.RETRACT, 0x04, 1)])
+                actions = [entry[1] for entry in rig.log if entry[0] == "move"]
+                self.assertEqual(actions, [Action.PARK, Action.CAPTURE_FIRST, Action.CAPTURE_SECOND, Action.RESTORE,
+                                           Action.PARK, Action.CUT_ADVANCE, Action.CUT_WITHDRAW, Action.RELEASE] +
+                                 ([Action.RESTORE] if finish_replies else []))
+
+                p.send_event("klippy:disconnect")
+                self.assertTrue(p.mmu.get_status(0)["motion_locked"])
+                self.assertEqual(p.endpoint.opened, 0)
+
+    def test_layout_uses_configured_pins_and_protects_k1_clearance(self):
+        p = FixturePrinter(unit_options="""toolhead_runout_pin: !toolhead:PC14
+cutter_pin: toolhead:PC13
+bypass_runout_pin: ^PA1
+k1_purge_bucket: True
+cut_start_position: 25, 20
+cut_position: 27, 20
+purge_position: 3, 200
+""")
+        self.assertEqual(set(p.buttons), {("!toolhead:PC14",), ("toolhead:PC13",), ("^PA1",)})
+        p.buttons[("!toolhead:PC14",)](4.0, True)
+        unit = p.machine.units[0]
+        self.assertTrue(p.mmu.get_status(0)["cfs_sensor_levels"]["toolhead_runout_pin"])
+        self.assertEqual(unit.toolhead.safe_z, 40.0)
+
+        calls = []
+        settings = {"homed_axes": "xyz", "axis_minimum": (0, 0, 0), "axis_maximum": (220, 220, 220)}
+        position = [40, 40, 5]
+        toolhead = SimpleNamespace(get_status=lambda _time: settings, get_position=lambda: position,
+                                   manual_move=lambda point, speed: calls.append((point, speed)),
+                                   wait_moves=lambda: None)
+        unit.toolhead.move_to(toolhead, 0, "purge_position", xy_speed=100, z_speed=10)
+        self.assertEqual(calls, [([None, None, 40.0], 10), ([3.0, 200.0, None], 100)])
+        calls.clear()
+        position[2] = 62
+        unit.toolhead.move_to(toolhead, 0, "cut_position", xy_speed=100, z_speed=10)
+        self.assertEqual(calls, [([27.0, 20.0, None], 100)])
+        calls.clear()
+        settings["homed_axes"] = "xy"
+        with self.assertRaisesRegex(CfsError, "Home X, Y and Z"):
+            unit.toolhead.move_to(toolhead, 0, "cut_position", xy_speed=100, z_speed=10)
+        settings["homed_axes"] = "xyz"
+        settings["axis_maximum"] = (220, 100, 220)
+        with self.assertRaisesRegex(CfsError, "axis limits"):
+            unit.toolhead.move_to(toolhead, 0, "purge_position", xy_speed=100, z_speed=10)
+        self.assertEqual(calls, [])
+        with self.assertRaisesRegex(configfile.error, "at least 40 mm"):
+            FixturePrinter(unit_options="k1_purge_bucket: True\nsafe_z: 39.9\n")
+        with self.assertRaisesRegex(configfile.error, "below safe_z"):
+            FixturePrinter(unit_options="toolhead_runout_pin: PC14\nk1_purge_bucket: True\n"
+                                        "purge_position: 3, 200, 30\n")
+
+        # Exercise the layout through the same registered load and unload commands.
+        rig = Rig()
+        position[:] = [40, 40, 5]
+        settings["axis_maximum"] = (220, 220, 220)
+
+        def move(point, speed):
+            for axis, value in enumerate(point):
+                if value is not None:
+                    position[axis] = value
+            calls.append(tuple(position))
+            if point[0] is not None:
+                self.assertGreaterEqual(position[2], 40.0)
+                rig.mechanism.cutter.observe(tuple(position[:2]) == (27.0, 20.0))
+
+        toolhead.manual_move = move
+        p.objects["toolhead"] = toolhead
+        p.ready()
+        motion = p.mmu._attach_motion(rig.unit.driver, rig.mechanism, CALIBRATION,
+                                      xy_speed=100, z_speed=10)
+        rig.mechanism.unit = motion
+        motion.reconnect(SimTransport(rig.clock, rig.box.handle))
+        p.run("MMU_RECOVER LOADED=0")
+        p.run("MMU_LOAD TOOL=0 RESTORE=0")
+        self.assertEqual(calls, [(40, 40, 40.0), (3.0, 200.0, 40.0)])
+        p.run("MMU_UNLOAD RESTORE=0")
+        self.assertEqual(calls[-3:], [(25.0, 20.0, 40.0), (27.0, 20.0, 40.0), (25.0, 20.0, 40.0)])
+        self.assertEqual(p.mmu.get_status(0)["filament"], "Unloaded")
+
+    def test_native_boundaries_startup_pause_recovery_and_restart(self):
+        p = FixturePrinter()
+        p.ready()
+        self.assertEqual(p.mmu.get_status(0)["ttg_map"], [2, 0, 3, 1])
+        self.assertEqual(p.machine.get_status(0)["unit_0"]["vendor"], "Creality CFS")
+        self.assertFalse(hasattr(p.machine.units[0], "drive"))
+        self.assertFalse(hasattr(p.machine.units[0], "selector"))
+        self.assertEqual(p.mmu.get_status(0)["filament"], "Unknown")
+        self.assertFalse(p.mmu.get_status(0)["cfs_serial_open"])
+        self.assertEqual(p.endpoint.opened, 0)
+        for command in ("MMU_CHANGE_TOOL TOOL=0", "MMU_CHANGE_TOOL GATE=0", "T1", "MMU_LOAD",
+                        "MMU_UNLOAD", "MMU_RECOVER", "MMU_SYNC_GEAR_MOTOR", "MMU_CALIBRATE_GATE",
+                        "MMU_PRELOAD", "MMU_PRINT_START", "RESUME", "M24", "CLEAR_PAUSE",
+                        "SDCARD_PRINT_FILE FILENAME=sample.gcode"):
+            with self.subTest(command=command), self.assertRaisesRegex(gcode.CommandError, "motion locked"):
+                p.run(command)
+        p.vsd.current_file = "printing"
+        with self.assertRaisesRegex(gcode.CommandError, "Cancel the virtual SD job"):
+            p.run("CFS_READ MODE=DISCOVER")
+        p.webhooks.endpoints["pause_resume/pause"](None)
+        self.assertEqual(p.vsd.calls, ["pause"])
+        self.assertTrue(p.pause.is_paused)
+        self.assertEqual(p.mmu.get_status(0)["print_state"], "pause_locked")
+        with self.assertRaisesRegex(gcode.CommandError, "motion locked"):
+            p.webhooks.endpoints["pause_resume/resume"](None)
+        p.webhooks.endpoints["pause_resume/cancel"](None)
+        self.assertEqual(p.vsd.calls, ["pause", "cancel"])
+        self.assertEqual(p.mmu.get_status(0)["print_state"], "cancelled")
+        self.assertEqual(p.endpoint.opened, 0)
+        p.run("MMU_STATUS")
+        p.run("CFS_READ MODE=DISCOVER")
+        self.assertIn("identity=discovered", p.output[-1])
+        self.assertIn("connection_mask=0x05; serial closed; motion locked", p.output[-1])
+        self.assertEqual(p.endpoint.writes, list(TX))
+        p.run("RESTART")
+        self.assertEqual((p.exit_requested, p.mmu.cfs.state), ("restart", "stopped"))
+        with self.assertRaisesRegex(gcode.CommandError, "already attempted or shut down"):
+            p.run("CFS_READ MODE=DISCOVER")
+        p.send_event("klippy:shutdown")
+        p.send_event("klippy:disconnect")
+        self.assertEqual(p.endpoint.closed, 1)
+
+        restarted = FixturePrinter(pinned=True)
+        restarted.ready()
+        status = restarted.mmu.get_status(0)
+        self.assertEqual((status["filament"], status["cfs_read_state"]), ("Unknown", "unread"))
+        self.assertTrue(status["motion_locked"])
+        with self.assertRaisesRegex(gcode.CommandError, "requires MODE=PINNED"):
+            restarted.run("CFS_READ MODE=DISCOVER")
+        self.assertEqual(restarted.endpoint.opened, 0)
+        restarted.run("CFS_READ MODE=PINNED")
+        self.assertIn("identity=matched", restarted.output[-1])
+        with self.assertRaisesRegex(gcode.CommandError, "motion locked"):
+            restarted.run("MMU_RECOVER")
+        self.assertEqual(restarted.endpoint.writes, list(TX))
+
+    def test_failed_read_state_only_then_restart_is_closed_and_locked(self):
+        p = FixturePrinter()
+        p.ready()
+        p.endpoint.replies = (REPLIES[0] * 2,)
+        # Deliver the duplicate together, including its extra bytes.
+        with self.assertRaisesRegex(gcode.CommandError, "extra bytes"):
+            p.run("CFS_READ MODE=DISCOVER")
+        for command in ("MMU_RECOVER", "RESUME", "MMU_UNLOAD", "T0"):
+            with self.assertRaisesRegex(gcode.CommandError, "motion locked"):
+                p.run(command)
+        with self.assertRaisesRegex(gcode.CommandError, "already attempted"):
+            p.run("CFS_READ MODE=DISCOVER")
+        state = p.mmu.get_status(0)
+        self.assertEqual((state["cfs_read_state"], state["print_state"]), ("failed", "pause_locked"))
+        self.assertIn("extra bytes", state["reason_for_pause"])
+        self.assertEqual((p.endpoint.writes, p.endpoint.closed), ([TX[0]], 1))
+        p.send_event("klippy:disconnect")
+        restarted = FixturePrinter()
+        restarted.ready()
+        self.assertEqual(restarted.endpoint.opened, 0)
+        self.assertEqual(restarted.mmu.get_status(0)["filament"], "Unknown")
+        self.assertTrue(restarted.mmu.get_status(0)["motion_locked"])
+
+    def test_conflicting_configs_rejected(self):
+        for name in ("AFC", "AFC_CFS wired", "creality_cfs", "gcode_macro PAUSE", "gcode_macro T0"):
+            with self.subTest(name=name), self.assertRaisesRegex(configfile.error, "Disable"):
+                FixturePrinter(extra_config=f"\n[{name}]\n")
+
+    @unittest.skipUnless(os.environ.get("CFS_KALICO_DICTIONARY"), "Set CFS_KALICO_DICTIONARY for full Klippy startup")
+    def test_full_klippy_starts_with_dummy_mcu_and_no_cfs_device(self):
+        header = """[mcu]
+serial: /dev/null
+
+[printer]
+kinematics: none
+max_velocity: 100
+max_accel: 300
+
+[pause_resume]
+"""
+        example = EXAMPLE.read_text(encoding="utf-8").replace(
+            "REPLACE_WITH_CONFIRMED_LINUX_DEVICE_PATH", "/dev/nonexistent-cfs-offline-fixture"
+        )
+        with TemporaryDirectory(prefix="cfs-full-klippy-") as temporary:
+            root = Path(temporary)
+            config, commands = root / "printer.cfg", root / "commands.gcode"
+            config.write_text(header + example, encoding="utf-8")
+            commands.write_text("MMU_STATUS\nPAUSE\nMMU_STATUS\n", encoding="utf-8")
+            result = subprocess.run([
+                sys.executable, "-m", "klippy", str(config),
+                "-d", os.environ["CFS_KALICO_DICTIONARY"],
+                "-i", str(commands), "-o", str(root / "mcu-output.bin"),
+            ], capture_output=True, text=True, timeout=20)
+            log = result.stderr + result.stdout
+            self.assertEqual(result.returncode, 0, log)
+            self.assertIn("link=unread; print_state=ready", log)
+            self.assertIn("link=unread; print_state=pause_locked", log)
+            self.assertNotIn("Shutdown", log)
+
+    def test_linux_pyserial_and_real_reactor_against_pty(self):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, slave)
+        self.addCleanup(os.close, master)
+        result = []
+        wire = bytearray()
+        errors = []
+
+        def box():
+            try:
+                for request, reply in zip(TX, REPLIES):
+                    incoming = bytearray()
+                    while len(incoming) < len(request):
+                        ready, _, _ = select.select([master], [], [], 3.0)
+                        if not ready:
+                            raise AssertionError("Read-only handshake stopped before expected request")
+                        incoming.extend(os.read(master, 64))
+                    wire.extend(incoming)
+                    if incoming != request:
+                        raise AssertionError(f"Unexpected bytes {incoming.hex()}")
+                    active = termios.tcgetattr(slave)
+                    assert active[4:6] == [termios.B230400, termios.B230400]
+                    os.write(master, reply[:2])
+                    time.sleep(0.015)
+                    os.write(master, reply[2:])
+            except Exception as error:
+                errors.append(error)
+
+        loop = reactor.Reactor()
+        self.addCleanup(loop.finalize)
+        client = ReadFirstCfs(None, ReactorClock(loop), os.ttyname(slave))
+
+        def exercise(eventtime):
+            try:
+                result.append(client.run("DISCOVER"))
+            except Exception as error:
+                errors.append(error)
+            finally:
+                loop.end()
+
+        worker = Thread(target=box, daemon=True)
+        worker.start()
+        loop.register_callback(exercise)
+        loop.run()
+        worker.join(timeout=4)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(wire, b"".join(TX))
+        self.assertFalse(select.select([master], [], [], 0)[0], "Extra request after final reply")
+        self.assertEqual(result[0].connection_mask, 5)
+        self.assertIsNone(client.transport)
+
+
+if __name__ == "__main__":
+    unittest.main()

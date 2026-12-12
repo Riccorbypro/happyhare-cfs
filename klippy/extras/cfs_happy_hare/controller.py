@@ -1,0 +1,378 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Happy Hare controller and unit configuration for the read-first milestone."""
+
+from dataclasses import replace
+import json
+import logging
+from math import isfinite
+import re
+
+from ..mmu.commands import COMMAND_REGISTRY
+from ..mmu.mmu_constants import FILAMENT_POS_LOADED, FILAMENT_POS_UNKNOWN, FILAMENT_POS_UNLOADED, TOOL_GATE_UNKNOWN
+from ..mmu.mmu_gate_maps import MmuGateMaps
+from ..mmu.mmu_print_state_machine import MmuPrintStateMachine
+from .happy_hare import ExternalFilamentCommands, ExternalToolChange, FILAMENT_COMMANDS
+from .klippy_backend import KlippyHardwareBackend
+from .protocol import CfsError
+from .read_first import MOTION_LOCKED, ReactorClock, ReadFirstCfs, valid_uid, valid_version
+from .rewind_check import check_rewind_start
+from .rewind_operator import AttendedSupervisor, RewindOperator
+from .slot3_trial import OPERATIONS, Slot3Trial
+from .toolhead_config import ToolheadConfig
+from .unit import ExternalCfsUnit, Path, Selection
+
+
+OVERRIDES = ("PAUSE", "RESUME", "CLEAR_PAUSE", "CANCEL_PRINT", "M24", "SDCARD_PRINT_FILE")
+READ_COMMANDS = ("CFS_READ", "MMU_STATUS", "MMU_CHANGE_TOOL", "T0", "T1", "T2", "T3")
+SLOT3_COMMAND = "CFS_SUPERVISED_TRIAL"
+REWIND_CHECK = "CFS_REWIND_CHECK"
+LOCKED_COMMANDS = (
+    {cls.CMD for cls in COMMAND_REGISTRY.values() if getattr(cls, "CMD", None)}
+    | {"__MMU_BOOTUP"}
+) - set(READ_COMMANDS) - set(OVERRIDES) - set(FILAMENT_COMMANDS)
+
+
+def _read_hex(config, option, validate, required):
+    value = config.get(option, None)
+    if not required and value is None:
+        return None
+    if not value or not re.fullmatch(r"(?:[a-fA-F0-9]{2})+", value) or not validate(bytes.fromhex(value)):
+        raise config.error(f"Invalid {option} for this CFS identity mode")
+    return bytes.fromhex(value)
+
+
+class CfsReadOnlyUnit:
+    def __init__(self, config):
+        self.name = config.get_name().split()[-1]
+        self.vendor = config.get("vendor")
+        self.show_bypass = False
+        self.num_gates = config.getint("num_gates", minval=4, maxval=4)
+        self.path = config.get("serial").strip()
+        if not self.path.startswith("/dev/") or len(self.path) <= 5:
+            raise config.error("CFS serial must be the confirmed absolute Linux device path under /dev/")
+        config.getint("address", 1, minval=1, maxval=1)
+        pinned = config.getchoice("identity_mode", {"discover": False, "pinned": True})
+        uid = _read_hex(config, "expected_uid_hex", valid_uid, pinned)
+        version = _read_hex(config, "expected_version_serial_hex", valid_version, pinned)
+        if not pinned and (uid is not None or version is not None):
+            raise config.error("Set identity_mode: pinned when supplying CFS identity bytes")
+        self.expected_identity = (uid, version) if pinned else None
+        self.hardware_backend = config.getchoice("hardware_backend", ["read_only", "klippy"], "read_only")
+        self.toolhead = ToolheadConfig.read(config)
+        if self.hardware_backend == "klippy" and (not pinned or self.toolhead.safe_z is None):
+            raise config.error("The locked Klippy CFS backend requires pinned identity and safe_z")
+        self.legacy_inputs = {}
+        # Keep established Klippy pin owners, including existing status monitors.
+        sections = {section.get_name().casefold(): section for section in config.get_prefix_sections("")}
+        for option, role, prefix, pin_key in (
+            ("toolhead_sensor", "toolhead_runout_pin", "filament_switch_sensor", "switch_pin"),
+            ("cutter_button", "cutter_pin", "gcode_button", "pin"),
+        ):
+            name = config.get(option, None)
+            if name is None:
+                continue
+            if self.hardware_backend != "klippy":
+                raise config.error(f"{option} requires hardware_backend: klippy")
+            section = sections.get(f"{prefix} {name.strip()}".casefold())
+            expected = getattr(self.toolhead, role)
+            if section is None or expected is None or section.get(pin_key, None) != expected:
+                raise config.error(f"{option} must reference an existing [{prefix} ...] with the same {role}")
+            self.legacy_inputs[role] = section.get_name()
+        self.inputs = self.toolhead.register_inputs(config, reused=self.legacy_inputs)
+
+    def get_status(self, eventtime):
+        return {"name": self.name, "vendor": self.vendor, "num_gates": self.num_gates,
+                "first_gate": 0, "show_bypass": False, "read_only": True, "hardware_backend": self.hardware_backend,
+                "safe_z": self.toolhead.safe_z, "safe_y": self.toolhead.safe_y,
+                "cut_position": self.toolhead.cut_position,
+                "purge_position": self.toolhead.purge_position}
+
+
+class CfsReadOnlyController:
+    def __init__(self, config, machine, unit):
+        self.config = config
+        if not config.has_section("pause_resume"):
+            raise config.error("Read-only CFS requires [pause_resume]")
+        protected = LOCKED_COMMANDS.union(OVERRIDES, READ_COMMANDS, FILAMENT_COMMANDS, (SLOT3_COMMAND, REWIND_CHECK))
+        for section in config.get_prefix_sections(""):
+            name = section.get_name().upper()
+            if name == "AFC" or name.startswith(("AFC_", "AFC ", "CREALITY_CFS", "CFS_KLIPPER")):
+                raise config.error(f"Disable [{section.get_name()}] before enabling Happy Hare CFS")
+            if name.startswith("GCODE_MACRO ") and name.split()[1] in protected:
+                raise config.error(f"Disable [{section.get_name()}] for read-only CFS")
+            if name.startswith("DELAYED_GCODE _MMU"):
+                raise config.error(f"Disable [{section.get_name()}] for read-only CFS")
+
+        self.printer = config.get_printer()
+        self.reactor = self.printer.get_reactor()
+        self.gcode = self.printer.lookup_object("gcode")
+        self.pause_resume = None
+        self.mmu_machine = machine
+        self.toolhead_config = unit.toolhead
+        self.cfs_inputs = unit.inputs
+        self.p = machine.params
+        self.num_gates = machine.num_gates
+        self.is_enabled = True
+        self.psm = MmuPrintStateMachine(self)
+        self.gate_maps = MmuGateMaps(self)
+        self._selection = Selection(Path.UNKNOWN)
+        self._motion = None
+        self._filament_commands = None
+        if any(not 0 <= gate < self.num_gates for gate in self.ttg_map):
+            raise config.error("Happy Hare default_ttg_map must contain only CFS gates 0 through 3")
+        clock = ReactorClock(self.reactor)
+        self.hardware = KlippyHardwareBackend(self, clock, unit) if unit.hardware_backend == "klippy" else None
+        self.cfs = self.hardware if self.hardware is not None else ReadFirstCfs(self, clock, unit.path, unit.expected_identity)
+        self._slot3_trial = Slot3Trial(self, unit.expected_identity) if self.hardware is not None else None
+        self._rewind_operator = RewindOperator(clock) if self.hardware is not None else None
+        self._attended = AttendedSupervisor(self) if self.hardware is not None else None
+        self.external_cfs_toolchange = ExternalToolChange(self.cfs)
+        COMMAND_REGISTRY["MmuChangeToolCommand"](self)
+        for tool in range(self.num_gates):
+            self.gcode.register_command(f"T{tool}", self.change_tool)
+        for name in FILAMENT_COMMANDS:
+            self.gcode.register_command(name, self.translate_filament, desc="External Happy Hare CFS operation")
+        for name in sorted(LOCKED_COMMANDS):
+            self.gcode.register_command(name, self.reject_motion, desc=MOTION_LOCKED)
+        self.gcode.register_command("MMU_STATUS", self.report_status, desc="Report Happy Hare CFS state")
+        self.gcode.register_command("CFS_READ", self.read, desc="One-shot address-1 CFS identity and status read")
+        if self._slot3_trial is not None:
+            self.gcode.register_command(SLOT3_COMMAND, self.run_slot3_trial, desc="Consume a supervised slot 3 permit")
+            self.gcode.register_command(REWIND_CHECK, self.check_rewind, desc="Read the slot 3 rewind starting conditions")
+            self._rewind_operator.register(self.printer.lookup_object("webhooks"))
+            self.printer.lookup_object("webhooks").register_endpoint("cfs_rewind/attend", self._attended.prepare)
+            self.printer.lookup_object("webhooks").register_endpoint("cfs_rewind/verify", self._attended.verify)
+        self.printer.register_event_handler("klippy:connect", self.handle_connect)
+        self.printer.register_event_handler("klippy:disconnect", self.stop)
+        self.printer.register_event_handler("klippy:shutdown", self.stop)
+        self.printer.register_event_handler("gcode:request_restart", self.stop)
+
+    @property
+    def ttg_map(self):
+        return self.gate_maps.ttg_map
+
+    @property
+    def selection(self):
+        return self._selection
+
+    def _attach_motion(self, driver, mechanism, calibration, *, xy_speed=None, z_speed=None):
+        """Bind an independently supplied motion backend. No config or G-code enables it."""
+        if self.hardware is not None:
+            raise CfsError(MOTION_LOCKED)
+        if self._motion is not None or self.cfs.state != "unread" or self.cfs.transport is not None:
+            raise CfsError("CFS motion backend requires a fresh controller with exclusive bus ownership")
+        execute = None
+        layout = self.toolhead_config
+        if layout.cut_position is not None or layout.purge_position is not None:
+            execute = layout.bind_actions(self.printer.lookup_object("toolhead"), driver.session.clock.now,
+                                          mechanism.execute, xy_speed=xy_speed, z_speed=z_speed)
+        unit = ExternalCfsUnit(driver, mechanism, self, calibration, execute_action=execute)
+        self._bind_motion(unit)
+        return unit
+
+    def _bind_motion(self, unit):
+        self._motion = unit
+        self._filament_commands = ExternalFilamentCommands(self._motion)
+        self.external_cfs_toolchange = ExternalToolChange(self._motion)
+
+    def _connect_hardware_motion(self, profile, calibration, evidence, *, xy_speed, z_speed, purge):
+        """Host-only operating handoff. It never runs during config loading or restart."""
+        self._require_slot3_host_idle()
+        if self._slot3_trial.state != "unavailable":
+            raise CfsError("Normal CFS motion needs a fresh controller without a supervised permit")
+        unit = self.hardware.motion_unit(profile, calibration, evidence, xy_speed=xy_speed,
+                                         z_speed=z_speed, purge=purge)
+        self._bind_motion(unit)
+        try:
+            self.hardware.reconcile_motion(unit, evidence)
+        except BaseException as error:
+            self.pause_unknown(str(error))
+            raise
+        return unit
+
+    def commit(self, selection):
+        self._selection = selection
+
+    def change_tool(self, gcmd):
+        self.external_cfs_toolchange.run(gcmd)
+
+    def translate_filament(self, gcmd):
+        if self._filament_commands is None:
+            self.reject_motion(gcmd)
+        self._filament_commands.run(gcmd)
+
+    def stop(self, *args):
+        self._cancel_slot3_trial()
+        self.cfs.stop(*args)
+        if self._motion is not None:
+            self._motion.disconnect()
+
+    def log_to_file(self, message):
+        logging.info("Happy Hare CFS: %s", message)
+
+    def log_always(self, message, color=False):
+        self.gcode.respond_info(message)
+
+    def handle_connect(self):
+        self.pause_resume = self.printer.lookup_object("pause_resume")
+        if self.hardware is not None:
+            self.hardware.connect_toolhead(self.printer)
+        # Replace the pinned native boundaries before Ready. No saved handler
+        # for RESUME or a user macro is reachable from this controller.
+        for name, handler in zip(OVERRIDES, (
+            self.pause, self.reject_motion, self.reject_motion,
+            self.cancel, self.reject_motion, self.reject_motion,
+        )):
+            self.gcode.register_command(name, None)
+            self.gcode.register_command(name, handler, desc=MOTION_LOCKED)
+
+    def pause_unknown(self, reason):
+        self._selection = Selection(Path.UNKNOWN)
+        self.psm.set_read_only_print_state("pause_locked", reason)
+        if self.hardware is not None and self._motion is not None:
+            self._motion.driver.session.disconnect()
+            try:
+                self.hardware.close_motion()
+            except OSError:
+                logging.exception("CFS motion adapter failed to close")
+        if self.pause_resume is not None:
+            self.pause_resume.send_pause_command()
+            self.pause_resume.is_paused = True
+
+    def pause(self, gcmd):
+        self._cancel_slot3_trial()
+        if self._motion is None:
+            self.pause_unknown(MOTION_LOCKED)
+        else:
+            self._motion.disconnect()
+        gcmd.respond_info(MOTION_LOCKED)
+
+    def cancel(self, gcmd):
+        self._cancel_slot3_trial()
+        if self._motion is not None:
+            self._motion.disconnect()
+        self.pause_resume.cmd_CANCEL_PRINT(gcmd)
+        self.psm.set_read_only_print_state("cancelled")
+
+    def reject_motion(self, gcmd):
+        raise gcmd.error(MOTION_LOCKED)
+
+    def _cancel_slot3_trial(self):
+        if self._slot3_trial is not None:
+            self._rewind_operator.cancel()
+            self._slot3_trial.cancel()
+
+    def _offer_slot3_trial(self, operation, backend, *, deadline):
+        """Host-only entry for a supervisor with independent hardware evidence."""
+        self._require_slot3_host_idle()
+        return self._slot3_trial.offer(operation, backend, deadline)
+
+    def _offer_hardware_slot3_trial(self, operation, profile, calibration, evidence, *, deadline,
+                                    rewind=None, xy_speed=None, z_speed=None, operator_timeout=None):
+        """Bind the qualified supervisor to this printer's configured hardware."""
+        self._require_slot3_host_idle()
+        if operator_timeout is not None:
+            if operation != "REWIND" or rewind is None or not isfinite(operator_timeout) or operator_timeout <= 0:
+                raise CfsError("Operator stop prompts require a qualified rewind and a finite wait")
+            trial, clock = self._slot3_trial, self.hardware.clock
+
+            def confirm_stop(stage):
+                return self._rewind_operator.wait(
+                    stage, min(deadline, clock.now() + operator_timeout),
+                    lambda: trial.state == "running" and evidence.safe_to_continue() is True,
+                )
+
+            rewind = replace(rewind, confirm_drive_stopped=confirm_stop)
+        backend = self.hardware.slot3_provider(self._slot3_trial, profile, calibration, evidence,
+                                              rewind=rewind, xy_speed=xy_speed, z_speed=z_speed)
+        return self._slot3_trial.offer(operation, backend, deadline)
+
+    def _require_slot3_host_idle(self):
+        if self._slot3_trial is None or self.pause_resume is None or self.cfs.state == "stopped":
+            raise CfsError("The slot 3 trial requires the connected Klippy CFS backend")
+        if (self._motion is not None or self.cfs.transport is not None or self.cfs.state == "reading"
+                or self._slot3_trial.busy or self._slot3_trial.transport_open):
+            raise CfsError("A CFS operation already owns the serial adapter")
+        virtual_sd = self.printer.lookup_object("virtual_sdcard", None)
+        if virtual_sd is not None and (virtual_sd.current_file is not None or virtual_sd.is_active()):
+            raise CfsError("The slot 3 trial requires an inactive virtual SD job")
+
+    def run_slot3_trial(self, gcmd):
+        if set(gcmd.get_command_parameters()) != {"OP", "PERMIT"}:
+            raise gcmd.error(f"Use {SLOT3_COMMAND} OP={'|'.join(OPERATIONS)} PERMIT=<issued permit>")
+        try:
+            self._require_slot3_host_idle()
+            self._slot3_trial.run(gcmd.get("OP").upper(), gcmd.get("PERMIT"))
+        except (CfsError, OSError) as error:
+            raise gcmd.error(str(error)) from error
+        gcmd.respond_info("Supervised slot 3 trial complete. Normal MMU motion remains locked.")
+
+    def check_rewind(self, gcmd):
+        if gcmd.get_command_parameters():
+            raise gcmd.error(f"{REWIND_CHECK} takes no parameters")
+        try:
+            self._require_slot3_host_idle()
+            arrival = self.cfs_inputs.get("toolhead_runout_pin")
+            if arrival is None:
+                raise CfsError("The rewind check needs the configured toolhead arrival switch")
+            result = check_rewind_start(self.hardware, arrival)
+        except (CfsError, OSError, ImportError) as error:
+            raise gcmd.error(str(error)) from error
+        result["permit"] = self._slot3_trial.state
+        gcmd.respond_info("CFS rewind check " + json.dumps(result, sort_keys=True))
+
+    def read(self, gcmd):
+        trial = self._slot3_trial
+        if (self._motion is not None or self.cfs.transport is not None
+                or (trial is not None and (trial.busy or trial.transport_open))):
+            raise gcmd.error("A CFS motion backend owns the bus")
+        if set(gcmd.get_command_parameters()) != {"MODE"}:
+            raise gcmd.error("Use CFS_READ MODE=DISCOVER or CFS_READ MODE=PINNED")
+        mode = gcmd.get("MODE").upper()
+        virtual_sd = self.printer.lookup_object("virtual_sdcard", None)
+        if virtual_sd is not None and (virtual_sd.current_file is not None or virtual_sd.is_active()):
+            raise gcmd.error("Cancel the virtual SD job before attempting a CFS read")
+        initial_state = self.cfs.state
+        try:
+            result = self.cfs.run(mode)
+        except CfsError as error:
+            if initial_state == "unread" and self.cfs.state == "failed":
+                self.pause_unknown(str(error))
+            raise gcmd.error(str(error)) from error
+        gcmd.respond_info(
+            f"CFS address=1 identity={self.cfs.state} uid_hex={result.uid.hex()} "
+            f"version_serial_hex={result.version_serial.hex()} "
+            f"connection_mask=0x{result.connection_mask:02x}; serial closed; motion locked"
+        )
+
+    def report_status(self, gcmd):
+        gcmd.respond_info(f"{MOTION_LOCKED}; link={self.cfs.state}; "
+                          f"print_state={self.psm.print_state}; tool_to_gate_map={self.ttg_map}")
+
+    def get_status(self, eventtime):
+        selection = self.selection
+        locked = self._motion is None or self._motion.motion_locked
+        normal_serial_open = self.hardware is not None and self.hardware.motion_transport is not None
+        label, position = {
+            Path.UNKNOWN: ("Unknown", FILAMENT_POS_UNKNOWN),
+            Path.EMPTY: ("Unloaded", FILAMENT_POS_UNLOADED),
+            Path.LOADED: ("Loaded", FILAMENT_POS_LOADED),
+        }[selection.path]
+        return {
+            **self.gate_maps.get_status(eventtime),
+            "enabled": self.is_enabled, "num_gates": self.num_gates,
+            "print_state": self.psm.print_state, "reason_for_pause": self.psm.reason_for_pause,
+            "tool": TOOL_GATE_UNKNOWN if selection.tool is None else selection.tool,
+            "gate": TOOL_GATE_UNKNOWN if selection.gate is None else selection.gate,
+            "unit": None if selection.gate is None else 0,
+            "filament": label, "filament_pos": position,
+            "sync_drive": False, "is_homed": False, "is_locked": locked, "motion_locked": locked,
+            "is_paused": self.psm.is_mmu_paused(),
+            "cfs_hardware_backend": "klippy" if self.hardware is not None else "read_only",
+            "cfs_sensor_levels": {name: switch.level for name, switch in self.cfs_inputs.items()},
+            "cfs_read_state": self.cfs.state,
+            "cfs_rewind": {k: v.copy() for k, v in self._attended.observations.items()} if self._attended else {},
+            "cfs_slot3_trial": self._slot3_trial.state if self._slot3_trial is not None else "unavailable",
+            "cfs_serial_open": self.cfs.transport is not None or normal_serial_open or (
+                self._slot3_trial is not None and self._slot3_trial.transport_open),
+        }

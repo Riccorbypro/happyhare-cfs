@@ -6,6 +6,55 @@ import re
 from .protocol import CfsError
 
 
+FILAMENT_COMMANDS = {
+    "MMU_LOAD": "load",
+    "MMU_UNLOAD": "unload",
+    "MMU_RECOVER": "recover",
+}
+
+
+class ExternalFilamentCommands:
+    """Supported Happy Hare operations for an attached, guarded external unit."""
+
+    def __init__(self, unit):
+        self.unit = unit
+
+    def run(self, gcmd):
+        if not self.unit.host.is_enabled:
+            raise gcmd.error("Happy Hare is disabled")
+        handler = getattr(self, FILAMENT_COMMANDS[gcmd.get_command().upper()])
+        try:
+            handler(gcmd)
+        except (CfsError, ValueError) as error:
+            raise gcmd.error(str(error)) from error
+
+    @staticmethod
+    def _require_options(gcmd, allowed):
+        unknown = set(gcmd.get_command_parameters()) - allowed
+        if unknown:
+            raise gcmd.error(f"Unsupported CFS options: {', '.join(sorted(unknown))}")
+
+    def load(self, gcmd):
+        self._require_options(gcmd, {"TOOL", "SKIP_PURGE", "RESTORE", "EXTRUDER_ONLY"})
+        if gcmd.get_int("EXTRUDER_ONLY", 0, minval=0, maxval=1):
+            raise gcmd.error("Extruder-only loading is unavailable for the external CFS")
+        self.unit.load(gcmd.get_int("TOOL", None, minval=0, maxval=len(self.unit.host.ttg_map) - 1),
+                       purge=not gcmd.get_int("SKIP_PURGE", 0, minval=0, maxval=1),
+                       restore=bool(gcmd.get_int("RESTORE", 1, minval=0, maxval=1)))
+
+    def unload(self, gcmd):
+        self._require_options(gcmd, {"RESTORE", "EXTRUDER_ONLY", "SKIP_TIP"})
+        if (gcmd.get_int("EXTRUDER_ONLY", 0, minval=0, maxval=1)
+                or gcmd.get_int("SKIP_TIP", 0, minval=0, maxval=1)):
+            raise gcmd.error("CFS unload requires the complete guarded cut and retract sequence")
+        self.unit.unload(restore=bool(gcmd.get_int("RESTORE", 1, minval=0, maxval=1)))
+
+    def recover(self, gcmd):
+        if set(gcmd.get_command_parameters()) != {"LOADED"} or gcmd.get_int("LOADED", minval=0, maxval=1):
+            raise gcmd.error("Use MMU_RECOVER LOADED=0 to verify an empty CFS path")
+        self.unit.confirm_empty()
+
+
 class ExternalToolChange:
     def __init__(self, unit):
         self.unit = unit

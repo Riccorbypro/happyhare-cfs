@@ -18,6 +18,12 @@ class ReplyTimeout(LinkError):
     pass
 
 
+class StatusError(CfsError):
+    def __init__(self, reply):
+        self.reply = reply
+        super().__init__(f"CFS function 0x{reply.function:02x} returned 0x{reply.status:02x}")
+
+
 class Clock(Protocol):
     def now(self) -> float: ...
     def sleep(self, seconds: float) -> None: ...
@@ -105,11 +111,12 @@ class Session:
     ONLINE_CHECK = 0xA2
     VERSION = 0x14
 
-    def __init__(self, clock: Clock, address: int, uid: bytes, version_serial: bytes):
+    def __init__(self, clock: Clock, address: int, uid: bytes, version_serial: bytes, *, strict=False):
         if not 1 <= address <= 4 or not uid or not version_serial:
             raise ValueError("An addressed box and its full expected identity are required")
         self.clock = clock
         self.address = address
+        self.strict = strict
         self._expected_identity = (uid, version_serial)
         self._transport = None
         self._last_epoch = -1
@@ -161,6 +168,8 @@ class Session:
                 chunk = self._read(self.clock.now(), generation)
                 if chunk is None:
                     break
+                if self.strict:
+                    raise LinkError("Unexpected pending bytes before CFS request")
                 self._parser.feed(chunk)
                 if self.clock.now() >= deadline:
                     raise LinkError("CFS stream did not drain before dispatch")
@@ -169,10 +178,16 @@ class Session:
             if self._parser.has_partial_frame:
                 raise LinkError("Partial stale CFS frame before dispatch")
             self._transport.write(Frame(self.address, request_status, function, data).encode())
+            wire = bytearray()
             while self.clock.now() < deadline:
                 chunk = self._read(deadline, generation)
                 if chunk is None or self.clock.now() >= deadline:
                     break
+                if self.strict:
+                    wire.extend(chunk)
+                    if (wire[:1] != HEAD or len(wire) > 258
+                            or (len(wire) >= 3 and (wire[2] < 3 or len(wire) > wire[2] + 3))):
+                        raise LinkError("Malformed or extra CFS reply bytes")
                 matches = [
                     f for f in self._parser.feed(chunk)
                     if f.address == self.address and f.function == function and f.status != REQUEST
@@ -181,9 +196,13 @@ class Session:
                     raise LinkError("Multiple replies to a single CFS request")
                 if matches:
                     reply = matches[0]
+                    if self.strict and reply.encode() != wire:
+                        raise LinkError("Unexpected bytes in CFS reply")
                     if reply.status not in ok:
-                        raise CfsError(f"CFS function 0x{function:02x} returned 0x{reply.status:02x}")
+                        raise StatusError(reply)
                     return reply.data
+                if self.strict and len(wire) >= 3 and len(wire) == wire[2] + 3:
+                    raise LinkError("Invalid CFS frame during the supervised operation")
             raise ReplyTimeout(f"CFS function 0x{function:02x} timed out")
         except OSError as error:
             self.disconnect()

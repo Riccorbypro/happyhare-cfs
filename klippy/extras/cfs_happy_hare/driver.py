@@ -11,10 +11,12 @@ from .protocol import CfsError, Session, slot_mask
 
 class Command(IntEnum):
     BOX_MODE = 0x04
+    BUFFER_STATE = 0x05
     CONNECTION_MOTOR = 0x07
     FILAMENT_SENSORS = 0x08
     BOX_STATE = 0x0A
     PRELOADING = 0x0D
+    MEASURING_WHEEL = 0x0E
     TIGHTEN = 0x0F
     FEED = 0x10
     RETRACT = 0x11
@@ -65,7 +67,8 @@ class Driver:
         self._request(Command.PRELOADING, b"\x0f\x00")
 
     def idle(self):
-        self._request(Command.BOX_MODE, b"\x00\x01")
+        if self._request(Command.BOX_MODE, b"\x00\x01"):
+            raise CfsError("Unexpected CFS idle reply payload")
 
     def enable_print(self, gate):
         self._request(Command.BOX_MODE, bytes((slot_mask(gate), 0)))
@@ -75,14 +78,26 @@ class Driver:
         if len(status) < 4 or status[3] != 0x02 or self.connection_mask() != slot_mask(gate):
             raise CfsError("CFS print mode or active slot was not confirmed")
 
-    def connection_mask(self):
-        result = self._request(Command.FILAMENT_SENSORS, b"\x01")
+    def _sensor_mask(self, bank):
+        result = self._request(Command.FILAMENT_SENSORS, bank)
         if len(result) != 1 or result[0] > 0x0F:
-            raise CfsError("Invalid CFS connection mask")
+            raise CfsError("Invalid CFS filament sensor mask")
         return result[0]
 
-    def connect_feed(self):
-        self._request(Command.CONNECTION_MOTOR, b"\x01", motor=True)
+    def inlet_mask(self):
+        return self._sensor_mask(b"\x00")
+
+    def connection_mask(self):
+        return self._sensor_mask(b"\x01")
+
+    def buffer_state(self):
+        result = self._request(Command.BUFFER_STATE)
+        if len(result) != 1 or result[0] > 2:
+            raise CfsError("Invalid CFS buffer state")
+        return result[0]
+
+    def wheel_position(self):
+        return self._decode_wheel(self._request(Command.MEASURING_WHEEL, b"\x01"))
 
     def stop_connection_motor(self):
         self._request(Command.CONNECTION_MOTOR, b"\x00")
@@ -96,14 +111,18 @@ class Driver:
             Command.FEED, bytes((slot_mask(gate), stage, arg)),
             motor=stage != Feed.ADVANCE, deadline=deadline,
         )
-        if stage != Feed.ADVANCE:
-            return None
+        if stage == Feed.ADVANCE:
+            return self._decode_wheel(result)
+        return None
+
+    @staticmethod
+    def _decode_wheel(result):
         if len(result) != 4:
-            raise CfsError("Missing CFS stage 5 wheel reading")
+            raise CfsError("Missing CFS wheel reading")
         wheel, = unpack(">f", result)
         if not isfinite(wheel):
-            raise CfsError("Nonfinite CFS stage 5 wheel reading")
+            raise CfsError("Nonfinite CFS wheel reading")
         return wheel
 
-    def retract(self, gate, stage: Retract):
-        self._request(Command.RETRACT, bytes((slot_mask(gate), stage)), motor=True)
+    def retract(self, gate, stage: Retract, deadline=None):
+        return self._request(Command.RETRACT, bytes((slot_mask(gate), stage)), motor=True, deadline=deadline)

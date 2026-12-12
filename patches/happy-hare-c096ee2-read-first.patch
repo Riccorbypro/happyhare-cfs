@@ -1,0 +1,57 @@
+diff --git a/extras/mmu_machine.py b/extras/mmu_machine.py
+--- a/extras/mmu_machine.py
++++ b/extras/mmu_machine.py
+@@ -105,6 +105,16 @@
+ 
+         self.machine_status["happy_hare_version"] = self.happy_hare_version
+ 
++        external = any(
++            config.has_section("mmu_unit %s" % name)
++            and config.getsection("mmu_unit %s" % name).get("vendor", None) == "Creality CFS"
++            for name in self.unit_names
++        )
++        if external:
++            if self.num_units != 1 or self.happy_hare_version != VERSION:
++                raise config.error("External CFS requires one unit and Happy Hare %s" % VERSION)
++            from .cfs_happy_hare.controller import CfsReadOnlyController, CfsReadOnlyUnit
++
+         for i, name in enumerate(self.unit_names):
+             section = "mmu_unit %s" % name
+             logging.info("MMU: Building mmu_unit #%d [%s] ---------------------------" % (i, section))
+@@ -112,7 +122,7 @@
+             if not config.has_section(section):
+                 raise config.error("Expected [%s] section not found" % section)
+             c = config.getsection(section)
+-            unit = MmuUnit(c, self, i, self.num_gates)
++            unit = CfsReadOnlyUnit(c) if external else MmuUnit(c, self, i, self.num_gates)
+             logging.info("MMU: Created: [%s]" % c.get_name())
+ 
+             self.units.append(unit)
+@@ -137,6 +147,11 @@
+         self.params = MmuMachineParameters(c, self)
+         logging.info("MMU: Read: [%s]" % c.get_name())
+ 
++        if external:
++            self.mmu_controller = self.mmu = CfsReadOnlyController(c, self, self.units[0])
++            self.printer.add_object('mmu', self.mmu_controller)
++            return
++
+         # Create master mmu operations
+         self.mmu_controller = self.mmu = MmuController(c, self)
+         self.printer.add_object('mmu', self.mmu_controller) # Register with klipper for get_status() under legacy name
+diff --git a/extras/mmu/mmu_print_state_machine.py b/extras/mmu/mmu_print_state_machine.py
+--- a/extras/mmu/mmu_print_state_machine.py
++++ b/extras/mmu/mmu_print_state_machine.py
+@@ -147,6 +147,12 @@
+             self.printer.send_event("mmu:not_printing", eventtime)
+ 
+ 
++    def set_read_only_print_state(self, state, reason=None):
++        # The external CFS controller has no drive or motion callbacks.
++        self.reason_for_pause = reason
++        self.print_state = state
++
++
+     def fix_started_state(self):
+         """
+         Workaround to force state transition to printing for any early moves if MMU_PRINT_START not yet run

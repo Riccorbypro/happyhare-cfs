@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
+from dataclasses import replace
+from struct import pack
 import unittest
 
 from klippy.extras.cfs_happy_hare.driver import Command
@@ -40,8 +42,15 @@ class ExternalUnitTests(unittest.TestCase):
         self.assertEqual(
             self.tx(Command.FEED),
             [[bytes((4, stage, arg))] for stage, arg in ((0, 0), (4, 0), (5, 0), (5, 0),
-                                                       (5, 0), (6, 0), (7, 2))],
+                                                       (5, 0), (6, 0))],
         )
+        prepare = r.log.index(("tx", Command.FEED, b"\x04\x04\x00"))
+        handoff = r.log.index(("tx", Command.FEED, b"\x04\x06\x00"))
+        capture = r.log.index(("move", Action.CAPTURE_FIRST, CALIBRATION.capture_first))
+        self.assertEqual(r.log[prepare + 1:handoff], [("tx", Command.FEED, b"\x04\x05\x00")] * 3)
+        self.assertIn(("tx", Command.BUFFER_STATE, b""), r.log[handoff + 1:capture])
+        self.assertIn(("tx", Command.FILAMENT_SENSORS, b"\x01"), r.log[handoff + 1:capture])
+        self.assertEqual(self.tx(Command.CONNECTION_MOTOR), [])
         self.assertEqual(self.moves(), [
             Action.PARK, Action.CAPTURE_FIRST, Action.CAPTURE_SECOND, Action.PURGE, Action.RESTORE,
         ])
@@ -81,6 +90,25 @@ class ExternalUnitTests(unittest.TestCase):
         self.assertEqual(self.tx(Command.FEED), [])
         self.assertEqual(self.tx(Command.RETRACT), [])
 
+    def test_slot3_arrival_observation_stops_at_stage6_and_leaves_path_unknown(self):
+        self.rig.host.ttg_map[0] = 0  # The observation targets the physical lane directly.
+        self.rig.unit.observe_slot3_arrival()
+        self.assertEqual(self.tx(Command.FEED),
+                         [[bytes((4, stage, 0))] for stage in (0, 4, 5, 5, 5, 6)])
+        self.assertEqual(self.tx(Command.BOX_MODE), [[b"\x00\x01"]])
+        self.assertEqual(self.tx(Command.CONNECTION_MOTOR), [])
+        self.assertEqual(self.tx(Command.RETRACT), [])
+        self.assertEqual(self.moves(), [])
+        self.assert_locked()
+
+    def test_slot3_arrival_observation_rejects_a_loaded_path(self):
+        self.loaded()
+        with self.assertRaisesRegex(CfsError, "requires a confirmed empty path"):
+            self.rig.unit.observe_slot3_arrival()
+        self.assertEqual(self.tx(Command.FEED), [])
+        self.assertEqual(self.moves(), [])
+        self.assert_locked()
+
     def test_motion_remains_blocked_until_autonomous_feed_and_reel_reply(self):
         r = self.rig
         original_handler = r.transport.on_frame
@@ -107,7 +135,7 @@ class ExternalUnitTests(unittest.TestCase):
     def test_missing_stale_and_preactive_filament(self):
         for fault, message in [
             ("missing", "No fresh filament arrival"),
-            ("already_active", "at start of stage 5"),
+            ("already_active", "before stage 4"),
             ("stale", "arrival was stale"),
         ]:
             with self.subTest(fault=fault):
@@ -131,6 +159,73 @@ class ExternalUnitTests(unittest.TestCase):
         self.assertFalse(r.mechanism.motor_idle)
         self.assert_locked()
 
+    def test_reverse_encoder_motion_cannot_complete_a_feed(self):
+        r = self.rig
+        original_handler = r.transport.on_frame
+
+        def reverse_samples(frame):
+            reply = original_handler(frame)
+            if frame.function == Command.FEED and frame.data[1] == 5:
+                return replace(reply, data=pack(">f", 10.0 * r.box.polls))
+            return reply
+
+        r.transport.on_frame = reverse_samples
+        with self.assertRaisesRegex(CfsError, "wheel moved in reverse"):
+            r.unit.change_tool(0)
+        self.assertNotIn([b"\x04\x06\x00"], self.tx(Command.FEED))
+        self.assertEqual(self.moves(), [Action.PARK])
+        self.assert_locked()
+
+    def test_missing_inlet_filament_blocks_feed_start(self):
+        self.rig.box.inlet_mask = 0x0B
+        with self.assertRaisesRegex(CfsError, "inlet did not detect filament"):
+            self.rig.unit.change_tool(0)
+        self.assertEqual(self.tx(Command.FEED), [])
+        self.assert_locked()
+
+    def test_arrival_without_forward_wheel_progress_cannot_trigger_stage6(self):
+        self.rig.faults.wheel_stalled = True
+        with self.assertRaisesRegex(CfsError, "arrived without forward wheel progress"):
+            self.rig.unit.change_tool(0)
+        self.assertNotIn([b"\x04\x06\x00"], self.tx(Command.FEED))
+        self.assert_locked()
+
+    def test_missing_stage6_reply_never_allows_capture_or_a_retry(self):
+        self.rig.faults.omitted_replies.add((Command.FEED, b"\x04\x06\x00"))
+        with self.assertRaises(ReplyTimeout):
+            self.rig.unit.change_tool(0)
+        self.assertEqual(self.tx(Command.FEED).count([b"\x04\x06\x00"]), 1)
+        self.assertEqual(self.tx(Command.BUFFER_STATE), [])
+        self.assertEqual(self.moves(), [Action.PARK])
+        self.assert_locked()
+
+    def test_invalid_post_feed_buffer_or_wrong_hub_lane_blocks_capture(self):
+        for fault, error in [
+            ("buffer", "Invalid CFS buffer state"), ("hub", "requested feed slot"),
+            ("idle", "motor idle state was not confirmed"),
+        ]:
+            with self.subTest(fault=fault):
+                self.rig = Rig()
+                r = self.rig
+                handle = r.transport.on_frame
+
+                def lose_handoff(frame):
+                    reply = handle(frame)
+                    if frame.function == Command.FEED and frame.data[1] == 6:
+                        if fault == "buffer":
+                            r.box.buffer_state = 3
+                        elif fault == "hub":
+                            r.box.connected_mask = 0x01
+                        else:
+                            r.mechanism.motor_idle = False
+                    return reply
+
+                r.transport.on_frame = lose_handoff
+                with self.assertRaisesRegex(CfsError, error):
+                    r.unit.change_tool(0)
+                self.assertEqual(self.moves(), [Action.PARK])
+                self.assert_locked()
+
     def test_arrival_does_not_prove_grip_or_continued_presence(self):
         for issue, message in [("grip", "lacked fresh"), ("presence", "was lost")]:
             with self.subTest(issue=issue):
@@ -147,8 +242,7 @@ class ExternalUnitTests(unittest.TestCase):
 
     def test_missing_feed_or_release_handoff_blocks_its_dispatched_move(self):
         cases = [
-            (Boundary.FEED_TO_CAPTURE, False, Action.CAPTURE_FIRST),
-            (Boundary.STAGE6_TO_CAPTURE, False, Action.CAPTURE_SECOND),
+            (Boundary.STAGE6_TO_CAPTURE, False, Action.CAPTURE_FIRST),
             (Boundary.RETRACT_START_TO_RELEASE, True, Action.RELEASE),
         ]
         for boundary, unload, motion in cases:
@@ -269,6 +363,8 @@ class ExternalUnitTests(unittest.TestCase):
         r.faults.arrival = "missing"
         with self.assertRaises(CfsError):
             r.unit.change_tool(0)
+        # Once the blocking feed loop is gone, the firmware can acknowledge STOP.
+        r.box.feed_active = False
         self.assertEqual(r.unit.abort(), AbortResult(True, False))
         r.mechanism.motor_idle = True
         self.assertEqual(r.unit.abort(), AbortResult(True, True))
@@ -279,7 +375,6 @@ class ExternalUnitTests(unittest.TestCase):
         r.faults.arrival = "missing"
         with self.assertRaises(CfsError):
             r.unit.change_tool(0)
-        r.faults.omitted_replies.add((Command.CONNECTION_MOTOR, b"\x00"))
         self.assertEqual(r.unit.abort(), AbortResult(False, False))
         self.assertFalse(r.session.ready)
         self.assertFalse(r.mechanism.motor_idle)
@@ -293,6 +388,7 @@ class ExternalUnitTests(unittest.TestCase):
         self.assertEqual(self.moves(), [Action.PARK])
         self.assert_locked()
         r.log.clear()
+        r.box.feed_active = False
         transport = SimTransport(r.clock, r.box.handle)
         r.unit.reconnect(transport)
         self.assertEqual([frame.function for frame in transport.sent], [0xA2, 0x14])

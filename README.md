@@ -1,6 +1,57 @@
 # Happy Hare for the original Creality CFS
 
-This offline proof of concept targets Johnny’s four-slot CFS with its stock firmware. The archived profile uses a CH340 USB-to-RS-485 adapter at 230400 baud, 8N1, box address 1, and a version prefix of `113`, consistent with application 1.1.3. The full identity and board and bootloader revisions are unknown. The test box uses a synthetic UID, serial, and calibration.
+**Experimental.** This project connects Happy Hare 4.2.0 to the original four-slot Creality CFS running stock firmware. Happy Hare manages tool selection and filament state. A Klippy driver translates requests to the CFS over RS-485. The integration targets the pinned Kalico and Happy Hare revisions below.
+
+**Normal motion is locked.** Klippy starts with the adapter closed and the filament path unknown. Use the [offline tests](#run-the-tests) first. Read the [bus ownership and handshake guide](docs/read-handshake.md) before connecting hardware. AFC and Happy Hare must never share the adapter.
+
+| Capability | Validation |
+| --- | --- |
+| Identity and status reads | Verified on Johnny, the K1 Max test printer. `CFS_READ` closes the port after one diagnostic. |
+| [Supervised slot 3 rewind](docs/supervised-slot3-cycle.md#attended-slot-3-rewind) | One cold rewind completed on Johnny with an operator at the cutoff. The strand had reached the arrival switch above the gears. Separate read-only verification confirmed an empty hub and an unloaded path. |
+| Geared loading, cutting, full unloading and automatic tool changes | Tested in simulation. These operations still need hardware validation before printing. |
+
+The archived profile uses a CH340 USB-to-RS-485 adapter at 230400 baud, 8N1, box address 1, and a version prefix of `113`, consistent with application 1.1.3. Johnny's identity was verified on the printer and stays in its local config. Tests use synthetic identity and calibration data. The [handshake runbook](docs/read-handshake.md) covers cutover, expected replies, stop conditions, and return to AFC.
+
+## Install and roll back in a disposable tree
+
+Obtain source trees for [Happy Hare c096ee2159b87896bc3c072efdc40ca90774e300](https://github.com/moggieuk/Happy-Hare/tree/c096ee2159b87896bc3c072efdc40ca90774e300) and [Kalico 10fcfc39ad218a28e73371ff7a43de58a7334a22](https://github.com/pellcorp/kalico-rpi/commit/10fcfc39ad218a28e73371ff7a43de58a7334a22). Keep the original sources and use a disposable copy or checkout for the Kalico target. Close any process using that target. The installer checks the pinned Python source digests, applies both patches in staging, and copies the required extras into the target. It refuses occupied paths. A Kalico Git checkout can carry unrelated untracked add-ons. For an extracted archive, use a clean pinned tree. The installer stores a manifest for verification and precise removal. The commands only change files in the explicitly supplied tree. Configuration and service changes are separate steps.
+
+```bash
+python tools/install_offline.py install --happy-hare "$HH" --kalico "$KALICO_FIXTURE"
+python tools/install_offline.py verify --kalico "$KALICO_FIXTURE"
+```
+
+After the fixture checks, remove the overlay and compare against the original clean source tree.
+
+```bash
+python tools/install_offline.py uninstall --kalico "$KALICO_FIXTURE"
+```
+
+Use the same installer and [read-only config template](config/cfs-read-only.cfg) for the later approved cutover. The template deliberately requires a confirmed Linux adapter path. The unit uses Happy Hare’s configured `default_ttg_map` and gate map. It starts every process with an unknown selection and holds that state throughout the diagnostic. The read-only controller leaves stock hardware initialization, saved selection restoration, print workflows, and motion callbacks disabled. Native pause suspends the virtual SD job or host and updates pause state without saving or restoring position. Recovery, resume and starting a virtual SD print are blocked until a later motion implementation.
+
+## Configure the printer in one file
+
+Put the printer-specific values in the `[mmu_unit cfs]` section of [the same configuration file](config/cfs-read-only.cfg). `toolhead_runout_pin` uses Klipper pin syntax and is required when configuring toolhead positions. `cutter_pin` and `bypass_runout_pin` are optional. When a pin appears here it belongs to the CFS unit, so the same physical pin cannot also be assigned in a standalone sensor section. Read-only installations that already own those sensors can leave the options commented. Configured inputs expose their levels and retain edge history for the translator.
+
+Set `cut_position` and `purge_position` to absolute Klipper machine coordinates in millimetres, using `X,Y` or `X,Y,Z`. On a cutter actuated by toolhead travel, set `cut_start_position` to the released approach point. The translator moves from there to `cut_position` for the stroke and returns to the approach point for release. With `cut_position` alone, it moves there and invokes the backend's cutter action. The purge action runs at `purge_position`. A cutter-free profile can omit the cut pin and points. Translating a cut-based unload still requires fresh cutter confirmation. Configuring a bypass sensor supplies its level and edges. Bypass motion remains outside the supported translation path.
+
+Set `safe_z` to the lowest numeric Z at which the printer can cross the cut and purge areas. With `k1_purge_bucket: True`, the default and minimum `safe_z` are 40 mm. The guarded travel helper verifies XYZ homing and the printer's axis limits before moving, reaches safe Z before moving in XY, and preserves an already higher Z during the crossing. An explicit position Z must meet the configured minimum. The coordinates and 40 mm policy are independent of the user's G-code offsets. Verify final coordinates and clearances for the individual printer before attaching a motion backend. [Klipper position and travel limits](https://www.klipper3d.org/Status_Reference.html#toolhead)
+
+Set `safe_y` where a printer needs a clear route in front of rear service hardware. With that option, lateral travel into or out of the rear area crosses on the safe side of that Y. The configured cutter stroke and withdrawal still follow their direct approach-to-cut path. Restoration below `safe_z` requires a destination outside the rear service strip.
+
+`hardware_backend: klippy` selects the locked hardware backend. It requires pinned identity and `safe_z`. The pinned reader and rewind preflight each open and close an exclusive connection on demand. Selecting this backend binds Klippy's toolhead and sensor interfaces while all motion commands stay locked. If PC14 or the cutter pin is already owned by a native Klippy section, specify `toolhead_sensor` or `cutter_button` by its existing object name alongside the matching pin in the CFS config. The controller verifies each matching pin and reuses the existing object. The legacy cutter button supplies its reported level for locked diagnostics. The raw cutter pin configuration supplies edge history when it owns the pin.
+
+The installed command dispatcher can be exercised with an injected offline backend. It translates `MMU_CHANGE_TOOL`, `Tn`, `MMU_LOAD`, `MMU_UNLOAD`, and explicit empty-path verification through `MMU_RECOVER LOADED=0`. A bare `MMU_LOAD` uses the retained tool after a verified unload. Use `TOOL=` after confirming an empty path without a retained selection. The production configuration starts in read-first mode. There is no configuration setting or G-code to activate the offline backend on the printer.
+
+## Klippy motion bridge
+
+The real backend lets a qualified in-process supervisor bind the configured serial port and native toolhead to the same Happy Hare dispatcher. The bridge owns one exclusive reactor-compatible connection. It verifies the pinned UID and version/serial, then requires explicit empty-path recovery before any ordinary filament command can move. Pause, disconnect, restart and operation faults close the connection and leave the path locked. Startup and the read-only diagnostic retain their original behavior.
+
+The supervisor supplies the motion profile, calibrated Klippy movement speeds, purge extrusion, and independent live reports for drive idle, shared-path clearance, handoffs and grip. The guarded full-motion path needs edge-aware arrival and cutter inputs. The slot 3 one-shot can use the same hardware binding while ordinary motion stays locked. Each command uses the configured tool map and native Klippy machine coordinates, including the 40 mm K1 purge-bucket clearance where configured. There is no startup activation, background polling or automatic motion retry.
+
+AFC DEV on Johnny uses a Klippy-owned reactor transport and calls the CFS driver from its lane load and unload handlers. This bridge follows that ownership model with Happy Hare's tool map and path state as the source of truth. Johnny has an attended supervisor for the single cold rewind. The normal command path remains inactive until the grip, cutter and motor handoffs are qualified. [AFC CFS driver](https://github.com/AFCProject/AFC-Klipper-Add-On/blob/c95258bd1942d36a0dd80a0103cb9adf0dbf91aa/extras/AFC_CFS.py)
+
+To build a reproducible source bundle, run `python tools/install_offline.py bundle cfs-happy-hare-read-first.zip`. The bundle includes the integration, patches, example config, runbook, and test fixtures. Upstream source trees are obtained separately.
 
 ## Run the tests
 
@@ -18,26 +69,38 @@ $env:CFS_KALICO_SOURCE = 'C:\path\to\kalico-10fcfc3'
 python -m unittest discover -s tests -v
 ```
 
-`CFS_HH_SOURCE` should contain `extras/mmu` from Happy Hare 4.2.0. `CFS_KALICO_SOURCE` should contain `klippy/gcode.py`, `klippy/mathutil.py`, and `klippy/queuelogger.py` from the December host revision. If either source variable is unset, the runner skips the pinned command tests. [Happy Hare c096ee2](https://github.com/moggieuk/Happy-Hare/tree/c096ee2159b87896bc3c072efdc40ca90774e300) · [December Kalico 10fcfc3](https://github.com/pellcorp/kalico-rpi/commit/10fcfc39ad218a28e73371ff7a43de58a7334a22)
+`CFS_HH_SOURCE` should contain `extras/mmu` from Happy Hare 4.2.0. `CFS_KALICO_SOURCE` should contain `klippy/gcode.py`, `klippy/mathutil.py`, and `klippy/queuelogger.py` from the December host revision. If either source variable is unset, the runner skips the four pinned proof-of-concept command tests.
 
-## What the proof of concept exercises
+To exercise the installed integration on Linux, run from the installed disposable Kalico tree with the repo path in `BUNDLE`. Use a disposable Python environment with dependencies from Kalico’s `scripts/klippy-requirements.txt`. The tests load the patched machine and controller, use actual Kalico G-code dispatch and pause/resume code with an in-process host fixture, and exercise the real reactor and pySerial adapter against a local pseudo-terminal. For the additional complete Klippy process startup check, build only the simulator dictionary in the disposable tree. Its G-code and MCU I/O use files.
+
+```bash
+cp test/configs/linuxprocess.config .config
+make olddefconfig
+make -j2 PYTHON="$(command -v python)"
+PYTHONPATH=. CFS_KALICO_DICTIONARY="$PWD/out/klipper.dict" python "$BUNDLE/tests/pinned_lifecycle.py" -v
+```
+
+## What the offline check exercises
 
 - [Protocol and request session](klippy/extras/cfs_happy_hare/protocol.py) encodes and parses CRC-8 frames, checks four-slot masks, handles fragmented and noisy input, and matches one outstanding request by address and function. It discards queued stale frames before dispatch, quarantines timed-out and ambiguous streams, and verifies the full expected UID and version/serial on a replacement stream.
 - [Driver](klippy/extras/cfs_happy_hare/driver.py) implements the candidate original-CFS command subset. [External unit](klippy/extras/cfs_happy_hare/unit.py) sequences those commands and dispatches Happy Hare’s simulated toolhead actions at explicit handoffs. The profile supplies timeouts, stage arguments, settle intervals, capture and release moves, and evidence thresholds.
-- [Pinned command patch](patches/happy-hare-c096ee2-external-cfs.patch) routes an attached external unit through the registered `MMU_CHANGE_TOOL` before stock calibration, gear sync, and fallback. The integration tests run that command, its upstream discovery and registration wrapper, and Kalico’s G-code argument class. The host state, transport, and mechanism are simulated. The runner exercises `TOOL`, `GATE`, direct `Tn` command objects, `SKIP_PURGE`, and `RESTORE`. Slicer-specific arguments and `SKIP_TIP=1` are rejected in the prototype.
+- [Pinned command patch](patches/happy-hare-c096ee2-external-cfs.patch) routes an attached external unit through the registered `MMU_CHANGE_TOOL` before stock calibration, gear sync, and fallback. The preserved simulator runs that command, its upstream registration wrapper, and Kalico’s G-code argument class. The runner exercises `TOOL`, `GATE`, direct `Tn` command objects, `SKIP_PURGE`, and `RESTORE`.
+- [Read-first adapter](klippy/extras/cfs_happy_hare/read_first.py) permits just three complete address-1 wire frames. A single intentional request cycle verifies framing, CRC, response status, payload shape and, when configured, full pinned identity. Strict receive windows, single use per function, and a one-shot lifecycle quarantine observed bad or stale input. Config loading and restart leave the port closed. No evidence of real CFS motion is inferred from reads.
 
 | Operation | Confirmation required |
 | --- | --- |
-| Load | Verify the requested physical slot, then feed through stages 0, 4, and 5. Johnny’s `!ToolHead:PC14` is above the extruder gears. Stage 5 needs a fresh clear-to-triggered edge and continuous presence through the handoff. Bounded captures around stages 6 and 7 require separate fresh grip evidence. Confirm print mode and the expected slot before purge, restore, and state commit. |
+| Load | Verify the selected inlet and sample the wheel before motion. Run stock feed stages 0, 4, 5, and 6. During stage 4’s active feed, poll stage 5 for signed forward wheel progress and watch Johnny’s local `!ToolHead:PC14` for a fresh arrival edge. After the stage-6 reply, check the buffer and selected hub channel, then require a verified handoff and continued arrival presence before bounded extruder capture. Require fresh grip evidence and confirm print mode and the expected slot before purge, restore, and state commit. |
 | Unload | Quiesce CFS motion before parking and cutting. The separate full-depth cutter switch must start released, trigger freshly during advance, and stay released for the configured interval after withdrawal. Then send retract START, dispatch the short extruder release at the verified handoff, and send FINISH. Require the clear arrival switch, a successful FINISH reply, and shared-path clearance before feeding the next gate. |
 | Fault | Latch the path unknown and pause via a state-only host callback. Failures dispatch zero follow-up motion. An explicit abort attempts a connection-motor STOP only on a reconciled link. The reply acknowledges the command. Independent evidence is required to establish motor idle. |
 | Recovery | Reconnect performs identity checks and preserves the lock. Explicit empty-path confirmation requires the filament switch, shared-path evidence, connection mask, and motor idle. That confirmation updates the path state. Resuming a print is a separate host action. |
 
-## Boundaries for a later hardware milestone
+## Hardware evidence still needed
 
-The wire format has no transaction ID. A timed-out stream stays quarantined. A replacement transport uses a new connection epoch and must establish a genuinely isolated stream so delayed bytes cannot cross into a new session. A duplicate arriving during a later same-function request on an otherwise healthy stream is indistinguishable from a valid reply. A plausible incomplete frame can hold the parser until a deadline. Both conditions require validation against the actual adapter and box.
+The PTY and fake endpoints exercise framing, ordering, and host I/O. They cannot establish CH340/RS-485 buffering, direction control, device identity, firmware reply shapes, turnaround timing, or isolation from a previous bus owner. There is no wire transaction ID, so an identical replay in the matching window is inherently ambiguous. Johnny has passed the pinned handshake. Further live operation needs stage characterization, motor-idle and grip evidence, plus cutter edge recording on the configured switch.
 
-The complete Happy Hare controller and unit lifecycle, persistence, state-only pause, real reactor serial transport, and live motion interlocks still need implementation and validation. The stock pause helper can park or restore the toolhead, so it cannot directly fulfill the state-only pause contract. The actual box’s identity reply shape, keepalive, accepted stage statuses and arguments, print and connection status, motor-idle and grip evidence, and shared-path clearance signal remain unverified. The cutter switch pin and polarity still need identification. Hardware handshake and supervised motion require separate explicit approvals.
+The [supervised buffer grip trial](docs/buffer-grip-test.md) describes the planned tension and compression checks, the prerequisites for putting load on the filament path, and an offline evidence evaluator with a synthetic replay.
+
+The [supervised slot 3 cycle](docs/supervised-slot3-cycle.md) records Johnny's load and unload preflight, the PETG target temperature, and the boundaries exercised by the pinned Happy Hare rehearsal.
 
 The fork’s buffer-aware pre-cut option pairs each bounded pre-cut extruder retract with a CFS buffer retrude trigger. It needs separate validation of buffer travel, motor handoff, and retained extruder grip at cut time before inclusion in the sequence. [Fork toolchange macro](https://github.com/Riccorbypro/cfs-klipper/blob/3d789d0384e97baa4225536a7fb2e10f4b6966b7/macros/direct_toolchange.cfg)
 
@@ -47,4 +110,4 @@ The fork’s buffer-aware pre-cut option pairs each bounded pre-cut extruder ret
 - The load and unload choreography was cross-checked against AFC’s `AFC_CFS.py`, including the local Johnny checkout at `d453a77cbac3e29dd95d7b09ead53957e43c24de`. Copyright © 2026 AFCProject. The source credits Mikeinredding and Jean-Claude Van Code for the original CFS support. [Pinned AFC driver](https://github.com/AFCProject/AFC-Klipper-Add-On/blob/bf301ada6406612072815013f7524fbe863fd3ec/extras/AFC_CFS.py) · [Local checkout revision](https://github.com/mikeinredding/afc-creality-cfs/tree/d453a77cbac3e29dd95d7b09ead53957e43c24de)
 - The Riccorbypro fork informed fresh filament confirmation and the separate buffer-aware pre-cut option. [Experiment revision](https://github.com/Riccorbypro/cfs-klipper/tree/bf47d119972beb475f23b0923b38bd762ed187b6) · [First-load branch revision](https://github.com/Riccorbypro/cfs-klipper/tree/3d789d0384e97baa4225536a7fb2e10f4b6966b7)
 - The Creality Hi data documents a separate printer and CFS configuration. It was reviewed as a choreography reference. Command compatibility across the Hi, K1/K2 variants, and CFS-C is unverified. [Hi capture provenance](https://github.com/gitstonelabs/creality-cfs-klipper/tree/16309d8547215e8137b00e5037ea8ec61d6b2a6b/captures)
-- The patch modifies Happy Hare’s GPLv3 command file, copyright © 2022–2026 moggieuk. The test harness loads source from the user’s local reference directories. The local November Kalico reference was `112a658b`. This repository is licensed under [GPL version 3](LICENSE).
+- The patches modify Happy Hare GPLv3 code, copyright © 2022–2026 moggieuk. Klippy’s native pause implementation is from the pinned Kalico tree and credits Eric Callahan. Identities and calibrations in the fixtures are synthetic. The rewind regression tests use the observed slot 3 endpoint readings and timings documented in the [trial record](docs/supervised-slot3-cycle.md). This repository is licensed under [GPL version 3](LICENSE).

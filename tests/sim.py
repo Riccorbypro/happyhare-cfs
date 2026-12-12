@@ -203,7 +203,11 @@ class SimBox:
         self.m = mechanism
         self.uid = UID
         self.version = VERSION_SERIAL
+        self.inlet_mask = 0x0F
         self.connected_mask = 0
+        self.buffer_state = 0
+        self.wheel_position = 0.0
+        self.feed_active = False
         self.print_enabled = False
         self.polls = 0
         self.motor_ownership_checks = 0
@@ -215,6 +219,8 @@ class SimBox:
     def handle(self, request):
         fn, data = request.function, request.data
         self.m.log.append(("tx", fn, data))
+        if self.feed_active and (fn != Command.FEED or data[1] not in (5, 6)):
+            return None
         response = b""
         key = (fn, data)
         faults = self.m.faults
@@ -230,8 +236,14 @@ class SimBox:
         elif fn == Command.BOX_STATE:
             response = bytes((0, 0, 0, 2 if self.print_enabled else 0))
         elif fn == Command.FILAMENT_SENSORS:
+            assert data in (b"\x00", b"\x01")
+            response = bytes((self.inlet_mask if data == b"\x00" else self.connected_mask,))
+        elif fn == Command.BUFFER_STATE:
+            assert not data
+            response = bytes((self.buffer_state,))
+        elif fn == Command.MEASURING_WHEEL:
             assert data == b"\x01"
-            response = bytes((self.connected_mask,))
+            response = pack(">f", self.wheel_position)
         elif (fn, data) == (Command.CONNECTION_MOTOR, b"\x01"):
             self._no_toolhead_motion()
             self.m.motor_idle = False
@@ -245,17 +257,24 @@ class SimBox:
                 self.polls = 0
                 if faults.arrival == "already_active":
                     self.m.filament.observe(True)
+            if stage == 4:
+                self.feed_active = True
+                self.m.motor_idle = False
             if stage == 5:
+                assert self.feed_active
                 self.polls += 1
-                response = pack(">f", -10.0 if faults.wheel_stalled else -10.0 * self.polls)
+                if not faults.wheel_stalled:
+                    self.wheel_position -= 10.0
+                response = pack(">f", self.wheel_position)
                 if self.polls == 3 and faults.arrival in ("fresh", "stale"):
                     eventtime = 0 if faults.arrival == "stale" else None
                     self.m.filament.observe(True, eventtime=eventtime)
-                    self.m.handoffs.add(Boundary.FEED_TO_CAPTURE)
             if stage == 6:
-                self.m.handoffs.add(Boundary.STAGE6_TO_CAPTURE)
-            if stage == 7:
+                assert self.feed_active
+                self.feed_active = False
                 self.m.motor_idle = True
+                self.m.handoffs.add(Boundary.STAGE6_TO_CAPTURE)
+            assert stage in (0, 4, 5, 6)
         elif fn == Command.RETRACT:
             self._no_toolhead_motion()
             if data[1] == 0:

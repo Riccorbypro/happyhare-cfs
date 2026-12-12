@@ -35,7 +35,7 @@ from klippy.extras.cfs_happy_hare.slot3_trial import QualifiedSlot3Backend
 from klippy.extras.cfs_happy_hare.unit import Action, Extrusion
 from sim import CALIBRATION, PROFILE, Rig, SimTransport
 from test_arrival_recovery import arrival_record
-from test_gate_snapshot import AIR_READ, AIR_REPLY, GatePort, REQUESTS as GATE_REQUESTS
+from test_gate_snapshot import AIR_READ, AIR_REPLY, GatePort, REQUESTS as GATE_REQUESTS, RFID_READS, TAG
 from test_mmu_cycle import history
 from test_partial_grip import draw_record, partial_grip_record
 from test_warmup_recovery import history as warmup_history
@@ -247,6 +247,59 @@ class FluiddGateTests(unittest.TestCase):
         port = GatePort(self.p.clock, replies)
         self.p.mmu.cfs.opener = port.open
         return port
+
+    def test_rfid_cached_colour_is_advisory_and_expires(self):
+        self.start("environment_sensor: CFS\n")
+        self.p.run(self.edit)
+        saved = self.profiles.read_bytes()
+        self.p.run("MMU_SELECT GATE=2")
+        before = self.status()
+        port = self.port(inlet=15, hub=4)
+        port.requests = GATE_REQUESTS + (RFID_READS[0], *GATE_REQUESTS[-2:])
+        port.replies.extend([Frame(1, 0, 2, b"A:" + TAG + b";").encode(), *port.replies[-2:]])
+        self.p.run("MMU_NFC")
+        self.assertIn("No recent", self.p.output[-1])
+        self.assertEqual(port.opened, 0)
+        self.p.run("MMU_NFC GATE=0")
+        after = self.status()
+        for field in ("tool", "gate", "cfs_selected_gate", "cfs_confirmed_gate", "filament", "motion_locked",
+                      "gate_color", "gate_material", "gate_temperature", "gate_spool_id", "cfs_environment"):
+            self.assertEqual(before[field], after[field], field)
+        self.assertEqual(after["cfs_gates"]["rfid"],
+                         dict(gate=0, state="cached", color="E7A18E", material_code="01001"))
+        self.assertIsNone(after["cfs_loaded_slot"])
+        after["cfs_gates"]["rfid"]["color"] = "FFFFFF"
+        for report in ("MMU_NFC", "MMU_NFC DETAILS=1", "MMU_STATUS"):
+            self.p.run(report)
+            self.assertIn("slot 1 (gate 0) cached colour #E7A18E", self.p.output[-1])
+        self.assertNotIn("918273", str(self.p.output) + str(self.status()))
+        self.assertEqual(self.profiles.read_bytes(), saved)
+        self.p.clock.time += 121.
+        self.p.run("MMU_NFC")
+        self.assertIn("No recent", self.p.output[-1])
+        self.assertEqual(self.status()["cfs_gates"], {})
+        self.assertEqual((port.opened, port.closed, port.writes), (1, 1, list(port.requests)))
+
+    def test_rfid_no_scan_no_guess_and_no_default_gate(self):
+        port = self.port()
+        for line in ("MMU_NFC_SCAN GATE=0", "MMU_NFC GATE=4", "MMU_NFC GATE=-1", "MMU_NFC ALL=1",
+                     "MMU_NFC GATE=0 SPIN=1", "MMU_NFC GATE=0 APPLY=1", "MMU_NFC GATE=0 GATE=2"):
+            with self.subTest(line=line), self.assertRaises(gcode.CommandError):
+                self.p.run(line)
+        self.assertEqual(port.opened, 0)
+        port.requests = GATE_REQUESTS + (RFID_READS[0], *GATE_REQUESTS[-2:])
+        port.replies.extend([Frame(1, 0, 2, b"A:unknown;").encode(), *port.replies[-2:]])
+        self.p.run("MMU_NFC GATE=0")
+        self.assertIn("No cached colour", self.p.output[-1])
+        self.assertEqual(self.status()["cfs_gates"]["rfid"], dict(gate=0, state="unknown"))
+        self.assertEqual(port.writes, list(port.requests))
+        self.assertTrue(self.status()["motion_locked"])
+        self.assertFalse(self.profiles.exists())
+        self.p.run("MMU_PAUSE")
+        blocked = self.port()
+        with self.assertRaises(gcode.CommandError):
+            self.p.run("MMU_NFC GATE=0")
+        self.assertEqual(blocked.opened, 0)
 
     def test_fluidd_air_sensor_is_opt_in_and_passive(self):
         obj = "temperature_sensor CFS"
@@ -1783,6 +1836,7 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
             self.clean()
             s = self.status()
             self.assertEqual((s["filament"], s["tool"], s["cfs_confirmed_gate"]), ("Loaded", 2, 2))
+            self.assertEqual(s["cfs_loaded_slot"], 3)
             self.assertEqual((s["cfs_counts"]["loads"], s["cfs_counts"]["unloads"]), (1, 0))
             self.assertEqual(self.writes, [(4, 4, 0), (4, 0, 1)])
             self.assertEqual(self.pos, [188., 285., 40., 150.])

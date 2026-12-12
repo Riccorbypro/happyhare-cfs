@@ -2,6 +2,7 @@
 """Exercise the one-shot gate check with split, scheduled, synthetic serial replies."""
 
 from struct import pack
+import traceback
 import unittest
 from unittest.mock import Mock
 
@@ -19,6 +20,10 @@ REQUESTS = (*TX[:2], INLET, TX[2], BUFFER, WHEEL, INLET, TX[2])
 # Public K1 Max stock proxy capture. See docs/fluidd.md for provenance.
 AIR_READ = bytes.fromhex("f70103ff0a5c")
 AIR_REPLY = bytes.fromhex("f70107000a1a1c00006d")
+# Synthetic address-1 fixtures. Each GET_RFID request carries one slot bit.
+RFID_READS = tuple(bytes.fromhex(s) for s in (
+    "f70104ff02015e", "f70104ff020257", "f70104ff020445", "f70104ff020861"))
+TAG = b"AB125" b"0276" b"B4" b"101001" b"0E7A18E" b"0330" b"918273" b"654321"
 
 
 class GatePort(Endpoint):
@@ -44,6 +49,108 @@ class GateSnapshotTests(unittest.TestCase):
         payloads = (UID, VERSION, *masks, bytes([buffer]), pack(">f", -12.5), *masks)
         port = GatePort(clock, [Frame(1, 0, wire[4], payload).encode() for wire, payload in zip(REQUESTS, payloads)])
         return ReadFirstCfs(None, clock, "fixture", (UID, VERSION), opener=port.open), port
+
+    def rfid_fixture(self, gate, reply):
+        cfs, port = self.fixture(hub=0)
+        port.requests = REQUESTS + (RFID_READS[gate], INLET, TX[2])
+        port.replies.extend((reply, *port.replies[-2:]))
+        return cfs, port
+
+    def test_rfid_single_gate_after_pinning_no_spin_or_private_fields(self):
+        self.assertTrue(set(RFID_READS).isdisjoint(_GateAirSerial.allowed_frames))
+        for gate, letter in enumerate(b"ABCD"):
+            with self.subTest(gate=gate):
+                payload = bytes([letter]) + b":" + TAG + b";"
+                cfs, port = self.rfid_fixture(gate, Frame(1, 0, 2, payload).encode())
+                previous = ReadResult(UID, VERSION, 0)
+                cfs.state, cfs.result = "matched", previous
+                snapshot = read_gates(cfs, rfid_gate=gate)
+                self.assertEqual(snapshot, dict(
+                    inlet_mask=15, hub_mask=0, buffer=0, wheel=-12.5,
+                    rfid=dict(gate=gate, state="cached", color="E7A18E", material_code="01001")))
+                self.assertEqual(port.writes, list(port.requests))
+                self.assertEqual((port.opened, port.closed, cfs.transport, cfs.state), (1, 1, None, "matched"))
+                self.assertIs(cfs.result, previous)
+
+    def test_rfid_sentinels_and_absent_inlet_never_trigger_refresh(self):
+        for state in ("none", "busy", "unknown"):
+            with self.subTest(state=state):
+                cfs, port = self.rfid_fixture(0, Frame(1, 0, 2, f"A:{state};".encode()).encode())
+                self.assertEqual(read_gates(cfs, rfid_gate=0)["rfid"], dict(gate=0, state=state))
+                self.assertEqual(port.writes, list(port.requests))
+        cfs, port = self.fixture(inlet=14, hub=4)
+        self.assertEqual(read_gates(cfs, rfid_gate=0)["rfid"], dict(gate=0, state="empty"))
+        self.assertEqual(port.writes, list(REQUESTS))
+
+    def test_rfid_transport_refuses_preload_and_non_slot_queries(self):
+        cfs, port = self.rfid_fixture(0, Frame(1, 0, 2, b"A:none;").encode())
+
+        def check_allowlist():
+            for command, payload in ((13, b"\x01\x02"), (13, b"\x0f\x00"), (2, b"\x0f"),
+                                     (2, b"\x00"), (2, b"\x02"), (2, b"\x01\x01"), (10, b"")):
+                with self.assertRaises(CfsError):
+                    cfs.transport.write(Frame(1, 0xff, command, payload).encode())
+            self.assertFalse(port.writes)
+
+        def deny_repeat():
+            with self.assertRaises(CfsError):
+                cfs.transport.write(RFID_READS[0])
+
+        write = port.write
+
+        def intercept(data):
+            if data == RFID_READS[0]:
+                cfs.clock.callback = deny_repeat
+            return write(data)
+
+        port.write = intercept
+        cfs.clock.callback = check_allowlist
+        read_gates(cfs, rfid_gate=0)
+        self.assertIsNone(cfs.clock.callback)
+        self.assertEqual(port.writes, list(port.requests))
+
+    def test_invalid_rfid_selection_does_not_open_link(self):
+        for gate, air in ((-1, False), (4, False), (True, False), (False, False),
+                          (0., False), ("0", False), (0, True)):
+            with self.subTest(gate=gate, air=air):
+                cfs, port = self.fixture()
+                with self.assertRaises(CfsError):
+                    read_gates(cfs, internal_air=air, rfid_gate=gate)
+                self.assertEqual((port.opened, port.writes, cfs.state), (0, [], "unread"))
+
+    def test_rfid_bad_frames_and_records_fail_once_without_exposing_tag(self):
+        payload = b"A:" + TAG + b";"
+        good = Frame(1, 0, 2, payload).encode()
+        cases = [None, good + good, good[:-1] + bytes([good[-1] ^ 1]),
+                 Frame(2, 0, 2, payload).encode(), Frame(1, 0x30, 2, payload).encode(),
+                 Frame(1, 0, 3, payload).encode()]
+        for body in (b"B:" + TAG + b";", payload + b"B:none;", payload + b"\x00", payload[:-1],
+                     b"A:PLA;", b"A:" + TAG[:-1] + b";", payload.replace(b"E7A18E", b"X7A18E"),
+                     payload.replace(b"01001", b"01?01"), payload.replace(b"101001", b"201001"),
+                     payload.replace(b"0E7A18E", b"1E7A18E"), payload.replace(b"AB125", b"AB12\xff")):
+            cases.append(Frame(1, 0, 2, body).encode())
+        for index, reply in enumerate(cases):
+            with self.subTest(case=index):
+                cfs, port = self.rfid_fixture(0, reply)
+                with self.assertRaises(CfsError) as failure:
+                    read_gates(cfs, rfid_gate=0)
+                message = "".join(traceback.format_exception(failure.exception)).lower()
+                for private in (TAG[28:34], TAG[34:40]):
+                    self.assertNotIn(private.decode(), message)
+                    self.assertNotIn(private.hex(), message)
+                self.assertEqual(port.writes, list(REQUESTS) + [RFID_READS[0]])
+                self.assertEqual((cfs.state, cfs.result, cfs.transport, port.closed), ("failed", None, None, 1))
+
+    def test_rfid_identity_and_mask_checks_bracket_cached_read(self):
+        for index, data in ((0, UID[::-1]), (1, b"113 OTHER"), (6, b"\x0e"), (7, b"\x04"),
+                            (9, b"\x0e"), (10, b"\x04")):
+            with self.subTest(index=index):
+                cfs, port = self.rfid_fixture(0, Frame(1, 0, 2, b"A:" + TAG + b";").encode())
+                port.replies[index] = Frame(1, 0, port.requests[index][4], data).encode()
+                with self.assertRaises(CfsError):
+                    read_gates(cfs, rfid_gate=0)
+                self.assertEqual(port.writes, list(port.requests[:index+1]))
+                self.assertEqual((cfs.state, cfs.transport, port.closed), ("failed", None, 1))
 
     def test_air_read_is_last_after_pinning_and_gate_recheck(self):
         self.assertEqual(BOX_STATE.encode(), AIR_READ)

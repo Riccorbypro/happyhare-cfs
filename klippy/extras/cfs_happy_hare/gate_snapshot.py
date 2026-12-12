@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Single pinned, read-only gate snapshot under the controller's exclusive lock."""
 
+import re
+
 from .driver import Command, Driver
-from .protocol import CfsError, Frame, LinkError, REQUEST
+from .protocol import CfsError, Frame, LinkError, REQUEST, slot_mask
 from .read_first import ADDRESS, CONNECTIONS, INITIAL_QUIET, ONLINE, VERSION, valid_uid, valid_version
 from .rewind_check import BUFFER, INLET, WHEEL, _RewindCheckSerial
 
@@ -15,7 +17,36 @@ class _GateAirSerial(_RewindCheckSerial):
     allowed_frames = _RewindCheckSerial.allowed_frames | {BOX_STATE.encode()}
 
 
-def _read_snapshot(cfs):
+class _GateRfidSerial(_RewindCheckSerial):
+    """Permit one GET_RFID for the requested gate. Never start preloading."""
+
+    def __init__(self, path, clock, opener, gate):
+        self.request = Frame(ADDRESS, REQUEST, 0x02, bytes([slot_mask(gate)]))
+        self.allowed_frames = self.allowed_frames | {self.request.encode()}
+        super().__init__(path, clock, opener)
+
+    def write(self, data):
+        super().write(data)
+        if data == self.request.encode():
+            self.allowed_frames = _RewindCheckSerial.allowed_frames
+
+
+def _decode_rfid(gate, payload):
+    # Stock 113 returns a letter and a 40-character record or a short
+    # status. Do not retain the tag serial, lot or other identifying data.
+    if not payload.startswith(bytes([ord("A") + gate]) + b":") or not payload.endswith(b";"):
+        raise LinkError("Unexpected CFS RFID slot or delimiter")
+    record = payload[2:-1]
+    if record in (b"busy", b"none", b"unknown"):
+        return dict(gate=gate, state=record.decode("ascii"))
+    match = re.fullmatch(rb"[0-9A-Za-z]{11}1([0-9A-Za-z]{5})0([0-9A-Fa-f]{6})[0-9A-Za-z]{16}", record)
+    if not match:
+        raise LinkError("Unrecognized CFS RFID record")
+    return dict(gate=gate, state="cached", material_code=match[1].decode("ascii"),
+                color=match[2].decode("ascii").upper())
+
+
+def _read_snapshot(cfs, rfid_gate):
     uid, version = cfs.expected_identity
     cfs._require_quiet(INITIAL_QUIET)
     try:
@@ -37,11 +68,22 @@ def _read_snapshot(cfs):
         raise CfsError("CFS inlet or hub changed during the gate check")
     # A strand can remain in the hub after its inlet clears. Report both
     # banks independently without inferring selection, grip or motor idle.
-    return dict(inlet_mask=inlet_mask, hub_mask=hub_mask, buffer=buffer, wheel=wheel)
+    snapshot = dict(inlet_mask=inlet_mask, hub_mask=hub_mask, buffer=buffer, wheel=wheel)
+    if rfid_gate is not None:
+        if not inlet_mask & slot_mask(rfid_gate):
+            snapshot["rfid"] = dict(gate=rfid_gate, state="empty")
+        else:
+            data = cfs._query(cfs.transport.request, lambda data: len(data) in (7, 10, 43))
+            snapshot["rfid"] = _decode_rfid(rfid_gate, data)
+            if inlet() != inlet_mask or hub() != hub_mask:
+                raise LinkError("CFS inlet or hub changed during the RFID read")
+    return snapshot
 
 
-def read_gates(cfs, *, internal_air=False):
+def read_gates(cfs, *, internal_air=False, rfid_gate=None):
     """Open once and always release the adapter. Preserve the separate CFS_READ result."""
+    if rfid_gate is not None and (internal_air or type(rfid_gate) is not int or rfid_gate not in range(4)):
+        raise CfsError("RFID requires a separate read of one gate from 0 to 3")
     pins = cfs.expected_identity
     if (not pins or len(pins) != 2 or not valid_uid(pins[0]) or not valid_version(pins[1])
             or cfs.state not in ("unread", "matched") or cfs.transport is not None
@@ -51,9 +93,12 @@ def read_gates(cfs, *, internal_air=False):
     cfs.state = "reading"
     try:
         try:
-            serial_type = _GateAirSerial if internal_air else _RewindCheckSerial
-            cfs.transport = serial_type(cfs.path, cfs.clock, cfs.opener)
-            snapshot = _read_snapshot(cfs)
+            if rfid_gate is not None:
+                cfs.transport = _GateRfidSerial(cfs.path, cfs.clock, cfs.opener, rfid_gate)
+            else:
+                serial_type = _GateAirSerial if internal_air else _RewindCheckSerial
+                cfs.transport = serial_type(cfs.path, cfs.clock, cfs.opener)
+            snapshot = _read_snapshot(cfs, rfid_gate)
             if internal_air:
                 # _query validates address, CRC, function and success status.
                 # In particular, 0x30 reports events, not temperature/humidity.
@@ -66,6 +111,10 @@ def read_gates(cfs, *, internal_air=False):
         cfs.result = None
         if cfs.state != "stopped":
             cfs.state = "failed"
+        if rfid_gate is not None:
+            # A malformed reply or duplicate may still contain a spool serial.
+            message = str(error).partition(" (RX=")[0] if isinstance(error, CfsError) else "Serial unavailable"
+            raise LinkError("CFS RFID check failed. " + message) from None
         if isinstance(error, CfsError):
             raise
         raise LinkError("CFS serial unavailable during the gate check") from error

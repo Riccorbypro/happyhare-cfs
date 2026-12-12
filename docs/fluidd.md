@@ -229,6 +229,54 @@ continuous toolhead presence, then advances after grip. A fault clears
 in-progress positions. `mmu.last_toolchange` reports the last successful
 transition since startup. Check `motion_locked` separately from `action`.
 
+## Read a cached RFID colour
+
+With the pinned Klippy backend and the printer idle, use the Fluidd
+console. For **physical slot 1** run
+
+```gcode
+MMU_NFC GATE=0
+```
+
+Happy Hare gates 0, 1, 2 and 3 correspond to physical slots 1, 2, 3 and
+4 regardless of the tool map. This reads just the specified slot's cache.
+The CFS does not report the age of the tag. Compare the colour with the
+spool before changing a gate profile. The read never selects a tool,
+saves a spool ID, changes temperatures or authorizes a load.
+
+* A cached result shows `#RRGGBB` and the material code. Use `MMU_NFC`
+  or `MMU_STATUS` to see it again without opening the port.
+* A clear inlet skips the tag request. `none`, `unknown` and `busy` carry
+  no usable colour. There is no retry or fallback to a saved profile.
+  A fresh [stock RFID scan](https://store.creality.com/blogs/all/creality-cfs-main-functions-and-workflow)
+  can rotate a spool. This command leaves scanning and preloading disabled.
+* Moonraker exposes `mmu.cfs_gates.rfid` until the next snapshot,
+  invalidation or 120 seconds after the query. Only a `cached` result has
+  `color` (six hex digits) and `material_code`. Spool serials stay out of
+  the report. A wrong slot, bad frame or unrecognised format fails the
+  check. Inspect the connection and restart Klippy while idle before
+  another attempt.
+
+The CFS front digit identifies the box. No independent digit command
+has been verified on the stock unit. Keep its RS-485 address unchanged.
+For a software display use `mmu.cfs_loaded_slot` or the loaded slot in
+`MMU_STATUS`. The field is 1–4 after a confirmed load and null when the
+path is empty, uncertain or changing. Selecting a tool or seeing filament
+at a switch cannot establish a load.
+
+### RFID protocol evidence
+
+The [113 reference image](stock-cfs-113-motion-audit.md) builds the
+requested letter records at `0x0800cec8`. The helper at `0x0800c44c`
+returns a status or copies 40 bytes from the slot cache. Each request
+here uses one bit in `0x02`, after pinned identity and stable inlet and
+hub reads. Both masks must still match after the reply. There is no
+`0x0d` command. See the [K1 stock refresh sequence](https://github.com/CrealityOfficial/K1_Series_Klipper/blob/aa37c0b2ed4312794589ffd5fdd6bdd4a4cc492a/config/K1_MAX_CR4CU220812S12/box.cfg#L97-L104)
+and the [community record layout](https://github.com/AFCProject/AFC-Klipper-Add-On/blob/c95258bd1942d36a0dd80a0103cb9adf0dbf91aa/extras/AFC_CFS.py#L441-L474).
+The supported record has a six-character material field beginning with
+`1` and a seven-character colour field beginning with `0`. The tag,
+reply frames and slot combinations in the offline tests are synthetic.
+
 ## Internal air temperature and humidity
 
 To show the air **inside the CFS**, add the following option to the existing

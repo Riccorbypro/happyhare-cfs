@@ -18,6 +18,7 @@ COMMANDS = {
     "MMU_SENSORS": "Report cached CFS switches and local input levels without opening the adapter",
     "MMU_CHECK_GATE": "Read the pinned CFS inlet, hub, buffer and wheel sensors without moving",
     "MMU_CHECK_GATES": "Refresh all four CFS gates without moving",
+    "MMU_NFC": "Show last RFID result or read one CFS cache with GATE=0..3 without spinning",
     "MMU_SELECT": "Select a CFS gate in the MMU panel without moving filament",
     "MMU_GATE_MAP": "Show or edit CFS gate profiles without changing sensor status or heater targets",
     "MMU_SLICER_TOOL_MAP": "Begin a manual Fluidd tool map update",
@@ -202,6 +203,11 @@ class GatePanel:
         try:
             command = gcmd.get_command()
             keys = set(gcmd.get_command_parameters())
+            if command == "MMU_NFC" and keys <= {"DETAILS"}:
+                gcmd.get_int("DETAILS", 0, minval=0, maxval=1)
+                current = self.status(self.host.reactor.monotonic())["cfs_gates"]
+                gcmd.respond_info(self._rfid_report(current.get("rfid")))
+                return
             if (command == "MMU_SENSORS" or command == "MMU_GATE_MAP" and keys <= {"DETAILS"}
                     or command == "MMU_TTG_MAP" and keys <= {"DETAIL"}
                     or command == "MMU_ENDLESS_SPOOL" and not keys):
@@ -250,6 +256,10 @@ class GatePanel:
                 raise CfsError("Close the empty-path prompt before changing the MMU selection or map")
             if command in MAP_COMMANDS:
                 self._mapping(gcmd, keys, pending)
+            elif command == "MMU_NFC":
+                if keys != {"GATE"} or re.split(r"[;#]", gcmd.get_commandline(), maxsplit=1)[0].count("=") != 1:
+                    raise CfsError("Use MMU_NFC GATE=0..3 for a single cached tag read")
+                self._check(gcmd, rfid_gate=gcmd.get_int("GATE", minval=0, maxval=3))
             elif command == "MMU_RECOVER":
                 self._recover(gcmd, keys)
             elif command == "MMU_GATE_MAP":
@@ -328,9 +338,19 @@ class GatePanel:
         since = "reset" if self.counts_reset else "Klippy startup"
         return f"Happy Hare MMU since {since}. " + ", ".join(f"{k}={v}" for k, v in self.counts.items())
 
+    def _loaded_slot(self):
+        selection = self.host.selection
+        if (selection.path == FilamentPath.LOADED and selection.gate in range(4)
+                and self.host._motion is None and not (self.host.native and self.host.native.current)):
+            return selection.gate + 1
+        return None
+
     def route(self):
         host = self.host
         parts = ["Path " + host.selection.path.name.lower()]
+        slot = self._loaded_slot()
+        if slot is not None:
+            parts.append(f"Loaded CFS slot {slot}")
         for key, title, labels in (
             ("toolhead_runout_pin", "Arrival", ("clear", "present")),
             ("cutter_pin", "Cutter", ("released", "triggered")),
@@ -370,13 +390,25 @@ class GatePanel:
         if self.host.native:
             self.host.native.offer_empty(self.snapshot, tool)
 
-    def _check(self, gcmd, checked_gate=None):
+    @staticmethod
+    def _rfid_report(tag):
+        if not tag:
+            return "No recent CFS RFID result. Use MMU_NFC GATE=0..3 to read one slot."
+        label = f"CFS RFID slot {tag['gate']+1} (gate {tag['gate']})"
+        if tag["state"] == "empty":
+            return f"{label} inlet clear. Skipped the tag read."
+        if tag["state"] != "cached":
+            return f"{label} reported {tag['state']}. No cached colour available."
+        return (f"{label} cached colour #{tag['color']}, material code {tag['material_code']}. "
+                "Tag age unknown. Profile unchanged.")
+
+    def _check(self, gcmd, checked_gate=None, *, rfid_gate=None):
         self.snapshot = None
         air = self.host.air if gcmd.get_command() in ("MMU_CHECK_GATE", "MMU_CHECK_GATES") else None
         if air:
             air.clear()
         try:
-            reading = read_gates(self.host.hardware, internal_air=bool(air))
+            reading = read_gates(self.host.hardware, internal_air=bool(air), rfid_gate=rfid_gate)
             self._require_idle(check=True)
             if self.host.native:
                 self.host.native.check_snapshot(reading)
@@ -417,8 +449,9 @@ class GatePanel:
         route = str(reading["hub_gate"] + 1) if reading["hub_gate"] >= 0 else "empty"
         age = int(eventtime - reading["captured_at"])
         label = "Motion locked" if self.host.locked() else "Manual commands ready"
+        tag = " " + self._rfid_report(reading["rfid"]) if "rfid" in reading else ""
         return (f"CFS occupied inlets: {slots}. Hub: {route}. Buffer: {reading['buffer_name']}. "
-                f"Wheel: {reading['wheel']:.6f} mm. Sample age: {age} s. {label}.{air}")
+                f"Wheel: {reading['wheel']:.6f} mm. Sample age: {age} s. {label}.{air}{tag}")
 
     def status(self, eventtime):
         # Never open the adapter on a status subscription, restart or timer.
@@ -460,6 +493,8 @@ class GatePanel:
             mask = current["inlet_mask"] | current["hub_mask"]
             gates = [GATE_AVAILABLE if mask & (1 << i) else GATE_EMPTY for i in range(4)]
             current = dict(current, inlet_present=current["inlet_present"].copy())
+            if "rfid" in current:
+                current["rfid"] = current["rfid"].copy()
             sensors.update(mmu_gate=bool(current["hub_mask"]), filament_compression=current["buffer"] == 1,
                            filament_tension=current["buffer"] == 2)
             feedback = BUFFER_NAMES[current["buffer"]]
@@ -472,6 +507,7 @@ class GatePanel:
         sensors.update(mmu_entry=sensors["mmu_pre_gate"], mmu_shared_exit=sensors["mmu_gate"],
                        mmu_exit=bool(current["hub_mask"] & (1 << gate)) if current and gate in range(4) else None)
         return {"gate_status": gates, "cfs_gates": current or {}, "cfs_selected_gate": self.target,
+                "cfs_loaded_slot": self._loaded_slot(),
                 "cfs_print_map_blocked": self.print_map_blocked,
                 "cfs_sensor_gate": gate,
                 "sensors": sensors, "sync_feedback_state": feedback, "spoolman_support": "off",

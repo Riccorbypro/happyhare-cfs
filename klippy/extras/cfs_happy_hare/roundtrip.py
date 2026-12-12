@@ -8,12 +8,12 @@ from math import isfinite
 import time
 
 from .arrival_trial import _READS, _TrialSerial, _steady_wheel
-from .driver import Command, Retract, WireProfile
+from .driver import Command, Feed, Retract, WireProfile
 from .load_operator import PETG_TARGET, PROFILE, _LoadDriver
 from .nozzle_trial import NozzleDriver, NozzleSerial, _IDLE, _STATE, _wire
 from .protocol import CfsError, LinkError, Session
 from .read_first import ADDRESS, INITIAL_QUIET, REPLY_TIMEOUT, SerialIO
-from .slot3_rewind import STOPPED_SPAN_MM
+from .slot3_rewind import MAX_SAMPLE_GAP, POLL_SECONDS, QUIET_SECONDS, STOPPED_SPAN_MM
 from .unit import Action, Extrusion, Path, Selection
 
 
@@ -21,18 +21,20 @@ class Observation(Enum):
     START = auto()
     FINISH = auto()
     ARRIVAL = auto()
+    OUTPUT = auto()
 
 
-def _source(record, layout):
+def _source(record, layout, *, history=False):
     data = json.loads(record)
     mmu = data["mmu"]
-    if not (0 <= time.time() - data["recorded"] <= 1800
+    if not (0 < data["recorded"] <= time.time()
+            and (history or time.time() - data["recorded"] <= 1800)
             and layout.k1_purge_bucket and layout.safe_z >= 40 and layout.safe_y == 285
             and layout.cut_start_position == (39., 290.) and layout.cut_position == (39., 302.)
             and layout.purge_position == (188., 303.5)
             and layout.toolhead_runout_pin == "!ToolHead:PC14" and layout.cutter_pin == "ToolHead:PC13"
             and mmu["motion_locked"] is True
-            and mmu["cfs_serial_open"] is False and mmu["filament"] == "Unknown"
+            and mmu["cfs_serial_open"] is False and (history or mmu["filament"] == "Unknown")
             and mmu["ttg_map"] == [0, 1, 2, 3] and mmu["cfs_sensor_levels"]["toolhead_runout_pin"] is True
             and mmu["cfs_sensor_levels"]["cutter_pin"] is False):
         raise CfsError("Invalid or stale slot 3 path or layout")
@@ -123,7 +125,7 @@ def _prompt(owner, stage, deadline):
     owner.cycle["stage"] = stage.name
     if not owner.host._rewind_operator.wait(stage, min(deadline, owner.clock.now() + 150.),
                                             owner._active, proof=owner._witness_proof):
-        raise CfsError("Missing operator stop observation after " + stage.name)
+        raise CfsError("Missing operator confirmation at " + stage.name)
     owner._active()
     owner.cycle["stage"] = stage.name + "_confirmed"
 
@@ -192,29 +194,65 @@ def _stroke(owner, adapter, deadline):
 
 def _route(driver, hub, buffers):
     driver.mode(0)
-    if driver.connection_mask() != hub or driver.inlet_mask() != 15 or driver.buffer_state() not in buffers:
-        raise CfsError("Unexpected hub, inlet or buffer during geared unload")
+    if driver.connection_mask() != hub:
+        raise CfsError("Unexpected hub during geared unload")
+    if driver.inlet_mask() != 15:
+        raise CfsError("Unexpected inlet during geared unload")
+    if driver.buffer_state() not in buffers:
+        raise CfsError("Unexpected buffer during geared unload")
 
 
-def _settle(owner, driver, hub, buffers):
+def _settle(owner, driver, hub, buffers, *, pull_from=None):
+    """Observe filament settling only. This is not a shaft-speed measurement."""
     clock = owner.clock
-    started = since = last = clock.now()
-    first = low = high = driver.wheel_position()
-    while clock.now() - started < 12.:
-        clock.sleep(.1)
+    stage = "START" if pull_from is not None else "FINISH"
+    report = owner.cycle[stage.lower() + "_settle"] = dict(max_gap_seconds=0.)
+    started = last = clock.now()
+    deadline = started + 12.
+    first = None
+    while clock.now() < deadline:
+        owner._active()
         _route(driver, hub, buffers)
         position = driver.wheel_position()
+        owner._active()
         now = clock.now()
-        if abs(position - first) > .25 or now - last > .35:
-            raise CfsError("Unexpected wheel travel or sample gap after retract")
+        elapsed, gap = now - started, now - last
+        report.update(seconds=elapsed, wheel=position, max_gap_seconds=max(gap, report["max_gap_seconds"]))
+        if not 0. <= gap <= MAX_SAMPLE_GAP:
+            raise CfsError(f"Wheel sample gap after {stage}")
+        if now > deadline:
+            break
         last = now
+        if first is None:
+            first = anchor = peak = trough = low = high = position
+            report["first_wheel"] = first
+            since = now
+        if pull_from is not None:
+            # Increasing wheel means reverse. Permit only initial spring-back
+            # under tension, never a renewed pull or drift of the quiet band.
+            if not 1. <= position - pull_from <= 32.:
+                raise CfsError("START signed reverse travel outside 1 to 32 mm")
+            peak, trough = max(peak, position), min(trough, position)
+            report["relaxation_mm"] = max(report.get("relaxation_mm", 0.), peak - position)
+            if peak - position > 1.:
+                raise CfsError("Excessive wheel relaxation after START")
+            if position - trough > .25:
+                raise CfsError("Unexpected continued reverse travel after START")
+            if elapsed < 1.:
+                anchor = position
+            elif abs(position - anchor) > .25:
+                raise CfsError("Unexpected late wheel travel after START")
+        elif abs(position - first) > .25:
+            raise CfsError("Unexpected wheel travel after FINISH")
         low, high = min(low, position), max(high, position)
         if high - low > STOPPED_SPAN_MM:
             low = high = position
             since = now
-        if now - since >= 1.:
+        report.update(span_mm=high-low, quiet_seconds=now-since)
+        if now - since >= QUIET_SECONDS:
             return position
-    raise CfsError("No stationary wheel window after retract")
+        clock.sleep(min(POLL_SECONDS, deadline - now))
+    raise CfsError(f"No stationary wheel window after {stage}")
 
 
 def _unchanged(owner, driver, position, hub, buffers):
@@ -230,6 +268,8 @@ def _cut_and_pull(owner, adapter, deadline, link, driver):
     clock, report = owner.clock, owner.cycle
     _route(driver, 4, (0,))
     base = _steady_wheel(driver, clock, STOPPED_SPAN_MM)
+    if owner.starting_wheel is not None and abs(base - report["windows"]["before_cut"]["wheel"]) > STOPPED_SPAN_MM:
+        raise CfsError("Slot 3 moved before the cutting sequence")
     with _hot(owner, deadline):
         _unchanged(owner, driver, base, 4, (0,))
         _stroke(owner, adapter, deadline)
@@ -247,14 +287,12 @@ def _cut_and_pull(owner, adapter, deadline, link, driver):
     if driver.retract(2, Retract.START, deadline=start + 7.):
         raise CfsError("Invalid geared retract START reply")
     report["start_seconds"] = clock.now() - start
-    pulled = _settle(owner, driver, 4, (2,))
+    pulled = _settle(owner, driver, 4, (2,), pull_from=base)
     report.update(start_wheel=pulled, start_mm=pulled-base)
-    if not 1. <= pulled - base <= 32.:
-        raise CfsError("START did not establish a bounded reverse pull")
     return pulled
 
 
-def _unload(owner, adapter, deadline, link, driver):
+def _unload(owner, adapter, deadline, link, driver, *, check_boundary=None):
     clock, report = owner.clock, owner.cycle
     if owner.pull is None:
         pulled = _cut_and_pull(owner, adapter, deadline, link, driver)
@@ -265,7 +303,10 @@ def _unload(owner, adapter, deadline, link, driver):
         adapter.park_for_load(deadline)
         owner.parked = tuple(owner.head.get_position()[:3])
         _unchanged(owner, driver, pulled, 4, (2,))
-    _prompt(owner, Observation.START, deadline)
+    if check_boundary is None:
+        _prompt(owner, Observation.START, deadline)
+    else:
+        check_boundary(Observation.START, driver, pulled)
     _unchanged(owner, driver, pulled, 4, (2,))
     with _hot(owner, deadline) as heater:
         _unchanged(owner, driver, pulled, 4, (2,))
@@ -299,9 +340,13 @@ def _unload(owner, adapter, deadline, link, driver):
         if owner.filament.level is not False or tuple(level for _, level in edges) != (False,):
             raise CfsError("PC14 did not stay clear after the geared rewind")
     cleared()
-    _prompt(owner, Observation.FINISH, deadline)
+    if check_boundary is None:
+        _prompt(owner, Observation.FINISH, deadline)
+    else:
+        check_boundary(Observation.FINISH, driver, parked)
     _unchanged(owner, driver, parked, 0, (0, 2))
     cleared()
+    owner.clear_checkpoint = owner.filament.checkpoint()
     report["cleared"] = True
     owner.host.commit(Selection(Path.EMPTY, 2, 2))
 
@@ -329,34 +374,61 @@ def _print_job_runout(owner):
         owner.host.gcode.run_script_from_command(f"SET_FILAMENT_SENSOR SENSOR=toolhead_sensor SMART={prior}")
 
 
-def round_trip(owner, adapter, deadline):
+class _ReloadSerial(_TrialSerial):
+    def __init__(self, owner):
+        self.owner = owner
+        hw = owner.host.hardware
+        super().__init__(hw.path, owner.clock, self._check, hw.opener, trace=owner.trace, allow_setup=False)
+
+    def _check(self):
+        # Losing the local client must not strand an active stage 4 feed.
+        # Only stage 5 polls and the guarded stage 6 can follow it on this link.
+        active = self._stage in (Feed.PREPARE, Feed.ADVANCE)
+        return self.owner._active(finishing_feed=active)
+
+    def _advance(self, stage):
+        if stage in (Feed.START, Feed.PREPARE):
+            switch = self.owner.filament
+            if switch.level is not False or switch.edges_after(self.owner.clear_checkpoint):
+                raise CfsError("PC14 changed between geared rewind and feed")
+        super()._advance(stage)
+
+
+def _reload(owner, adapter, deadline, *, check_boundary=None):
     hw, clock = owner.host.hardware, owner.clock
+    owner._active()
+    adapter._require_parked(deadline)
+    owner.cycle["stage"] = "feed"
+    owner.host.commit(Selection(Path.UNKNOWN))
+    with _connected(owner, _ReloadSerial(owner)) as session:
+        owner._arrival(_LoadDriver(session, PROFILE, owner.trace))
+    if check_boundary is None:
+        _prompt(owner, Observation.ARRIVAL, deadline)
+    link = NozzleSerial(hw.path, clock, owner._active, hw.opener)
+    with _connected(owner, link) as session:
+        driver = NozzleDriver(session, PROFILE)
+        if check_boundary is not None:
+            check_boundary(Observation.ARRIVAL, driver, owner.result["wheel"])
+        owner.cycle["grip_anchor"] = _unchanged(owner, driver, owner.result["wheel"], 4, (1,))
+        owner.cycle["stage"] = "grip"
+        owner._capture(driver, adapter, deadline)
+        owner.refilled = True
+        owner.previous_e = 0
+        owner.start_buffer = 0
+        owner.anchor = _steady_wheel(driver, clock, STOPPED_SPAN_MM)
+        owner.cycle["stage"] = "purge"
+        owner._capture(driver, adapter, deadline, nozzle=link)
+    owner._active()
+    owner.parked = None
+    adapter.leave_purge(deadline)
+
+
+def round_trip(owner, adapter, deadline):
     owner.host.commit(Selection(Path.UNKNOWN))
     with _print_job_runout(owner):
         link = _UnloadSerial(owner)
         with _connected(owner, link) as session:
             driver = NozzleDriver(session, WireProfile(REPLY_TIMEOUT, 30., PROFILE.feed_args))
             _unload(owner, adapter, deadline, link, driver)
-        owner._active()
-        owner.cycle["stage"] = "feed"
-        owner.host.commit(Selection(Path.UNKNOWN))
-        with _connected(owner, _TrialSerial(hw.path, clock, owner._active, hw.opener,
-                                            trace=owner.trace, allow_setup=False)) as session:
-            owner._arrival(_LoadDriver(session, PROFILE, owner.trace))
-        _prompt(owner, Observation.ARRIVAL, deadline)
-        link = NozzleSerial(hw.path, clock, owner._active, hw.opener)
-        with _connected(owner, link) as session:
-            driver = NozzleDriver(session, PROFILE)
-            owner.cycle["grip_anchor"] = _unchanged(owner, driver, owner.result["wheel"], 4, (1,))
-            owner.cycle["stage"] = "grip"
-            owner._capture(driver, adapter, deadline)
-            owner.refilled = True
-            owner.previous_e = 0
-            owner.start_buffer = 0
-            owner.anchor = _steady_wheel(driver, clock, STOPPED_SPAN_MM)
-            owner.cycle["stage"] = "purge"
-            owner._capture(driver, adapter, deadline, nozzle=link)
-        owner._active()
-        owner.parked = None
-        adapter.leave_purge(deadline)
+        _reload(owner, adapter, deadline)
         owner.cycle["stage"] = "complete"

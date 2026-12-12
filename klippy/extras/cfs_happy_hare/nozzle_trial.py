@@ -10,7 +10,7 @@ from .arrival_trial import _READS
 from .driver import Command, Driver
 from .protocol import CfsError, Frame, LinkError, REQUEST
 from .read_first import ADDRESS, SerialIO
-from .slot3_rewind import STOPPED_SPAN_MM
+from .slot3_rewind import MAX_SAMPLE_GAP, QUIET_SECONDS, STOPPED_SPAN_MM
 from .unit import Action, Extrusion
 
 
@@ -264,7 +264,7 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
 
     def observe(*, first_refill=False):
         nonlocal best
-        start = clock.now()
+        start = last = clock.now()
         stable = None
         while True:
             supervisor._active()
@@ -274,12 +274,16 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
             state = driver.buffer_state()
             progress = origin - driver.wheel_position()
             moved = report["commanded_mm"]
-            report["samples"].append(dict(t=clock.now(), buffer=state, forward_mm=progress, e=moved))
+            now = clock.now()
+            report["samples"].append(dict(t=now, buffer=state, forward_mm=progress, e=moved))
             if watch:
+                if not 0 <= now - last <= MAX_SAMPLE_GAP:
+                    raise CfsError("Gap in slot 3 refill observations")
+                if now - start >= 1.8:
+                    raise CfsError("No qualifying slot 3 refill within the observation window")
+                last = now
                 if watch.observe(report["samples"][-1]):
                     return
-                if clock.now() - start >= 1.8:
-                    raise CfsError("No qualifying slot 3 refill within the observation window")
                 clock.sleep(.05)
                 continue
             # Compare cumulative E to signed wheel movement, allowing a buffer
@@ -361,22 +365,28 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
 def _idle_window(supervisor, driver, origin, peak):
     """Allow bounded spring-back only in verified IDLE. End on a full quiet second."""
     clock, report = supervisor.clock, supervisor.nozzle
-    start = stable = clock.now()
-    low = high = origin - peak
+    start = last = clock.now()
+    stable = None
     while clock.now() - start < 12.:
         supervisor._active()
         driver.mode(0)
         if driver.connection_mask() != 4 or driver.inlet_mask() != supervisor.inlets:
             raise CfsError("Route changed while awaiting idle")
         state, wheel = driver.buffer_state(), driver.wheel_position()
+        now = clock.now()
+        if not 0 <= now - last <= MAX_SAMPLE_GAP:
+            raise CfsError("Gap in IDLE wheel observations")
+        last = now
         if state == 2 or not -.003 <= wheel - (origin - peak) <= .25:
             raise CfsError("Unexpected tension or wheel travel in IDLE")
+        if stable is None:
+            stable, low, high = now, wheel, wheel
         low, high = min(low, wheel), max(high, wheel)
         if high - low > STOPPED_SPAN_MM:
             stable, low, high = clock.now(), wheel, wheel
-        if clock.now() - stable >= 1.:
+        if now - stable >= QUIET_SECONDS:
             report.update(buffer=state, wheel_span=high-low, forward_mm=origin-wheel,
-                          settled_seconds=clock.now()-stable)
+                          settled_seconds=now-stable, idle_wheel=wheel)
             return
         clock.sleep(.1)
     raise CfsError("No stationary wheel window in IDLE")

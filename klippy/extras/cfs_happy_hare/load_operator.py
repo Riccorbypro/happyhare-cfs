@@ -34,7 +34,8 @@ MAX_FEED_MM = 1043.
 SETTLING = SettlingLimits(STOPPED_SPAN_MM, 2.5, 24.1)
 PETG_TARGET = 260.
 NOZZLE_RECORDS = {"NOZZLE": "grip_record", "CONTINUE": "stopped_record", "PRIME": "refill_record"}
-CYCLE_STEPS = {"ROUNDTRIP": "LOADED_AT_CUTOFF", "AFTER_PULL": "QUIET_AT_CUTOFF"}
+CYCLE_STEPS = {"ROUNDTRIP": "LOADED_AT_CUTOFF", "AFTER_PULL": "QUIET_AT_CUTOFF",
+               "MMU_CYCLE": "LOADED_AT_CUTOFF"}
 
 
 class _LoadDriver(_TrialDriver):
@@ -83,6 +84,9 @@ class AttendedLoad:
         self._witness_proof = None
         self.cycle = {}
         self.pull = None
+        self.starting_wheel = None
+        self._cycle_client = None
+        self.clear_checkpoint = None
         self.cutting = False
         self.heating = False
         self.checkpoint = None
@@ -98,7 +102,9 @@ class AttendedLoad:
 
     def _guard(self):
         host = self.host
+        bypass = host.cfs_inputs.get("bypass_runout_pin")
         if (host._motion is not None or host.pause_resume.is_paused
+                or (bypass is not None and bypass.level is not False)
                 or host.cfs.state in ("stopped", "reading", "failed")
                 or list(host.ttg_map) != [0, 1, 2, 3] or not host.hardware.layout.k1_purge_bucket
                 or self._status("print_stats")["state"] != "standby"
@@ -106,22 +112,25 @@ class AttendedLoad:
                 or self._status("extruder")["target"] != (PETG_TARGET if self.heating else 0)
                 or (not self.cutting and host.cfs_inputs["cutter_pin"].level is not False)
                 or not set("xyz").issubset(self._status("toolhead")["homed_axes"])):
-            raise CfsError("Lost idle, homing, cutter, heat or tool map conditions")
+            raise CfsError("Lost idle, homing, cutter, bypass, heat or tool map conditions")
         if self.parked is not None and tuple(self.head.get_position()[:3]) != self.parked:
             raise CfsError("Bucket position changed")
         if self.checkpoint is not None and (self.filament.level is not True
                                             or self.filament.edges_after(self.checkpoint)):
             raise CfsError("PC14 did not stay present after arrival")
 
-    def _active(self):
+    def _active(self, *, finishing_feed=False):
         self.host._slot3_trial._check_deadline()
+        if (self.starting_wheel is not None and not finishing_feed
+                and (self._cycle_client is None or self._cycle_client.is_closed())):
+            raise CfsError("Lost the supervised MMU cycle client")
         self._guard()
         return True
 
     def witness(self, request):
         """The same local operator can end PRIME early on visible nozzle output."""
         proof = request.get_str("proof", "")
-        if (self._witness_proof is None or not proof.isascii() or self.output_seen
+        if (self.starting_wheel is not None or self._witness_proof is None or not proof.isascii() or self.output_seen
                 or self.host._slot3_trial.state != "running" or not self.nozzle.get("commanded_mm")
                 or self.nozzle.get("idle_ack") or not compare_digest(self._witness_proof, proof)):
             request.send(dict(accepted=False))
@@ -134,6 +143,8 @@ class AttendedLoad:
         try:
             host = self.host
             host._require_slot3_host_idle()
+            if host._slot3_trial.state == "offered":
+                raise CfsError("A supervised operation is already reserved")
             confirmations = dict(ARRIVAL="CLEAR_AT_CUTOFF", GRIP="QUIET_AT_CUTOFF", **CYCLE_STEPS,
                                  **dict.fromkeys(NOZZLE_RECORDS, "AT_CUTOFF"))
             if (op not in confirmations or request.get_str("confirmation") != confirmations[op]
@@ -150,10 +161,15 @@ class AttendedLoad:
             elif op in CYCLE_STEPS:
                 from .roundtrip import require_loaded, require_pull
                 if (host._slot3_trial.state != "unavailable" or self.filament.level is not True
-                        or self._status("extruder")["temperature"] > 50.):
+                        or not 0 < self._status("extruder")["temperature"] <= 50.):
                     raise CfsError("Round trip requires a fresh cold controller with PC14 occupied")
                 self.pull = None
-                if op == "AFTER_PULL":
+                if op == "MMU_CYCLE":
+                    from .mmu_cycle import prior_wheel
+                    if request.get_str("supervision") != "WATCHING_BOTH_STOPS":
+                        raise CfsError("The continuous cycle requires supervision at both stops")
+                    self.starting_wheel = prior_wheel(request.get_str("loaded_record"), host.hardware.layout)
+                elif op == "AFTER_PULL":
                     self.pull = require_pull(request.get_str("pull_record"), host.hardware.layout)
                 else:
                     require_loaded(request.get_str("loaded_record"), host.hardware.layout)
@@ -183,6 +199,22 @@ class AttendedLoad:
             return
         request.send(dict(accepted=True, permit=permit))
 
+    def run_cycle(self, request):
+        """Keep the complete normal-command pair inside one Kalico G-code lock."""
+        host = self.host
+        try:
+            with host.gcode.get_mutex():
+                host._require_slot3_host_idle()
+                self._cycle_client = request.get_client_connection()
+                try:
+                    host._slot3_trial.run("MMU_CYCLE", request.get_str("permit", ""))
+                finally:
+                    self._cycle_client = None
+        except (CfsError, OSError, ImportError, host.gcode.error) as error:
+            request.send(dict(complete=False, reason=str(error)))
+            return
+        request.send(dict(complete=True))
+
     def run(self, op, deadline):
         host = self.host
         self._active()
@@ -194,6 +226,9 @@ class AttendedLoad:
         if op in CYCLE_STEPS:
             from .roundtrip import round_trip
             try:
+                if op == "MMU_CYCLE":
+                    from .mmu_cycle import SupervisedCycle
+                    return SupervisedCycle(self, adapter, deadline).run()
                 return round_trip(self, adapter, deadline)
             finally:
                 self._witness_proof = None
@@ -253,12 +288,18 @@ class AttendedLoad:
         unit.confirm_empty()
         unit.rest = driver.buffer_state()
         self.inlets = driver.inlet_mask()
+        if self.clear_checkpoint is not None and self.inlets != 15:
+            raise CfsError("Inlet mask changed before slot 3 reload")
         if unit.rest not in (0, 2) or self.inlets & 4 == 0:
             raise CfsError("Unexpected empty-path buffer or missing slot 3")
         unit.origin = _steady_wheel(driver, self.clock, STOPPED_SPAN_MM)
         self.trace.record("baseline", wheel=unit.origin, buffer=unit.rest, inlets=self.inlets)
         if self.filament.edges_after(baseline) or driver.inlet_mask() != self.inlets:
             raise CfsError("The parked path changed")
+        if self.clear_checkpoint is not None and (
+                self.filament.edges_after(self.clear_checkpoint)
+                or abs(unit.origin - self.cycle["finish_wheel"]) > STOPPED_SPAN_MM):
+            raise CfsError("The slot 3 path changed between unload and feed")
         result = unit.observe_slot3_arrival()
         self.trace.deadline = None
         if (driver.inlet_mask() != self.inlets or result["buffer_state"] != 1
@@ -298,6 +339,7 @@ class AttendedLoad:
             self.heating = True
             heater.set_temp(PETG_TARGET)
             stable = None
+            heating_deadline = min(self.clock.now() + 150., deadline - (120. if nozzle is not None else 15.))
             while True:
                 if self._observe(driver, allow_tension=expected == 2) != expected:
                     raise CfsError("Buffer changed during heating")
@@ -311,7 +353,7 @@ class AttendedLoad:
                     stable = now
                 elif now - stable >= 3.:
                     break
-                if now >= deadline - (120. if nozzle is not None else 15.):
+                if now >= heating_deadline:
                     raise CfsError("PETG temperature did not stabilize")
                 self.clock.sleep(.25)
 

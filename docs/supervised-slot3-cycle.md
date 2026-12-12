@@ -7,6 +7,112 @@ left filament in the gears and nozzle. Treat it as loaded even though
 Happy Hare reports Unknown. The cold rewind below applies only before
 gear engagement.
 
+## Paired Happy Hare commands
+
+**Tested offline only.** The next supervised trial uses one local permit
+for the two lines below. Kalico dispatches them under one G-code lock
+through the registered Happy Hare external filament handlers. The helper
+supplies the lines. Pasting them into a console cannot start a cycle.
+
+```gcode
+MMU_UNLOAD RESTORE=0
+MMU_LOAD TOOL=2 RESTORE=0
+```
+
+This profile is specific to Johnny's orange PETG, slot 3 (T2, gate 2),
+PC14, PC13 and the previously checked K1 Max route. It starts from the
+filament left in the nozzle by the completed cycle. It cannot start
+empty, switch slots or run a print. The heater target is 260 °C during
+the heated steps. The head crosses in X in front of the rear hardware
+at Z40 or higher, stays over the bucket between commands, then leaves
+straight along Y to Y285 and waits one second for the hopper.
+
+### Before the first supervised run
+
+1. After approval, install and verify the tested overlay with Klippy
+   stopped. Keep the existing single-owner configuration and AFC disabled.
+   Restart cold and check for ready, standby, no active job, heaters off,
+   PC14 present, cutter released, normal motion locked and adapter closed.
+2. Confirm slot 3 is still loaded from the last successful purge, no paths
+   have been disturbed, the spool can turn both ways, PTFE is seated and
+   the buffer rests neutral. Use the original private successful
+   `after_pull` or `mmu_cycle` output. A failed run or a changed path
+   requires inspection. Never recreate history or remove a used marker.
+3. Confirm the nozzle, plate, cutter, bucket and route are clear. Keep
+   the operator at both stops. Home cold and verify XYZ homing in front
+   of the rear service strip. The helper does not home. Confirm that
+   the operator can observe the spool, drive sounds and nozzle output.
+
+**Continuous supervision is essential.** Stop the printer for contact,
+cutter trouble or extrusion faults. Cut CFS power immediately for a snag,
+loose loops, grinding, buckling, another spool moving, sustained pushing
+into compression, or a drive that fails to stop. The existing outer cutoff
+cues are 7 seconds for START, 30 seconds for FINISH, 15 seconds for arrival
+and 2 seconds for a refill. Do not wait for a software response or these
+limits if anything is wrong. A serial timeout cannot stop a motor, and
+ordinary queued G-code can wait behind the cycle.
+
+### One continuous sequence
+
+Run the helper locally on the approved printer only after the checks
+above. The first terminal stays connected until the final observation.
+
+```bash
+sock="$HOME/printer_data/comms/klippy.sock"
+python3 tools/cfs_load_operator.py --klippy-socket "$sock" mmu_cycle \
+    --loaded-at-cutoff --watching-both-stops \
+    --from-cycle "$previous" --output "$next"
+```
+
+The previous file supplies an expected wheel endpoint and slot history.
+Live reconciliation needs a fresh pinned identity, IDLE, hub `0x04`,
+inlets `0x0f`, neutral buffer, unchanged PC14 and a stationary wheel
+within 0.05 mm of that endpoint. A second pinned connection checks the
+position again before heat or motion. The client consumes the record
+before dispatch, even if the response is lost.
+
+| Boundary | Required observations |
+| --- | --- |
+| Cut and pull | One released → full-depth → stably released cutter stroke, then one START. Every sampled pull must stay between 1 and 32 mm reverse with tension and PC14 present. |
+| Release and FINISH | After settling, release the gears by 12 mm at 5 mm/s. Require a successful FINISH, 950–1,120 mm reverse, a single PC14 clear edge and empty hub before committing Unloaded. |
+| Reload | Recheck the clear edge history, hub, inlet mask and wheel across the handoff. Feed 0 → 4 → 5 → 6. A fresh PC14 edge triggers stage 6. Require continued presence, settled travel and compression before grip. |
+| Grip and prime | Compression must release to neutral in 1–5 mm while the wheel stays still. Advance 150 mm total including grip, with no more than six measured refills. Early termination cannot commit Loaded. |
+| Exit and verification | Require IDLE and a settled wheel before exit. After exit and heater shutdown, the operator verifies nozzle output, clean discharge, hopper return and a quiet CFS. A final pinned read must match before Happy Hare marks T2 and gate 2 Loaded. |
+
+START now records sample gaps separately from travel. The first second
+allows a **provisional** spring-back of at most 1 mm from the peak.
+Renewed reverse travel above 0.25 mm and subsequent drift beyond
+0.25 mm are rejected. The earlier stop did not establish the actual
+amount of recoil. The 1 mm bound has only been tested in simulation.
+
+The paired trial adds a separate one-second check of IDLE, the route,
+buffer and encoder after START, FINISH and arrival. The stationary
+band is 0.003 mm peak-to-peak with at most 0.35 seconds between samples.
+These windows measure filament motion. They cannot prove shaft idle or
+detect a slipping roller. The report retains `hub_idle_confirmed=false`.
+No intermediate human STOPPED replies are generated or accepted.
+
+### Final observation
+
+Only after the physical sequence finishes, use a second local terminal
+to read the pending OUTPUT challenge. Set `sock` there as above. Submit
+`PURGED` within 150 seconds only if the operator observed all four exit
+conditions. Use `ABORT` for uncertainty. Never automate that answer.
+
+```bash
+python3 tools/cfs_load_operator.py --klippy-socket "$sock" status
+python3 tools/cfs_load_operator.py --klippy-socket "$sock" confirm --mmu-cycle \
+    --stage OUTPUT --challenge "$challenge" --answer PURGED
+```
+
+A refused or missing observation, lost supervision or sensor mismatch
+leaves the path unknown and locked. Loss of the client during active
+feed still permits bounded stage 5 polling and the guarded stage 6
+handoff. PRINT can exit to IDLE once on a healthy link. There is no
+automatic retry, recovery move or return to the original XYZ position.
+A restart always discards the selection. Do not start a print from
+this supervised trial.
+
 ## Attended geared unload, reload and purge
 
 This is a separate slot 3 test on Johnny, using the operator-confirmed

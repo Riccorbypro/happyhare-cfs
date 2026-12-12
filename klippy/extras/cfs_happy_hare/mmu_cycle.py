@@ -1,0 +1,171 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""One supervised paired MMU_UNLOAD / MMU_LOAD using the measured K1 route."""
+
+from math import isfinite
+
+from .driver import WireProfile
+from .load_operator import MAX_FEED_MM, PROFILE
+from .nozzle_trial import NozzleDriver, NozzleSerial, PRIME_TOTAL, REFILL_LIMIT
+from .protocol import CfsError
+from .read_first import REPLY_TIMEOUT
+from .roundtrip import (Observation, _UnloadSerial, _connected, _print_job_runout,
+                        _prompt, _reload, _route, _source, _unload)
+from .slot3_rewind import MAX_SAMPLE_GAP, POLL_SECONDS, QUIET_SECONDS, STOPPED_SPAN_MM
+from .unit import Path, Selection
+
+
+UNLOAD = "MMU_UNLOAD RESTORE=0"
+LOAD = "MMU_LOAD TOOL=2 RESTORE=0"
+LOADED = Selection(Path.LOADED, 2, 2)
+EMPTY = Selection(Path.EMPTY, 2, 2)
+
+
+def _full_prime(grip, nozzle):
+    return (grip["neutral"] is True and type(grip["extruded_mm"]) is int
+            and 1 <= grip["extruded_mm"] <= 5 and 0 <= grip["wheel_span"] <= STOPPED_SPAN_MM
+            and nozzle["previous_mm"] == 0 and type(nozzle["commanded_mm"]) is int
+            and grip["extruded_mm"] + nozzle["commanded_mm"] == PRIME_TOTAL
+            and nozzle["idle_ack"] is True and nozzle["idle_verified"] is True
+            and nozzle["settled_seconds"] >= QUIET_SECONDS and 0 <= nozzle["wheel_span"] <= STOPPED_SPAN_MM
+            and nozzle["buffer"] == 0 and 0 < nozzle["refill_count"] == len(nozzle["refills"]) <= REFILL_LIMIT
+            and nozzle["commanded_mm"] - 32 <= nozzle["forward_mm"] <= nozzle["commanded_mm"] + 5)
+
+
+def prior_wheel(record, layout):
+    """An archived cycle is provenance only. Reconcile live before committing Loaded."""
+    mmu = _source(record, layout, history=True)["mmu"]
+    load = mmu["cfs_load"]
+    cycle, arrival, nozzle = load["cycle"], load["arrival"], load["nozzle"]
+    after_pull = (mmu["filament"] == "Unknown" and cycle.get("continued") is True
+                  and mmu["tool"] == mmu["gate"] == -1)
+    paired = (mmu["filament"] == "Loaded" and mmu["tool"] == mmu["gate"] == 2
+              and cycle.get("output_confirmed") is True and cycle.get("commands") == [UNLOAD, LOAD])
+    if not ((after_pull or paired) and mmu["cfs_slot3_trial"] == "complete"
+            and cycle["stage"] == "complete" and cycle["cleared"] is True
+            and all(cycle[k] is True for k in ("released_before_cut", "full_depth", "released_after_cut"))
+            and 1. <= cycle["start_mm"] <= 32. and cycle["gear_release_mm"] == 12.
+            and 950. <= cycle["finish_mm"] <= 1120.
+            and arrival["stage6_completed"] is True and arrival["pc14"] == "present"
+            and arrival["hub_mask"] == "0x04" and arrival["buffer_state"] == 1
+            and 0 < arrival["forward_mm"] <= MAX_FEED_MM
+            and arrival["wheel_settled_seconds"] >= QUIET_SECONDS
+            and 0 <= arrival["settled_span_mm"] <= STOPPED_SPAN_MM
+            and abs(cycle["grip_anchor"] - arrival["wheel"]) <= .05
+            and _full_prime(load["grip"], nozzle)):
+        raise CfsError("Expected a completed, settled slot 3 reload and purge")
+    # The first supervised AFTER_PULL recorded the grip anchor and net travel.
+    # Subsequent cycles also save the measured absolute endpoint.
+    estimate = cycle["grip_anchor"] - nozzle["forward_mm"]
+    wheel = cycle["final_wheel"] if paired else estimate
+    if not isfinite(wheel) or abs(wheel - estimate) > .05:
+        raise CfsError("Inconsistent slot 3 wheel history")
+    return wheel
+
+
+class SupervisedCycle:
+    """A narrow external unit bound only during each registered G-code dispatch.
+
+    The extra quiet windows measure the filament, never shaft speed. An operator
+    continuously supervises the independent printer and CFS stops.
+    """
+
+    def __init__(self, owner, adapter, deadline):
+        self.owner, self.host = owner, owner.host
+        self.adapter, self.deadline = adapter, deadline
+        self.report = owner.cycle
+        self.report.update(commands=[], windows={}, hub_idle_confirmed=False)
+
+    def _window(self, name, driver, wheel, hub, buffers, *, tolerance=STOPPED_SPAN_MM):
+        clock = self.owner.clock
+        last = clock.now()
+        first = None
+        while True:
+            self.owner._active()
+            _route(driver, hub, buffers)
+            current = driver.wheel_position()
+            now = clock.now()
+            if not 0 <= now - last <= MAX_SAMPLE_GAP:
+                raise CfsError(f"Wheel sample gap during {name}")
+            if abs(current - wheel) > tolerance:
+                raise CfsError(f"Wheel position changed during {name}")
+            if first is None:
+                first, low, high = now, current, current
+            low, high = min(low, current), max(high, current)
+            if high - low > STOPPED_SPAN_MM:
+                raise CfsError(f"Filament moved during {name}")
+            if now - first >= QUIET_SECONDS:
+                self.owner._active()
+                self.report["windows"][name] = dict(seconds=now-first, span_mm=high-low, wheel=current)
+                return current
+            last = now
+            clock.sleep(POLL_SECONDS)
+
+    def _boundary(self, stage, driver, wheel):
+        hub, buffers = {Observation.START: (4, (2,)), Observation.FINISH: (0, (0, 2)),
+                        Observation.ARRIVAL: (4, (1,))}[stage]
+        self._window(stage.name, driver, wheel, hub, buffers)
+
+    def _read_loaded(self, name, wheel, **kwargs):
+        owner, hw = self.owner, self.host.hardware
+        # Never arm PRINT on this independent pinned connection.
+        with _connected(owner, NozzleSerial(hw.path, owner.clock, owner._active, hw.opener)) as session:
+            return self._window(name, NozzleDriver(session, PROFILE), wheel, 4, (0,), **kwargs)
+
+    def run(self):
+        owner, host = self.owner, self.host
+        if (owner.starting_wheel is None or owner.pull is not None or host.selection != Selection(Path.UNKNOWN)
+                or not 0 < owner._status("extruder")["temperature"] <= 50.):
+            raise CfsError("Expected fresh, cold slot 3 cycle conditions")
+        owner._active()
+        layout = self.adapter.layout
+        xyz = self.adapter._bucket_position(self.deadline)
+        geometry = owner._status("toolhead")
+        if xyz[1] > layout.safe_y or any(
+                not lo <= value <= hi for point in (layout.cut_start_position, layout.cut_position)
+                for value, lo, hi in zip(point, geometry["axis_minimum"], geometry["axis_maximum"])):
+            raise CfsError("Check the starting position and cutter clearance before the cycle")
+        self.baseline = self._read_loaded("initial", owner.starting_wheel, tolerance=.05)
+        with _print_job_runout(owner):
+            host.commit(LOADED)
+            host._dispatch_cycle_command(UNLOAD, self)
+            owner._active()
+            if host.selection != EMPTY or self.report["commands"] != [UNLOAD]:
+                raise CfsError("MMU_UNLOAD did not commit a clear path")
+            host._dispatch_cycle_command(LOAD, self)
+        owner._active()
+        if self.report["commands"] != [UNLOAD, LOAD] or self.report["stage"] != "exited":
+            raise CfsError("MMU_LOAD did not finish the purge and exit")
+        # Ask for physical output only once the sequence has finished. A G-code
+        # acknowledgement cannot establish nozzle delivery or hopper return.
+        _prompt(owner, Observation.OUTPUT, self.deadline)
+        self.report["final_wheel"] = self._read_loaded("final", owner.nozzle["idle_wheel"])
+        owner._active()
+        self.report.update(stage="complete", output_confirmed=True)
+        host.commit(LOADED)
+
+    def unload(self, *, restore):
+        if restore or self.host.selection != LOADED or self.report["commands"]:
+            raise CfsError("Expected one slot 3 unload without position restore")
+        self.report["commands"].append(UNLOAD)
+        owner = self.owner
+        owner._active()
+        link = _UnloadSerial(owner)
+        with _connected(owner, link) as session:
+            driver = NozzleDriver(session, WireProfile(REPLY_TIMEOUT, 30., PROFILE.feed_args))
+            self._window("before_cut", driver, self.baseline, 4, (0,))
+            self.host.commit(Selection(Path.UNKNOWN))
+            _unload(owner, self.adapter, self.deadline, link, driver, check_boundary=self._boundary)
+
+    def load(self, tool, *, purge, restore):
+        owner = self.owner
+        owner._active()
+        if (tool != 2 or self.host.ttg_map[tool] != 2 or not purge or restore or self.host.selection != EMPTY
+                or self.report["commands"] != [UNLOAD] or self.report.get("cleared") is not True
+                or owner.clear_checkpoint is None or owner.filament.level is not False
+                or owner.filament.edges_after(owner.clear_checkpoint)):
+            raise CfsError("Expected immediate slot 3 load from the verified empty path")
+        self.report["commands"].append(LOAD)
+        _reload(owner, self.adapter, self.deadline, check_boundary=self._boundary)
+        if not _full_prime(owner.grip, owner.nozzle):
+            raise CfsError("The slot 3 purge was incomplete or not neutral")
+        self.report["stage"] = "exited"

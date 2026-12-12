@@ -119,6 +119,7 @@ class CfsReadOnlyController:
         self._selection = Selection(Path.UNKNOWN)
         self._motion = None
         self._filament_commands = None
+        self._pending_filament = None
         if any(not 0 <= gate < self.num_gates for gate in self.ttg_map):
             raise config.error("Happy Hare default_ttg_map must contain only CFS gates 0 through 3")
         clock = ReactorClock(self.reactor)
@@ -145,6 +146,7 @@ class CfsReadOnlyController:
             self.printer.lookup_object("webhooks").register_endpoint("cfs_rewind/attend", self._attended.prepare)
             self.printer.lookup_object("webhooks").register_endpoint("cfs_rewind/verify", self._attended.verify)
             self.printer.lookup_object("webhooks").register_endpoint("cfs_load/attend", self._attended_load.prepare)
+            self.printer.lookup_object("webhooks").register_endpoint("cfs_load/run_cycle", self._attended_load.run_cycle)
             self.printer.lookup_object("webhooks").register_endpoint("cfs_load/witness", self._attended_load.witness)
         self.printer.register_event_handler("klippy:connect", self.handle_connect)
         self.printer.register_event_handler("klippy:disconnect", self.stop)
@@ -201,9 +203,34 @@ class CfsReadOnlyController:
         self.external_cfs_toolchange.run(gcmd)
 
     def translate_filament(self, gcmd):
+        if self._pending_filament is not None:
+            # Consume the one exact dispatch before touching the reactor. Nested
+            # commands, including the same line during a wait, stay locked.
+            line, commands = self._pending_filament
+            self._pending_filament = None
+            if gcmd.get_commandline() != line:
+                self.reject_motion(gcmd)
+            try:
+                return commands.run(gcmd)
+            except (OSError, ImportError) as error:
+                raise gcmd.error(str(error)) from error
         if self._filament_commands is None:
             self.reject_motion(gcmd)
         self._filament_commands.run(gcmd)
+
+    def _dispatch_cycle_command(self, line, unit):
+        trial = self._slot3_trial
+        if (trial is None or trial.state != "running" or trial._operation != "MMU_CYCLE"
+                or self._motion is not None or self._pending_filament is not None):
+            raise CfsError(MOTION_LOCKED)
+        trial._check_deadline()
+        self._pending_filament = line, ExternalFilamentCommands(unit)
+        try:
+            self.gcode.run_script_from_command(line)
+            if self._pending_filament is not None:
+                raise CfsError("Happy Hare did not dispatch the supervised command")
+        finally:
+            self._pending_filament = None
 
     def stop(self, *args):
         self._cancel_slot3_trial()
@@ -306,7 +333,10 @@ class CfsReadOnlyController:
             raise gcmd.error(f"Use {SLOT3_COMMAND} OP={'|'.join(OPERATIONS)} PERMIT=<issued permit>")
         try:
             self._require_slot3_host_idle()
-            self._slot3_trial.run(gcmd.get("OP").upper(), gcmd.get("PERMIT"))
+            op = gcmd.get("OP").upper()
+            if op not in OPERATIONS:
+                raise CfsError("Unsupported supervised trial command")
+            self._slot3_trial.run(op, gcmd.get("PERMIT"))
         except (CfsError, OSError) as error:
             raise gcmd.error(str(error)) from error
         gcmd.respond_info("Supervised slot 3 trial complete. Normal MMU motion remains locked.")

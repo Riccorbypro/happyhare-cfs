@@ -121,7 +121,8 @@ class AttendedSupervisor:
         # Webhooks or console commands by themselves cannot grant a permit.
         if len(proof) != 64 or not proof.isascii():
             return False
-        if operation not in ("rewind", "arrival", "grip", "nozzle", "continue", "prime", "roundtrip", "after_pull"):
+        if operation not in ("rewind", "arrival", "grip", "nozzle", "continue", "prime", "roundtrip", "after_pull",
+                             "mmu_cycle"):
             return False
         path = Path.home() / (".cfs-hh-attended-" + operation)
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -175,7 +176,7 @@ class _StopRequest:
 
 
 def _positive(stage):
-    return {"FREE_END": "RECOVER", "FINISH_ONLY": "CONTINUE"}.get(stage, "STOPPED")
+    return {"FREE_END": "RECOVER", "FINISH_ONLY": "CONTINUE", "OUTPUT": "PURGED"}.get(stage, "STOPPED")
 
 
 class RewindOperator:

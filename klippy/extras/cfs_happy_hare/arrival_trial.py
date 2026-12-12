@@ -32,6 +32,12 @@ _WHEEL_POLL_INTERVAL = 0.1
 _WHEEL_MAX_SAMPLE_GAP = 0.35
 _REBOUND_QUIET_SECONDS = 0.5
 _REBOUND_MAX_MM = 0.05
+# Native slot 3 PETG moved back 0.2666 mm between the first two wheel
+# replies, then a further 0.0292 mm. Only separate that first step when
+# both samples are early and the compressed strand never advances again.
+_FIRST_RECOIL_MM = .27
+_TOTAL_RECOIL_MM = .30
+_FIRST_RECOIL_SECONDS = .25
 
 
 def _require_interlock(interlock):
@@ -184,6 +190,11 @@ def _steady_wheel(driver, clock, band):
 class _EncoderArrivalUnit(ExternalCfsUnit):
     """Only the isolated observation uses filament evidence instead of rotor idle."""
 
+    # The load operator can bound decreasing absolute encoder readings
+    # from its pre-feed baseline. The isolated observation has neither.
+    pre_edge_minimum = None
+    recoil_minimum = None
+
     def _verify_empty_path(self):
         self._verify_clear_filament_path()
 
@@ -207,6 +218,10 @@ class _EncoderArrivalUnit(ExternalCfsUnit):
             raise CfsError("No stage-5 wheel sample at or before PC14 arrival")
         observations = last_stage5[before_edge[-1]:]
         origin = observations[0]["position_mm"]
+        # PC14 can arrive during the last stage 5 exchange. Check that
+        # sample too, after the prompt stage 6 handoff and before any dwell.
+        if self.pre_edge_minimum is not None and origin <= self.pre_edge_minimum:
+            raise CfsError("PC14 edge too late for the permitted rewind travel")
         low = high = origin
         reverse = 0.0
         for sample in observations[1:]:
@@ -221,11 +236,27 @@ class _EncoderArrivalUnit(ExternalCfsUnit):
         window = deque()
         compressed = True
         rebound_anchor = None
+        early_recoil = 0.
+        previous_wheel = None
+        readings = 0
         while True:
             wheel = self.driver.wheel_position()
             sampled = trace.events[-1]["time"]
             if sampled >= trace.deadline:
                 raise CfsError("Gap in CFS wheel observations during settling")
+            readings += 1
+            if (self.recoil_minimum is not None and gate == 2 and readings == 2 and compressed
+                    and reverse == 0. and sampled - edge <= _FIRST_RECOIL_SECONDS
+                    and _REBOUND_MAX_MM < wheel - previous_wheel <= _FIRST_RECOIL_MM):
+                if low < self.recoil_minimum:
+                    raise CfsError("Slot 3 capture exceeded the measured peak travel limit")
+                early_recoil = wheel - previous_wheel
+            if early_recoil:
+                if wheel < previous_wheel:
+                    raise CfsError("Renewed advance after slot 3 capture recoil")
+                if wheel - low > _TOTAL_RECOIL_MM or wheel - low - early_recoil > _REBOUND_MAX_MM:
+                    raise CfsError("Excessive recoil after slot 3 capture")
+            previous_wheel = wheel
             low, high = min(low, wheel), max(high, wheel)
             reverse = max(reverse, wheel - low)
             if high - low >= limits.max_travel_mm:
@@ -236,7 +267,7 @@ class _EncoderArrivalUnit(ExternalCfsUnit):
                 if rebound_peak - wheel > limits.stationary_band_mm:
                     raise CfsError(f"Renewed advance during passive slot {gate + 1} rebound")
                 rebound_peak = max(rebound_peak, wheel)
-                if reverse > _REBOUND_MAX_MM or wheel - rebound_anchor > limits.stationary_band_mm:
+                if reverse - early_recoil > _REBOUND_MAX_MM or wheel - rebound_anchor > limits.stationary_band_mm:
                     raise CfsError(f"Excessive recoil during passive slot {gate + 1} rebound")
             trace.deadline = min(deadline, sampled + _WHEEL_MAX_SAMPLE_GAP)
             self._check_pc14(arrival)
@@ -247,7 +278,7 @@ class _EncoderArrivalUnit(ExternalCfsUnit):
             buffer_state = self.driver.buffer_state()
             trace.record("buffer_state", value=buffer_state)
             compressed = compressed and buffer_state == 1
-            if rebound_anchor is not None and not compressed:
+            if (rebound_anchor is not None or early_recoil) and not compressed:
                 raise CfsError(f"Compression lost during passive slot {gate + 1} rebound")
             self._check_pc14(arrival)
             if self.clock.now() >= trace.deadline:
@@ -273,13 +304,16 @@ class _EncoderArrivalUnit(ExternalCfsUnit):
                 }
                 if rebound_anchor is not None:
                     self.settling_report["rebound_seconds"] = max(0., self.clock.now() - arrival_deadline)
+                if early_recoil:
+                    self.settling_report["capture_recoil_mm"] = early_recoil
                 return
             # Allow for one gap to the next wheel reply and a second for
             # its hub/buffer replies. Decide on a complete poll before those
             # reads could straddle the original deadline. Neither gap grows.
             if (limits.rebound_seconds and rebound_anchor is None and compressed
                     and sampled + 2 * _WHEEL_MAX_SAMPLE_GAP >= arrival_deadline
-                    and sampled - stable_since >= _REBOUND_QUIET_SECONDS and reverse <= _REBOUND_MAX_MM):
+                    and sampled - stable_since >= _REBOUND_QUIET_SECONDS
+                    and reverse - early_recoil <= _REBOUND_MAX_MM):
                 rebound_anchor, rebound_peak = wheel, max(positions)
                 deadline = arrival_deadline + limits.rebound_seconds
                 trace.deadline = min(deadline, sampled + _WHEEL_MAX_SAMPLE_GAP)

@@ -221,7 +221,7 @@ Check **MMU Status** and the physical result after each action.
 | Check [FlowGuard](flowguard.md) | `MMU_FLOWGUARD` | Report native purge and SD print monitoring, last draw, refill count and any latched cause. |
 | Select while empty | `MMU_SELECT GATE=2` or `MMU_SELECT TOOL=2` | Choose a mapped target without motion. An explicit tool preserves its identity if several tools share a gate. |
 | Load | `MMU_LOAD` or `MMU_LOAD TOOL=2` | Park, feed to a fresh arrival, verify gear capture, purge and exit. |
-| Unload | `MMU_UNLOAD` | Cut, release and rewind the confirmed source, verify clearance, exit straight forward and retain the tool for reloading. |
+| Unload | `MMU_UNLOAD` | Cut, release and rewind the confirmed loaded source. An eligible interrupted arrival opens the cold rewind dialog below. |
 | Change tool | `T2`, `MMU_CHANGE_TOOL TOOL=2` or `MMU_CHANGE_TOOL GATE=2` | Load when empty. For a different gate, validate both routes before cutting and verify clearance before feeding. A same-gate request rechecks the path without a cut or feed. |
 
 The command owner freezes the tool map, verifies the selected inlets and
@@ -239,6 +239,45 @@ during bounded gear uptake. The purge budget includes uptake and totals
 150 mm with at most six stock refills. The driver checks IDLE and the
 wheel again, exits via safe Y, keeps Z at clearance and preserves logical
 E. It never automatically returns XY to the previous position.
+
+## Cold rewind after a settling timeout
+
+A manual load from empty can reach the arrival switch and time out waiting
+for the filament to settle. The controller keeps the path **Unknown**.
+When it has a valid stage 6 reply, a continuous arrival edge, matching
+compressed route, a stationary printer and no gear uptake or heating,
+it retains the gate and travel for the diagram. `MMU_STATUS` and
+`mmu.cfs_cold_rewind.stage` identify the available recovery step.
+
+1. Leave the tube and strand untouched. Use **Unload** once the drive is
+   quiet and the printer is cold. Check the slot number in the dialog.
+   If the tip may be gripped, the path has changed or the CFS lost power,
+   stop. Keep clear of the mechanism and watch the spool from the cutoff.
+2. Confirm the short pull. The driver rechecks the parked printer, pinned
+   identity, IDLE, inlet and hub switches, buffer and stationary wheel,
+   then sends IDLE and one retract START. Cut CFS power for binding,
+   grinding, accumulating slack, a different spool moving or drive beyond
+   seven seconds. The host timeout cannot stop the motor.
+3. Confirm **Finish rewind** only after the short pull stops cleanly. The
+   next session verifies the same route and stopped wheel again. It can
+   send one FINISH. Use the same stop conditions and a 30 second limit.
+4. Confirm **Verify empty** only after clean take-up and natural stop,
+   with the shared path empty and nozzle clear for the next material.
+   A successful FINISH, signed reverse travel, a fresh falling edge,
+   clear hub and a separate stationary observation are required before the
+   controller clears this manual pause. The final check only reads the box.
+
+No homing, XYZ motion, cutting, extrusion, heating, resume or forward feed
+is part of this recovery. If the head remains in the bucket, exit straight
+forward at safe Z before homing or crossing the rear service area. An
+unanswered prompt expires after two minutes. **Unload** reopens the
+current step for up to 30 minutes from the incident. Never replay console
+history. A failed exchange locks the path without retrying either stroke.
+
+Restart discards the recovery state. A separate one-use migration for a
+previously recorded slot 3 incident checks two private snapshots, pinned
+identity and the complete pre-update trace. It requires explicit import
+before any motion and does not reconstruct a path from switch levels.
 
 ## Limits and interruption
 

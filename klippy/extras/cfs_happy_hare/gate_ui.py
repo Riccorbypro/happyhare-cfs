@@ -6,6 +6,7 @@ import re
 
 from ..mmu.mmu_constants import GATE_AVAILABLE, GATE_EMPTY, GATE_UNKNOWN, TOOL_GATE_UNKNOWN
 from ..mmu.mmu_utils import MmuColorUtils
+from .filament_progress import stranded_arrival
 from .gate_profiles import load_mapping, load_profiles, parse_map, save_mapping, save_profiles, screen_profile
 from .gate_snapshot import read_gates
 from .flowguard import BUFFER_NAMES
@@ -557,8 +558,12 @@ class GatePanel:
         gate = self.host.selection.gate
         if gate is None:
             gate = self.target
-        if move and move.gate is not None:
-            gate = move.gate
+        if native and native.current and native.current.gate is not None:
+            gate = native.current.gate
+        elif native and "toolhead_runout_pin" in self.host.cfs_inputs:
+            held = stranded_arrival(native, self.host.cfs_inputs["toolhead_runout_pin"])
+            if held is not None:
+                gate = held["gate"]
         # A checked channel or a single occupied hub can identify an inlet
         # for the diagram without selecting a tool or claiming a loaded path.
         if current and gate not in range(4):

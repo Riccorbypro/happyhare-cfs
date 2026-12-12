@@ -6,6 +6,7 @@ from math import isfinite
 import re
 
 from .gate_snapshot import read_gates
+from .cold_rewind import ColdRewind
 from .klippy_backend import KlippyToolhead
 from .load_operator import AttendedLoad, PETG_TARGET, WARMUP_SPAN_MM
 from .mmu_cycle import SupervisedCycle
@@ -67,6 +68,31 @@ class NativeCommands:
         self.last_motion = None
         self.recovery_edge = None
         self.empty_prompt = False
+        self.cold = None
+
+    @property
+    def stranded(self):
+        return self.cold.arrival if self.cold and self.cold.stage == "START" else None
+
+    def import_arrival(self):
+        from .arrival_handoff import consume
+        host = self.host
+        host.panel._require_idle()
+        sensor = host.cfs_inputs["toolhead_runout_pin"]
+        head = host.printer.lookup_object("toolhead")
+        now = host.reactor.monotonic()
+        if (self.failed or self.anchor or self.current or self.last or self.cold or self.empty_prompt
+                or host.panel.other_dialog or host.pause_resume.pause_command_sent
+                or host.ttg_map != [0, 1, 2, 3] or 2 not in self.gates
+                or sensor.level is not True or sensor.checkpoint() != 0
+                or head.check_busy(now)[0] != 0 or head.get_status(now)["homed_axes"]
+                or any(host.printer.lookup_object("stepper_enable").get_status(now)["steppers"].values())):
+            raise CfsError("Arrival handoff requires a fresh, unmoved controller with continuous presence")
+        evidence = consume(host.hardware.expected_identity)
+        evidence["checkpoint"] = sensor.checkpoint()
+        host.pause_unknown("Interrupted slot 3 arrival. Inspect the path before cold rewind.")
+        self.cold = ColdRewind(self, evidence)
+        host.gcode.respond_info("Imported arrival history. Use MMU_UNLOAD to inspect cold rewind options.")
 
     def watch_pause_requests(self):
         # At the pinned Kalico revision the public pause/cancel endpoints
@@ -83,6 +109,7 @@ class NativeCommands:
             endpoints[name] = interrupt
 
     def invalidate(self):
+        self.cold = None
         self.print_source = None
         self.anchor = self.last_motion = None
         self.failed = True
@@ -181,6 +208,8 @@ class NativeCommands:
         self._run("load", self.host.selection.tool if tool is None else tool, purge, restore)
 
     def unload(self, *, restore):
+        if self.cold and not restore:
+            return self.cold.prompt()
         if self.host.selection.path != Path.LOADED:
             raise CfsError("Unload requires a verified loaded CFS path")
         self._run("unload", None, True, restore)
@@ -300,6 +329,11 @@ class NativeCommands:
         except BaseException as error:
             host.panel.counts["incomplete"] += 1
             host.pause_unknown(str(error))
+            if isinstance(error, CfsError):
+                self.cold = ColdRewind.from_failure(self, move, error)
+                if self.cold:
+                    host.gcode.respond_info("Arrival recorded before gear capture. Leave filament in place. "
+                                            "Use MMU_UNLOAD for supervised cold rewind.")
             if isinstance(error, (OSError, ImportError)):
                 raise CfsError("CFS connection failed. Check the path and drive before restart") from error
             raise
@@ -315,6 +349,9 @@ class NativeCommands:
             action[stage] = "Heating"
         direction = 1 if stage in ("feed", "grip", "purge") else -1 if stage in ("pull", "gear_release", "reel") else 0
         return dict(action=action.get(stage, "Checking" if move else "Idle"),
+                    cfs_cold_rewind=(dict(stage=self.cold.stage, gate=self.cold.gate,
+                                          observations={k: v.copy() for k, v in self.cold.observations.items()})
+                                     if self.cold else {}),
                     operation=move.operation if move else None, filament_direction=direction,
                     next_tool=move.destination if move and move.destination is not None else -1,
                     last_tool=self.last_tool, last_toolchange=self.last_toolchange, num_toolchanges=self.changes,
@@ -489,6 +526,10 @@ class _NativeMove(AttendedLoad):
         finally:
             if not self.host.printer.is_shutdown():
                 move.cmd_G92(self.host.gcode.create_gcode_command("G92", "G92", {"E": str(e)}))
+
+    def _arrival(self, driver):
+        self.feed_station = self.stationary()
+        return super()._arrival(driver)
 
     def panel_travel(self):
         """Signed CFS travel for the current leg, separate from the printer E axis."""

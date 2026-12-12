@@ -1,0 +1,147 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""One-use evidence of the pre-update slot 3 arrival fault, never a movement permit."""
+
+import json
+import os
+from pathlib import Path
+import stat
+import time
+
+from .arrival_recovery import _number, _sample
+from .arrival_trial import _REBOUND_MAX_MM, _STAGE6_MAX_POLL_AGE
+from .load_operator import MAX_FEED_MM, SETTLING
+from .protocol import CfsError
+from .slot3_rewind import MAX_SAMPLE_GAP, QUIET_SECONDS, STOPPED_SPAN_MM
+from .warmup_recovery import identity_tag, incident_path
+
+
+_FAULT = "Slot 3 filament did not settle before the PC14 deadline"
+_MAX_AGE = 1800.
+_MAX_BYTES = 262144
+
+
+def _check(ok):
+    if not ok:
+        raise CfsError("Inconsistent slot 3 arrival handoff")
+
+
+def _held(entry, y, edge, last):
+    state, mmu, watch = entry["state"], entry["mmu"], entry["watch"]
+    levels, gates = mmu["cfs_sensor_levels"], mmu["cfs_gates"]
+    _check(state["stepper_enable"]["steppers"]["extruder"] is False
+           and 0 < _number(state["extruder"]["temperature"]) < 50.
+           and _number(state["extruder"]["target"]) == _number(state["heater_bed"]["target"]) == 0
+           and list(map(_number, state["toolhead"]["position"])) == [188., y, 40., 0.]
+           and state["print_stats"]["state"] == "standby" and state["pause_resume"]["is_paused"] is True
+           and mmu["cfs_faulted"] is True and mmu["is_paused"] is True and mmu["reason_for_pause"] == _FAULT
+           and mmu["cfs_serial_open"] is False and mmu["motion_locked"] is True and mmu["filament"] == "Unknown"
+           and ("ttg_map" not in mmu or mmu["ttg_map"] == [0, 1, 2, 3])
+           and levels["toolhead_runout_pin"] is True and levels["cutter_pin"] is False
+           and watch["available"] is True and watch["level"] is True and _number(watch["edge_count"]) == 1
+           and len(watch["edges"]) == 1 and len(watch["edges"][0]) == 2
+           and watch["edges"][0][0] == edge and watch["edges"][0][1] is True
+           and gates["hub_mask"] == 4 and gates["inlet_mask"] == 14 and _number(gates["buffer"]) == 1)
+    wheel = _number(gates["wheel"])
+    _check(-STOPPED_SPAN_MM <= wheel - last <= .05)
+    return wheel
+
+
+def _arrival(load):
+    cycle, trace = load["cycle"], load["trace"]
+    _check(load["motion_attempted"] is True
+           and load["arrival"] == load["grip"] == load["capture"] == load["nozzle"] == {}
+           and load["capture_samples"] == load["grip_samples"] == []
+           and cycle["operation"] == "load" and cycle["stage"] == "feed"
+           and cycle["source_gate"] == cycle["target_gate"] == 2
+           and cycle["cleared"] is True and cycle["commands"] == [])
+    names = [e["event"] for e in trace]
+    i = names.index("pc14_edge")
+    n = len(names) - i - 3
+    _check(i >= 5 and n >= 6 and n % 3 == 0 and names == (
+        ["baseline", "start_reply", "prepare_reply"] + ["stage5_reply"] * (i-3)
+        + ["pc14_edge", "stage6_write", "stage6_reply"] + ["wheel_reply", "hub_mask", "buffer_state"] * (n//3)))
+    base, start, prepare = trace[:3]
+    switch, write, reply = trace[i:i+3]
+    polls, tail = trace[3:i], trace[i+3:]
+    origin, edge = _number(base["wheel"]), _number(switch["time"])
+    times = [_number(e["time"]) for e in trace if e is not switch]
+    _check(0 < times[0] < times[1] < times[2] and times[1]-times[0] <= 8. and edge-times[1] <= 10.
+           and all(0 < b-a <= MAX_SAMPLE_GAP for a, b in zip(times[2:], times[3:]))
+           and base["inlets"] == 14 and _number(base["buffer"]) == 0
+           and abs(origin-_number(cycle["finish_wheel"])) <= STOPPED_SPAN_MM
+           and start["raw"] == "00" and prepare["raw"] == ""
+           and switch["present"] is True and polls[-2]["time"] <= edge <= write["time"]
+           and write["time"]-edge <= _STAGE6_MAX_POLL_AGE
+           and write["time"]-polls[-1]["time"] < _STAGE6_MAX_POLL_AGE
+           and reply["valid"] is True and reply["raw"] == "")
+
+    samples = tail[::3]
+    deadline = edge + SETTLING.max_arrival_seconds
+    _check(deadline - MAX_SAMPLE_GAP <= samples[-1]["time"] < tail[-1]["time"] < deadline
+           and all(e["value"] == 4 for e in tail[1::3]) and all(_number(e["value"]) == 1 for e in tail[2::3])
+           and all(0 < b["time"]-a["time"] <= MAX_SAMPLE_GAP
+                   for a, b in zip([polls[-1], *samples], samples)))
+    feed, after = list(map(_sample, polls)), list(map(_sample, samples))
+    # The feed cap applied at the last active poll. The subsequent stage 6
+    # travel and recoil describe a failed arrival, not a larger feed limit.
+    pre = -1 if polls[-1]["time"] <= edge else -2
+    post = feed[pre:] + after
+    last = after[-1]
+    low = post[0]
+    for wheel in post:
+        low = min(low, wheel)
+        _check(wheel-low <= .5)
+    _check(origin > feed[0] and all(a > b for a, b in zip(feed, feed[1:]))
+           and 0 < origin-feed[pre] < MAX_FEED_MM and 950. <= origin-last
+           and 0 < post[0]-low <= max(post)-low < SETTLING.max_travel_mm
+           and _REBOUND_MAX_MM < last-low)
+    # This trace must never have met the required quiet dwell.
+    first = 0
+    for j, sample in enumerate(samples):
+        while max(after[first:j+1])-min(after[first:j+1]) > STOPPED_SPAN_MM:
+            first += 1
+        _check(sample["time"]-samples[first]["time"] < QUIET_SECONDS)
+    return edge, origin-last, last
+
+
+def _validate(data, identity, now):
+    _check(identity and data["identity"] == identity_tag(identity)
+           and 0 <= now-_number(data["recorded"]) <= _MAX_AGE)
+    fault, exit_record = data["fault"], data["exit"]
+    load = fault["mmu"]["cfs_load"]
+    _check(load == exit_record["mmu"]["cfs_load"])
+    edge, travel, last = _arrival(load)
+    _held(fault, 303.5, edge, last)
+    wheel = _held(exit_record, 285., edge, last)
+    return edge, dict(gate=2, tool=2, travel=travel, wheel=wheel, inlets=14, buffer=1)
+
+
+def consume(identity):
+    """Validate both snapshots and spend the physical edge before returning."""
+    directory = Path.home() / ".cfs-happy-hare"
+    try:
+        root = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(root)
+            _check(info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700)
+            fd = os.open("arrival-handoff.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
+            with os.fdopen(fd, "rb") as receipt:
+                info, now = os.fstat(fd), time.time()
+                _check(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                       and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1
+                       and 0 < info.st_size <= _MAX_BYTES and 0 <= now-info.st_mtime <= _MAX_AGE)
+                raw = receipt.read(_MAX_BYTES+1)
+                _check(len(raw) == info.st_size)
+            edge, result = _validate(json.loads(raw), identity, now)
+            marker = incident_path(directory, edge).name
+            fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=root)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.fsync(root)
+            return result
+        finally:
+            os.close(root)
+    except (OSError, AttributeError, TypeError, KeyError, IndexError, ValueError, OverflowError, RecursionError) as exc:
+        raise CfsError("Missing, malformed or already spent slot 3 arrival handoff") from exc

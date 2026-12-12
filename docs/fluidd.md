@@ -260,13 +260,29 @@ The switch list also includes `mmu_shared_exit`, `filament_tension`,
 `filament_compression` and configured local inputs. Disabling switches
 through `MMU_SENSORS` is blocked.
 
-During a native feed, the millimetre display tracks the signed wheel
-change from the feed baseline. It holds the arrival distance during grip
-and purge. Rewind uses the completed START and FINISH distances and can
-stand still while the box is busy. The display resets to zero at idle.
-It cannot measure nozzle output. The path diagram shows arrival only with
-continuous toolhead presence, then advances after grip. A fault clears
-in-progress positions. `mmu.last_toolchange` reports the last successful
+### Following a native load
+
+After the CFS acknowledges stage 4, the [Fluidd filament diagram](https://github.com/fluidd-core/fluidd/blob/875468ac7fa5e7f9518cb9581bab41918cd26cad/src/components/widgets/mmu/MmuFilamentStatus.vue#L611-L633)
+shows the start of the Bowden tube. Each stage 5 reply updates
+`mmu.filament_position` with signed wheel travel from the feed baseline.
+The diagram uses `mmu.filament_pos` 2 then 3 and `mmu.bowden_progress`
+from 0 to 99. The percentage uses the 1,043 mm feed limit as a display
+scale. It cannot predict the exact tip position or confirm arrival.
+
+Only a fresh toolhead switch edge moves the marker to the switch (8).
+It stays there through settling and heating while the switch remains
+present. The marker advances into the extruder (9) after grip, and to the
+nozzle (10) only after Happy Hare accepts the complete load. The arrival
+distance holds during grip and purge. It does not measure nozzle output.
+Rewind reports the completed START and FINISH distances. The display can
+stand still while the CFS is busy because it supplies no intermediate
+rewind measurements. Outside Bowden feed, `mmu.bowden_progress` is -1.
+
+A paused load leaves the path **Unknown** and motion locked. If the
+controller retained a verified arrival before grip, the diagram can
+still show the switch and the recorded travel. A subsequent switch edge
+clears that marker, even if the filament returns. Other faults clear
+the progress display. `mmu.last_toolchange` reports the last successful
 transition since startup. Check `motion_locked` separately from `action`.
 
 ## Read a cached RFID colour

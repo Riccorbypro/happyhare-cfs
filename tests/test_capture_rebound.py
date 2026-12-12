@@ -1,0 +1,170 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Replay compressed PETG arrival through the single-gate load driver."""
+
+from struct import pack
+from types import SimpleNamespace
+import unittest
+
+from klippy.extras.cfs_happy_hare.driver import Command, Feed
+from klippy.extras.cfs_happy_hare.load_operator import AttendedLoad, PROFILE, _LoadDriver
+from klippy.extras.cfs_happy_hare.native import _NativeMove
+from klippy.extras.cfs_happy_hare.protocol import CfsError, Frame, ReplyTimeout, Session
+from klippy.extras.cfs_happy_hare.unit import Path, Selection
+from sim import SimClock, SimSwitch, SimTransport, UID, VERSION_SERIAL
+
+
+# Rounded K1 Max readings at seconds from the recorded PC14 rising edge.
+RECORDED = (
+    (.089, -744.690369), (.196, -744.423767), (.304, -744.414307), (.412, -744.410400),
+    (.520, -744.408020), (.626, -744.405640), (.733, -744.404053), (.841, -744.403259),
+    (.956, -744.401733), (1.063, -744.400940), (1.170, -744.400146), (1.278, -744.399353),
+    (1.386, -744.399353), (1.494, -744.398560), (1.602, -744.397766), (1.709, -744.396973),
+    (1.817, -744.396973), (1.924, -744.396179), (2.032, -744.396179), (2.140, -744.396179),
+    (2.248, -744.395386), (2.356, -744.395386), (2.464, -744.394592),
+)
+# No wheel observations beyond 2.464 seconds were available. The tail,
+# earlier feed samples and individual hub/buffer reply delays are synthetic.
+STILL = tuple((2.464 + .108*i, RECORDED[-1][1]) for i in range(1, 17))
+
+
+class Capture:
+    def __init__(self, samples=RECORDED + STILL, *, gate=2, profile=("PETG", 260), fault=None,
+                 baseline=299.078827, pre=-727.57446, last=-733.494812):
+        self.clock = clock = SimClock()
+        clock.wait_until = lambda at: clock.sleep(max(0., at-clock.now()))
+        head = SimpleNamespace(check_busy=lambda now: (0., now, True), get_position=lambda: (188., 303.5, 40., 0.))
+        host = SimpleNamespace(hardware=SimpleNamespace(clock=clock, toolhead_adapter=SimpleNamespace(toolhead=head)),
+                               ttg_map=range(4), flowguard=None, cfs_inputs={"toolhead_runout_pin": SimSwitch(clock)})
+        if profile:
+            host.gate_maps = SimpleNamespace(gate_material={gate: profile[0]}, gate_temperature={gate: profile[1]})
+            native = SimpleNamespace(host=host, gates=(gate,), profiles={gate: profile})
+            self.owner = _NativeMove(native, "load", Selection(Path.EMPTY), gate, gate)
+        else:
+            self.owner = AttendedLoad(host)
+            self.owner.filament = host.cfs_inputs["toolhead_runout_pin"]
+        self.source = SimTransport(clock, self.reply)
+        self.mask = 1 << gate
+        self.samples, self.fault = iter(samples), fault
+        self.baseline, self.edge = baseline, None
+        self.polls = iter(((pre, None), (last, .010 if fault == "late" else .005)))
+        self.captured = False
+
+    def reply(self, frame):
+        fn, data = frame.function, frame.data
+        self.source.delay = .003
+        if fn == Session.ONLINE_CHECK:
+            result = UID
+        elif fn == Session.VERSION:
+            result = VERSION_SERIAL
+        elif fn == Command.MEASURING_WHEEL:
+            position = self.baseline
+            if self.captured:
+                sample = next(self.samples, None)
+                if sample is None:
+                    return None
+                at, position = sample
+                self.source.delay = self.edge + at - self.clock.now()
+                assert self.source.delay >= 0.
+                if self.fault == "pc14" and at > 2.5:
+                    self.owner.filament.observe(False)
+                    self.owner.filament.observe(True)
+            result = pack(">f", position)
+        elif fn == Command.FILAMENT_SENSORS:
+            if data == b"\0":
+                result = bytes((0 if self.captured and self.fault == "inlet" else self.mask,))
+            else:
+                result = bytes((self.mask if self.captured and self.fault != "hub" else 0,))
+        elif fn == Command.BUFFER_STATE:
+            result = bytes((int(self.captured and self.fault != "compression"),))
+        elif fn == Command.FEED and data[0] == self.mask:
+            stage = Feed(data[1])
+            if stage == Feed.ADVANCE:
+                position, delay = next(self.polls)
+                result = pack(">f", position)
+                if delay is not None:
+                    self.source.delay = .010
+                    self.edge = self.clock.now() + delay
+                    self.clock.schedule(delay, lambda: self.owner.filament.observe(True))
+            elif stage == Feed.CAPTURE:
+                self.captured = True
+                self.source.delay = self.edge + .082 - self.clock.now()
+                result = b"bad" if self.fault == "reply" else b""
+            else:
+                result = b"\0" if stage == Feed.START else b""
+        else:
+            raise AssertionError("Unexpected command")
+        return Frame(1, 0, fn, result)
+
+    def run(self):
+        session = Session(self.clock, 1, UID, VERSION_SERIAL, strict=True)
+        session.reconcile(self.source, PROFILE.reply_timeout)
+        self.owner._arrival(_LoadDriver(session, PROFILE, self.owner.trace))
+        return self.owner.result
+
+    def stages(self):
+        return [f.data[1] for f in self.source.sent if f.function == Command.FEED]
+
+
+class CaptureReboundTests(unittest.TestCase):
+    def test_recorded_recoil_needs_a_fresh_quiet_tail(self):
+        stopped = Capture(RECORDED)
+        with self.assertRaises(ReplyTimeout):
+            stopped.run()
+        self.assertFalse(stopped.owner.result)
+        capture = Capture()
+        result = capture.run()
+        self.assertEqual(capture.stages(), [0, 4, 5, 5, 6])
+        self.assertFalse(result["hub_idle_confirmed"])
+        self.assertAlmostEqual(result["forward_mm"], 1043.473419, places=3)
+        self.assertAlmostEqual(result["max_reverse_excursion_mm"], .295777, places=4)
+        self.assertAlmostEqual(result["max_forward_mm_from_last_pre_edge_sample"], 17.115909, places=4)
+        self.assertGreater(result["rebound_seconds"], 0.)
+        self.assertLess(capture.clock.now()-capture.edge, 4.)
+        self.assertGreaterEqual(result["wheel_settled_seconds"], 1.)
+        self.assertLessEqual(result["settled_span_mm"], .003)
+
+    def test_no_extension_for_another_route_or_unverified_recoil(self):
+        late = ((.089, -744.690369),) + tuple((t+.09, p) for t, p in RECORDED[1:])
+        advance = RECORDED[:6] + ((.733, -744.412),) + RECORDED[7:]
+        for options in (dict(gate=0), dict(gate=1), dict(gate=3), dict(profile=None),
+                        dict(profile=("PLA", 240)), dict(profile=("PETG", 245)),
+                        dict(samples=late), dict(samples=advance),
+                        dict(samples=((.089, -744.70),) + RECORDED[1:]),
+                        dict(samples=RECORDED[:6] + ((.733, -744.389),) + RECORDED[7:])):
+            with self.subTest(options=options):
+                capture = Capture(**options)
+                with self.assertRaises(CfsError):
+                    capture.run()
+                self.assertFalse(any(e["event"] == "passive_rebound" for e in capture.owner.trace.events))
+
+    def test_reply_route_presence_and_drift_remain_mandatory(self):
+        for fault in ("pc14", "hub", "compression", "reply", "inlet", "advance", "reverse", "gap"):
+            with self.subTest(fault=fault):
+                tail = {"advance": (2.572, -744.4), "reverse": (2.572, -744.393),
+                        "gap": (2.82, -744.394592)}.get(fault, STILL[0])
+                capture = Capture(RECORDED + (tail,) + STILL[1:], fault=fault)
+                with self.assertRaises(CfsError):
+                    capture.run()
+                self.assertEqual(capture.stages(), [0, 4, 5, 5, 6])
+                self.assertFalse(capture.owner.result)
+
+    def test_reject_late_edge_and_excessive_peak_or_post_edge_travel(self):
+        for options, message in ((dict(baseline=299.4), "peak travel"),
+                                 (dict(pre=-720.), "arrival travel cap"),
+                                 (dict(fault="late", last=-744.), "PC14 edge too late")):
+            with self.subTest(options=options):
+                capture = Capture(**options)
+                with self.assertRaisesRegex(CfsError, message):
+                    capture.run()
+                self.assertEqual(capture.stages()[-1], Feed.CAPTURE)
+                self.assertFalse(capture.owner.result)
+
+    def test_no_pre_edge_extension_or_net_travel_exception_for_unrelated_shape(self):
+        no_arrival = Capture(pre=-744.)
+        with self.assertRaisesRegex(CfsError, "No PC14 edge"):
+            no_arrival.run()
+        self.assertEqual(no_arrival.stages(), [0, 4, 5])
+        no_recoil = Capture(tuple((at, -744.4) for at, _ in RECORDED))
+        with self.assertRaisesRegex(CfsError, "unexpected slot 3 travel"):
+            no_recoil.run()
+        self.assertEqual(no_recoil.stages(), [0, 4, 5, 5, 6])

@@ -1470,6 +1470,157 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
         self.assertEqual((self.status()["tool"], self.status()["gate"]), (3, 2))
         self.clean()
 
+    def test_native_subscription_before_reused_toolhead_switch_is_attached(self):
+        # Moonraker can subscribe before the klippy:connect sensor binding.
+        with patch.dict(self.p.mmu.cfs_inputs, {}, clear=True):
+            status = self.status()
+            self.assertEqual((status["gate"], status["filament_pos"], status["bowden_progress"]), (-1, -1, -1))
+            self.assertIsNone(status["sensors"].get("toolhead"))
+            self.assertTrue(status["motion_locked"])
+        self.assertIs(self.status()["sensors"]["toolhead"], False)
+        self.assertEqual(self.port.opened, [])
+
+    def strand_at_arrival(self):
+        self.empty()
+        original = self.port.respond
+        def relax(frame):
+            if frame.function == Command.MEASURING_WHEEL and self.box.buffer_state == 1:
+                self.box.wheel_position += .005
+            return original(frame)
+        self.port.respond = relax
+        with self.assertRaisesRegex(gcode.CommandError, "did not settle"):
+            self.run_code("MMU_LOAD TOOL=0")
+        self.port.respond = original
+        s = self.status()
+        self.assertEqual((s["filament"], s["filament_pos"], s["gate"]), ("Unknown", 8, 2))
+        self.assertEqual((s["tool"], s["cfs_confirmed_gate"], s["bowden_progress"]), (-1, -1, -1))
+        self.assertGreater(s["filament_position"], 1000)
+        self.assertTrue(s["cfs_faulted"] and s["is_paused"])
+        self.assertEqual(s["cfs_cold_rewind"]["stage"], "START")
+        self.moves_before = list(self.moves)
+        self.idle["state"] = "Ready"  # manual load script has released the G-code mutex
+        self.writes.clear()
+
+    def cold_button(self):
+        return next(line.split("|")[1] for line in reversed(self.p.output)
+                    if "footer_button" in line and "TICKET=" in line)
+
+    def test_cold_rewind_after_arrival_does_not_heat_move_head_or_resume(self):
+        self.strand_at_arrival()
+        self.rejected("RESUME", "MMU_UNLOCK", "MMU_LOAD", "MMU_RECOVER LOADED=0", "T0")
+        self.run_code("MMU_UNLOAD")
+        first = self.cold_button()
+        self.assertEqual(self.writes, [])
+        self.rejected(first+" TICKET=1", first.replace("GATE=2", "GATE=0"), first+" RESTORE=1",
+                      first.replace("START", "FINISH"))
+        self.assertEqual(self.writes, [])
+        self.run_code(first)
+        self.assertEqual(self.writes, [(Command.BOX_MODE, 0, 1), (Command.RETRACT, 4, 0)])
+        self.rejected(first)
+        second = self.cold_button()
+        self.assertTrue(self.status()["motion_locked"])
+        self.run_code(second)
+        self.assertEqual(self.writes[-1], (Command.RETRACT, 4, 1))
+        self.rejected(second, first, "MMU_LOAD", "RESUME")
+        self.assertTrue(self.p.pause.is_paused)
+        self.run_code(self.cold_button())
+        self.assertEqual((self.status()["filament"], self.status()["tool"]), ("Unloaded", 0))
+        self.assertFalse(self.p.pause.is_paused or self.p.pause.pause_command_sent or self.status()["cfs_faulted"])
+        self.assertEqual((len(self.writes), self.moves, self.heat), (3, self.moves_before, []))
+        self.clean()
+
+    def test_cold_rewind_import_read_only_until_confirmation_and_fresh_sensor_checks(self):
+        self.setup_printer(profiles=self.profiles, gates="0, 1, 2, 3", mapping=(0, 1, 2, 3))
+        self.box.inlet_mask, self.box.connected_mask, self.box.buffer_state = 14, 4, 1
+        self.geometry["homed_axes"] = ""
+        self.pos[:] = [0., 0., 0., 0.]
+        self.p.objects["stepper_enable"] = SimpleNamespace(get_status=lambda _: {"steppers": {"extruder": False}})
+        sensor = self.p.mmu.cfs_inputs["toolhead_runout_pin"]
+        # A startup level contains no new edge or proof of how it got there.
+        sensor.level = True
+        sensor._count = 0
+        sensor._edges.clear()
+        cmd = "MMU_UNLOAD RECOVERY_GATE=2 CONFIRM=IMPORT_ARRIVAL"
+        self.rejected("MMU_UNLOAD", "MMU_LOAD", cmd.replace("GATE=2", "GATE=0"))
+        evidence = dict(gate=2, tool=2, travel=1043.47, wheel=self.box.wheel_position, inlets=14, buffer=1)
+        with patch("klippy.extras.cfs_happy_hare.arrival_handoff.consume", return_value=evidence) as receipt:
+            self.run_code(cmd)
+            self.rejected(cmd)
+            self.run_code("MMU_UNLOAD")
+            receipt.assert_called_once()
+        self.assertEqual(self.port.frames, [])
+        self.assertEqual((self.status()["filament_pos"], self.status()["gate"]), (8, 2))
+        self.assertTrue(self.status()["motion_locked"])
+        self.box.connected_mask = 2
+        self.rejected(self.cold_button())
+        self.assertEqual((self.writes, self.heat, self.moves), ([], [], []))
+        self.assertEqual(self.status()["cfs_cold_rewind"], {})
+
+    def test_cold_rewind_changed_history_or_station_never_dispatches(self):
+        for fault in ("pc14", "cancel", "spool", "mode", "e", "hot", "busy", "wheel", "expired", "dismiss"):
+            with self.subTest(fault=fault):
+                self.setup_printer()
+                self.strand_at_arrival()
+                self.run_code("MMU_UNLOAD")
+                cmd = self.cold_button()
+                if fault == "pc14":
+                    self.pc14(False)
+                    self.pc14(True)
+                    self.assertEqual(self.status()["filament_pos"], -1)
+                elif fault == "cancel":
+                    self.run_code("CANCEL_PRINT")
+                elif fault == "spool":
+                    self.box.inlet_mask = 15
+                elif fault == "mode":
+                    self.box.print_enabled = True
+                elif fault == "e":
+                    self.pos[3] += .5
+                elif fault == "hot":
+                    self.hot["target"] = 260.
+                elif fault == "busy":
+                    self.busy = True
+                elif fault == "wheel":
+                    self.box.wheel_position += 1.
+                elif fault == "expired":
+                    self.p.clock.time += 121.
+                elif fault == "dismiss":
+                    self.p.gcode.respond_info("action:prompt_end")
+                self.rejected(cmd)
+                self.assertEqual(self.writes, [])
+                self.assertTrue(self.status()["motion_locked"])
+
+    def test_cold_rewind_uncertain_stage_never_repeats_or_resumes(self):
+        for fault in ("lost_start", "lost_finish", "inlet_change", "hub_stuck", "missing_clear", "cancel_start"):
+            with self.subTest(fault=fault):
+                self.setup_printer()
+                self.strand_at_arrival()
+                self.run_code("MMU_UNLOAD")
+                first = self.cold_button()
+                original, self.fault = self.port.respond, fault
+                def inject(frame):
+                    result = original(frame)
+                    if frame.function == Command.RETRACT:
+                        if fault == "lost_start":
+                            return None
+                        if fault == "cancel_start":
+                            self.p.webhooks.endpoints["pause_resume/cancel"](None)
+                    return result
+                self.port.respond = inject
+                if fault == "missing_clear":
+                    self.pc14 = lambda level: None
+                if fault in ("lost_start", "cancel_start"):
+                    self.rejected(first)
+                else:
+                    self.run_code(first)
+                    self.rejected(self.cold_button())
+                self.rejected(first, self.cold_button(), "MMU_UNLOAD", "RESUME")
+                self.assertEqual(self.writes, [(Command.BOX_MODE, 0, 1), (Command.RETRACT, 4, 0)]
+                                 + ([] if fault in ("lost_start", "cancel_start") else [(Command.RETRACT, 4, 1)]))
+                self.assertEqual(self.status()["filament"], "Unknown")
+                self.assertTrue(self.status()["motion_locked"])
+                self.assertFalse(self.status()["cfs_serial_open"])
+                self.assertEqual((self.moves, self.heat), (self.moves_before, []))
+
     def test_native_sensor_views_during_mapped_load_change_and_unload(self):
         def cycle():
             self.empty()
@@ -1508,7 +1659,11 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
             self.assertEqual((s["filament"], s["tool"], s["cfs_confirmed_gate"]), ("Unknown", -1, -1))
             self.assertEqual((s["gate"], s["cfs_sensor_gate"]), (gate, gate))
             if stage == "feed" and s["filament_position"] > 0.:
+                self.assertEqual(s["filament_pos"], 3)
+                self.assertEqual(s["bowden_progress"], min(99, round(s["filament_position"] * 100 / 1043)))
                 progress.add("feed")
+            elif stage == "feed":
+                self.assertEqual((s["filament_pos"], s["bowden_progress"]), (2, 0))
             if stage == "gear_release" and s["filament_position"] < 0.:
                 progress.add("reverse")
             if stage == "grip" and s["action"] == "Heating":

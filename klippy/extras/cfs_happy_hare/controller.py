@@ -8,12 +8,14 @@ from math import isfinite
 import re
 
 from ..mmu.commands import COMMAND_REGISTRY
-from ..mmu.mmu_constants import (FILAMENT_POS_HOMED_TS, FILAMENT_POS_IN_EXTRUDER, FILAMENT_POS_LOADED,
-                                 FILAMENT_POS_UNKNOWN, FILAMENT_POS_UNLOADED, TOOL_GATE_UNKNOWN)
+from ..mmu.mmu_constants import (FILAMENT_POS_HOMED_TS, FILAMENT_POS_IN_BOWDEN, FILAMENT_POS_IN_EXTRUDER,
+                                 FILAMENT_POS_LOADED, FILAMENT_POS_START_BOWDEN, FILAMENT_POS_UNKNOWN,
+                                 FILAMENT_POS_UNLOADED, TOOL_GATE_UNKNOWN)
 from ..mmu.mmu_gate_maps import MmuGateMaps
 from ..mmu.mmu_print_state_machine import MmuPrintStateMachine
 from .gate_ui import COMMANDS as GATE_COMMANDS, GatePanel
 from .environment import CfsAir
+from .filament_progress import Progress, native_progress
 from .fluidd_cycle import CONFIRM, FluiddOperation
 from .flowguard import FlowGuard
 from .happy_hare import ExternalFilamentCommands, ExternalToolChange, FILAMENT_COMMANDS
@@ -364,6 +366,8 @@ class CfsReadOnlyController:
             self.panel.other_dialog = line != "// action:prompt_end"
             if self.native:
                 self.native.empty_prompt = False
+                if self.native.cold:
+                    self.native.cold.ticket = None
             if self._fluidd is not None:
                 self._fluidd.dismiss()
 
@@ -670,18 +674,26 @@ class CfsReadOnlyController:
                 gcmd.respond_info(f"CFS SD {result['phase']}, samples={result.get('samples', 0)}, "
                                   f"idle_verified={result.get('idle_verified', False)}")
             gcmd.respond_info(self.panel.route())
+            if self.native and self.native.cold:
+                cold = self.native.cold
+                gcmd.respond_info(f"Slot {cold.gate+1} cold rewind step {cold.stage}. "
+                                  "Leave the path untouched. Open MMU_UNLOAD for the supervised prompt.")
             gcmd.respond_info(self.panel.describe(self.reactor.monotonic()))
 
     def get_status(self, eventtime):
         selection = self.selection
         panel = self.panel.status(eventtime) if self.panel else {}
+        # A subscription can arrive before klippy:connect attaches a reused switch.
+        sensor = self.cfs_inputs.get("toolhead_runout_pin")
+        progress = native_progress(self.native, sensor) if self.native and sensor is not None else Progress()
+        paused = self.psm.is_mmu_paused()
         # Fluidd highlights mmu.gate. Keep the UI target out of selection,
         # which supplies the confirmed path for all physical operations.
         confirmed = TOOL_GATE_UNKNOWN if selection.gate is None else selection.gate
         confirmed_tool = TOOL_GATE_UNKNOWN if selection.tool is None else selection.tool
         gate = confirmed if selection.gate is not None else panel.get("cfs_selected_gate", TOOL_GATE_UNKNOWN)
         tool = confirmed_tool
-        if self.native and self.native.current:
+        if self.native and (self.native.current or progress.position):
             gate = panel["cfs_sensor_gate"]
         elif self.native and not self.native.failed and selection.path == Path.UNKNOWN:
             # Fluidd and Happy Hare KlipperScreen show the logical selector
@@ -696,16 +708,10 @@ class CfsReadOnlyController:
             Path.EMPTY: ("Unloaded", FILAMENT_POS_UNLOADED),
             Path.LOADED: ("Loaded", FILAMENT_POS_LOADED),
         }[selection.path]
-        distance = 0.
-        if self.native and self.native.current and not self.native.failed:
-            move = self.native.current
-            distance = move.panel_travel()
-            # Intermediate positions belong to the live diagram only.
-            # Never report LOADED until the full operation commits.
-            if (move.cycle["stage"] in ("grip", "purge") and move.result
-                    and move.checkpoint is not None and move.filament.level is True
-                    and move.filament.checkpoint() == move.checkpoint):
-                position = FILAMENT_POS_IN_EXTRUDER if move.cycle["stage"] == "purge" else FILAMENT_POS_HOMED_TS
+        # Intermediate markers can describe an Unknown path, never promote it.
+        if selection.path == Path.UNKNOWN and progress.position:
+            position = {"start": FILAMENT_POS_START_BOWDEN, "bowden": FILAMENT_POS_IN_BOWDEN,
+                        "toolhead": FILAMENT_POS_HOMED_TS, "extruder": FILAMENT_POS_IN_EXTRUDER}[progress.position]
         return {
             **self.gate_maps.get_status(eventtime),
             **panel,
@@ -722,13 +728,13 @@ class CfsReadOnlyController:
             "gate": gate, "cfs_confirmed_gate": confirmed,
             "unit": 0, "last_tool": TOOL_GATE_UNKNOWN, "next_tool": TOOL_GATE_UNKNOWN,
             "last_toolchange": "No completed tool change since startup", "num_toolchanges": 0,
-            "filament_position": distance, "filament_direction": 0,
+            "filament_position": progress.distance, "bowden_progress": progress.percent, "filament_direction": 0,
             "filament": label, "filament_pos": position,
             # This is the virtual MMU selector only. Printer homing remains
             # a separate hardware precondition for every native move.
             "is_homed": bool(self.native and not locked),
             "sync_drive": False, "is_locked": locked, "motion_locked": locked,
-            "is_paused": self.psm.is_mmu_paused(),
+            "is_paused": paused,
             "cfs_hardware_backend": "klippy" if self.hardware is not None else "read_only",
             "cfs_environment": self.air.current(eventtime) if self.air else {},
             "cfs_sensor_levels": {name: switch.level for name, switch in self.cfs_inputs.items()},
@@ -741,6 +747,8 @@ class CfsReadOnlyController:
             **(self.native.status() if self.native else {}),
             "cfs_print": self.print_job.status() if self.print_job else self.print_result.copy(),
             **({"operation": "print", "action": "Printing"} if self.print_job else {}),
+            **({"action": "Paused", "filament_direction": 0}
+               if self.native and paused and self.native.current is None else {}),
             "cfs_slot3_trial": self._slot3_trial.state if self._slot3_trial is not None else "unavailable",
             "cfs_serial_open": bool(self.print_job and self.print_job.opened) or self.cfs.transport is not None or normal_serial_open or (
                 self._slot3_trial is not None and self._slot3_trial.transport_open),

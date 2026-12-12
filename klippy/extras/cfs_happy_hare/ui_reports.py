@@ -8,7 +8,7 @@ COMMAND_HELP = {
     "MMU_HELP": "List the CFS command set and current motion lock",
     "MMU_STATUS": "Show selection, path and controller status",
     "MMU_LOAD": "Load and purge from a verified empty path with an enabled gate",
-    "MMU_UNLOAD": "Cut and rewind a verified loaded strand",
+    "MMU_UNLOAD": "Cut and rewind a loaded strand, or offer a cold rewind after a verified interrupted arrival",
     "MMU_CHANGE_TOOL": "Change a mapped tool through the guarded CFS sequence (also T0 to T3)",
     "MMU_RECOVER": "Check the shared path. Confirm empty only after inspecting the path.",
 }

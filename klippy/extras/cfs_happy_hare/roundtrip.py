@@ -410,7 +410,7 @@ class _ReloadSerial(_TrialSerial):
         super()._advance(stage)
 
 
-def _reload(owner, adapter, deadline, *, check_boundary=None):
+def _reload(owner, adapter, deadline, *, check_boundary=None, select_arrival_buffer=None):
     owner._active()
     adapter._require_parked(deadline)
     owner.cycle["stage"] = "feed"
@@ -419,7 +419,12 @@ def _reload(owner, adapter, deadline, *, check_boundary=None):
         owner._arrival(_LoadDriver(session, PROFILE, owner.trace))
     if check_boundary is None:
         _prompt(owner, Observation.ARRIVAL, deadline)
-    _grip_and_purge(owner, adapter, deadline, check_boundary=check_boundary)
+    buffer = owner.result["buffer_state"]
+    if select_arrival_buffer is not None:
+        select_arrival_buffer(buffer)
+    elif buffer != 1:
+        raise CfsError("Neutral arrival requires the native grip checks")
+    _grip_and_purge(owner, adapter, deadline, check_boundary=check_boundary, neutral_grip=buffer == 0)
 
 
 def _grip_and_purge(owner, adapter, deadline, *, check_boundary, neutral_grip=False):

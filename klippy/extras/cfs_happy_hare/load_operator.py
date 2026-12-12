@@ -38,6 +38,9 @@ MAX_FEED_MM = 1043.
 # The qualified native slot 3 PETG path peaked at 1043.769 mm after PC14.
 # Apply the separate peak bound throughout capture, regardless of recoil.
 _CAPTURE_PEAK_MM = 1044.
+# The observed compression-to-neutral capture relaxed 0.016 mm before
+# settling. Keep this within the ordinary passive rebound allowance.
+_NEUTRAL_ARRIVAL_REVERSE_MM = .05
 SETTLING = SettlingLimits(STOPPED_SPAN_MM, 2.5, 24.1, rebound_seconds=1.5)
 PETG_TARGET = 260.
 # A later, stationary observation on the compressed slot 3 path was
@@ -133,6 +136,7 @@ class AttendedLoad:
     heat_target = PETG_TARGET
     heat_ceiling = 270.
     compressed_warmup = False
+    allow_neutral_arrival = False
     tool = 2
     gate = 2
     expected_inlets = 15
@@ -421,8 +425,14 @@ class AttendedLoad:
         slot = gate + 1
         if driver.inlet_mask() != self.inlets:
             raise CfsError(f"Slot {slot} inlet changed after stage 6")
-        if result["buffer_state"] != 1 or any(
-                e["value"] != 1 for e in self.trace.events if e["event"] == "buffer_state"):
+        samples = [e["value"] for e in self.trace.events if e["event"] == "buffer_state"]
+        transition = samples.index(0) if 0 in samples else len(samples)
+        neutral = (self.allow_neutral_arrival and result["buffer_state"] == 0
+                   and result["max_reverse_excursion_mm"] <= _NEUTRAL_ARRIVAL_REVERSE_MM
+                   and 2 <= transition < len(samples)
+                   and all(value == 1 for value in samples[:transition])
+                   and all(value == 0 for value in samples[transition:]))
+        if not neutral and (result["buffer_state"] != 1 or not all(value == 1 for value in samples)):
             raise CfsError(f"Slot {slot} buffer did not stay in compression after stage 6")
         if self.filament.level is not True or len(self.filament.edges_after(baseline)) != 1:
             raise CfsError(f"Slot {slot} toolhead switch changed after stage 6")

@@ -160,6 +160,12 @@ class SupervisedCycle:
                         Observation.ARRIVAL: (mask, (self.held_buffer,))}[stage]
         self._window(stage.name, driver, wheel, hub, buffers)
 
+    def select_arrival_buffer(self, buffer):
+        if buffer not in (0, 1):
+            raise CfsError("Unexpected buffer at the confirmed arrival")
+        self.held_buffer = buffer
+        self.neutral_start = buffer == 0
+
     def _read_path(self, name, wheel, *, hub=None, buffers=(0,), **kwargs):
         owner, hw = self.owner, self.host.hardware
         if hub is None:

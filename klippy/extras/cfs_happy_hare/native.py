@@ -432,6 +432,10 @@ class _NativeMove(AttendedLoad):
         # _observe also checks the IDLE mode and unchanged route every time.
         return self.gate == 2 and self.profiles[self.gate] == ("PETG", PETG_TARGET)
 
+    @property
+    def allow_neutral_arrival(self):
+        return self.compressed_warmup
+
     def _status(self, name):
         obj = self.host.printer.lookup_object(name, None)
         if obj is None:
@@ -669,7 +673,8 @@ class _NativeMove(AttendedLoad):
             if not self.finishing:
                 self._clear()
                 self.tool, self.gate = self.destination, self.target
-                _reload(self, adapter, self.deadline, check_boundary=cycle._boundary)
+                _reload(self, adapter, self.deadline, check_boundary=cycle._boundary,
+                        select_arrival_buffer=cycle.select_arrival_buffer)
             cycle.verify_prime()
             final = cycle._read_loaded("final", self.nozzle["idle_wheel"])
             return Selection(Path.LOADED, self.tool, self.gate), final

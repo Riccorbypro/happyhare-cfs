@@ -31,11 +31,20 @@ STILL = tuple((2.464 + .108*i, RECORDED[-1][1]) for i in range(1, 17))
 SMALL_REBOUND = ((.09079, -743.930114746), (.19888, -744.330749512), (.30674, -744.328369141)) + tuple(
     (at, -744.327575684) for at in (.41975, .52728, .63530, .74174, .84866, .95630, 1.06377, 1.17204, 1.27960, 1.38748)
 )
+# The next measured load reached compression, relaxed to neutral, and
+# settled there. The matching inlet, hub, and present PC14 were unchanged.
+NEUTRAL_ARRIVAL = (
+    (.0945, -743.226624), (.2035, -744.366211), (.3107, -744.363098), (.4187, -744.360718),
+    (.5257, -744.359131), (.6330, -744.353577), (.7408, -744.352844), (.8482, -744.352051),
+    (.9606, -744.352051), (1.0699, -744.351257), (1.1768, -744.351257), (1.2847, -744.351257),
+    (1.3916, -744.351257), (1.4989, -744.351257), (1.6064, -744.350464), (1.7148, -744.350464),
+    (1.8226, -744.350464),
+)
 
 
 class Capture:
     def __init__(self, samples=RECORDED + STILL, *, gate=2, profile=("PETG", 260), fault=None,
-                 baseline=299.078827, pre=-727.57446, last=-733.494812):
+                 baseline=299.078827, pre=-727.57446, last=-733.494812, buffers=None):
         self.clock = clock = SimClock()
         clock.wait_until = lambda at: clock.sleep(max(0., at-clock.now()))
         head = SimpleNamespace(check_busy=lambda now: (0., now, True), get_position=lambda: (188., 303.5, 40., 0.))
@@ -51,6 +60,7 @@ class Capture:
         self.source = SimTransport(clock, self.reply)
         self.mask = 1 << gate
         self.samples, self.fault = iter(samples), fault
+        self.buffers = iter(buffers) if buffers is not None else None
         self.baseline, self.edge = baseline, None
         self.polls = iter(((pre, None), (last, .010 if fault == "late" else .005)))
         self.captured = False
@@ -81,7 +91,9 @@ class Capture:
             else:
                 result = bytes((self.mask if self.captured and self.fault != "hub" else 0,))
         elif fn == Command.BUFFER_STATE:
-            result = bytes((int(self.captured and self.fault != "compression"),))
+            state = next(self.buffers) if self.captured and self.buffers is not None else int(
+                self.captured and self.fault != "compression")
+            result = bytes((state,))
         elif fn == Command.FEED and data[0] == self.mask:
             stage = Feed(data[1])
             if stage == Feed.ADVANCE:
@@ -195,3 +207,28 @@ class CaptureReboundTests(unittest.TestCase):
                     capture.run()
                 self.assertEqual(capture.stages(), [0, 4, 5, 5, 6])
                 self.assertFalse(capture.owner.result)
+
+    def test_neutral_arrival_requires_a_single_transition_and_still_correct_route(self):
+        compressed_then_neutral = [1] * 5 + [0] * 12
+        for overrides, message in (
+                ({}, None),
+                (dict(gate=1), "compression"), (dict(profile=("PLA", 240)), "compression"),
+                (dict(buffers=[0] * 17), "compression"),
+                (dict(buffers=[1] * 5 + [0, 1] + [0] * 10), "compression"),
+                (dict(buffers=[1] * 5 + [2] + [0] * 11), "compression"),
+                (dict(fault="inlet"), "inlet changed"), (dict(fault="hub"), "hub presence")):
+            with self.subTest(overrides=overrides):
+                settings = dict(samples=NEUTRAL_ARRIVAL, baseline=298.746795654,
+                                buffers=compressed_then_neutral) | overrides
+                trial = Capture(**settings)
+                if message:
+                    with self.assertRaisesRegex(CfsError, message):
+                        trial.run()
+                    self.assertFalse(trial.owner.result)
+                else:
+                    result = trial.run()
+                    self.assertEqual(result["buffer_state"], 0)
+                    self.assertGreaterEqual(result["wheel_settled_seconds"], 1.)
+                    self.assertAlmostEqual(result["forward_mm"], 1043.09726, places=3)
+                    self.assertNotIn("rebound_seconds", result)
+                self.assertEqual(trial.stages(), [0, 4, 5, 5, 6])

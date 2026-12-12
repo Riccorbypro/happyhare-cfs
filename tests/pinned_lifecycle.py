@@ -2120,6 +2120,58 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
         self.receipt.write_text(json.dumps(self.payload))
         self.recovery = self.recovery.replace("ARRIVED_AT_CUTOFF", "NEUTRAL_AT_CUTOFF")
 
+    def test_normal_load_uses_neutral_grip_only_after_qualified_capture(self):
+        for grip_succeeds in (True, False):
+            with self.subTest(grip_succeeds=grip_succeeds):
+                self.setup_printer(gates="2", mapping=(0, 1, 2, 3))
+                self.empty()
+                origin = self.pos[3]
+                move = self.p.objects["toolhead"].manual_move
+                respond = self.port.respond
+                settling_reads = 0
+                captured = False
+
+                def tension(target, speed):
+                    move(target, speed)
+                    if grip_succeeds and not self.box.print_enabled and self.pos[3] == origin + 22.:
+                        self.box.buffer_state = 2
+
+                def wire(frame):
+                    nonlocal settling_reads, captured
+                    if frame.function == Command.BUFFER_STATE and captured and not self.heat:
+                        settling_reads += 1
+                        if settling_reads == 5:
+                            self.box.buffer_state = 0
+                    reply = respond(frame)
+                    if frame.function == Command.FEED and frame.data[1] == 6:
+                        captured = True
+                    if frame.function == Command.BOX_MODE and self.box.print_enabled:
+                        self.assertEqual(self.pos[3], origin + 22.)
+                        self.assertTrue(self.status()["cfs_load"]["grip"]["neutral_to_tension"])
+                        self.start_wheel -= 26.
+                        self.box.wheel_position = self.start_wheel
+                        self.box.buffer_state = 1
+                    return reply
+
+                self.p.objects["toolhead"].manual_move = tension
+                self.port.respond = wire
+                if grip_succeeds:
+                    self.run_code("MMU_LOAD TOOL=2")
+                    status = self.status()
+                    self.assertEqual((status["filament"], status["tool"], status["gate"]), ("Loaded", 2, 2))
+                    self.assertEqual(status["cfs_load"]["arrival"]["buffer_state"], 0)
+                    self.assertEqual(status["cfs_load"]["nozzle"]["refills"][0]["e"], 0)
+                else:
+                    self.rejected("MMU_LOAD TOOL=2")
+                    self.assertTrue(self.status()["cfs_faulted"])
+                    self.assertEqual(self.pos[3], origin + 26.)
+                    self.assertTrue(all(f[0] == Command.FEED for f in self.writes))
+                stages = [f[2] for f in self.writes if f[0] == Command.FEED]
+                self.assertEqual(stages[:2], [0, 4])
+                self.assertEqual(stages[-1], 6)
+                self.assertEqual(stages.count(6), 1)
+                self.clean()
+
     def test_native_warmup_neutral_requires_grip_then_counted_refill(self):
         with TemporaryDirectory() as home, patch.object(warmup_recovery.Path, "home", return_value=Path(home)):
             self.held_neutral(home)

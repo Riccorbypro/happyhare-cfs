@@ -247,6 +247,14 @@ the fresh toolhead edge. The post-edge check caps total peak travel at
 switches. Only the independently bounded early-recoil case can use
 the additional read-only dwell.
 
+The native slot 3 PETG load can also accept one compression-to-neutral
+transition during capture. It requires continuous toolhead and hub
+presence, a quiet wheel, unchanged inlets and no more than 0.05 mm of
+reverse travel. A separate pinned IDLE window verifies neutral before
+heating. Grip then uses 1 mm steps with the existing 26 mm limit and
+requires sustained tension before the first refill. A bounce back to
+compression or a tension reading during capture still stops the load.
+
 ## Cold rewind after a settling timeout
 
 A manual load from empty can reach the arrival switch and time out waiting

@@ -38,7 +38,7 @@ from test_arrival_recovery import arrival_record
 from test_gate_snapshot import AIR_READ, AIR_REPLY, GatePort, REQUESTS as GATE_REQUESTS, RFID_READS, TAG
 from test_mmu_cycle import history
 from test_partial_grip import draw_record, partial_grip_record
-from test_warmup_recovery import history as warmup_history, neutral_macro_stop
+from test_warmup_recovery import history as warmup_history, neutral_macro_stop, stopped_neutral_draw
 from klippy.extras.cfs_happy_hare import warmup_recovery
 from pinned_print import PrintCases
 from test_read_first import Clock, Endpoint, REPLIES, TX, UID, VERSION
@@ -2170,6 +2170,60 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
                 self.assertEqual(stages[:2], [0, 4])
                 self.assertEqual(stages[-1], 6)
                 self.assertEqual(stages.count(6), 1)
+                self.clean()
+
+    def test_resumed_neutral_draw_reuses_16_mm_and_never_repeats_feed(self):
+        for tension in (True, False):
+            with self.subTest(tension=tension), TemporaryDirectory() as home, patch.object(
+                    warmup_recovery.Path, "home", return_value=Path(home)):
+                self.held_arrival(home, receipt=False, gates="0, 1, 2, 3")
+                prior = neutral_macro_stop()
+                edge, _, _, arrival = warmup_recovery.settled_neutral_arrival(prior)
+                evidence = stopped_neutral_draw(arrival)
+                wheel, _, _ = warmup_recovery.partial_neutral_draw(evidence, edge, arrival)
+                self.box.wheel_position, self.box.inlet_mask, self.box.buffer_state = wheel, 14, 0
+                self.run_code("MMU_CHECK_GATES")
+                self.payload.pop("history")
+                self.payload.update(checked=self.status()["cfs_gates"]["captured_at"],
+                                    operator="SLOT3_PETG_NEUTRAL_QUIET", settled_neutral=prior,
+                                    partial_neutral_draw=evidence)
+                self.receipt.write_text(json.dumps(self.payload))
+                self.receipt.chmod(0o600)
+                cmd = self.recovery.replace("ARRIVED_AT_CUTOFF", "NEUTRAL_AT_CUTOFF")
+                self.rejected(cmd)  # Requires the original consumed-arrival marker.
+                self.assertEqual(self.writes, [])
+                marker = warmup_recovery.incident_path(self.receipt.parent, edge)
+                marker.touch(mode=0o600)
+                move, respond = self.p.objects["toolhead"].manual_move, self.port.respond
+
+                def draw(target, speed):
+                    move(target, speed)
+                    if tension and not self.box.print_enabled and self.pos[3] == 6.:
+                        self.box.buffer_state = 2
+
+                def refill(frame):
+                    self.assertNotIn(frame.function, (Command.FEED, Command.RETRACT))
+                    reply = respond(frame)
+                    if frame.function == Command.BOX_MODE and self.box.print_enabled:
+                        self.assertEqual(self.status()["cfs_load"]["grip"]["extruded_mm"], 22)
+                        self.start_wheel -= 26.
+                        self.box.wheel_position = self.start_wheel
+                        self.box.buffer_state = 1
+                    return reply
+
+                self.p.objects["toolhead"].manual_move = draw
+                self.port.respond = refill
+                if tension:
+                    self.run_code(cmd)
+                    self.assertEqual(self.status()["filament"], "Loaded")
+                    self.assertEqual(self.pos[3], 134.)
+                    self.assertEqual(self.writes, [(4, 4, 0), (4, 0, 1)])
+                else:
+                    self.rejected(cmd)
+                    self.assertEqual(self.pos[3], 10.)
+                    self.assertEqual(self.writes, [])
+                self.assertTrue(marker.with_name(marker.name+"-draw16").exists())
+                self.rejected(cmd)
                 self.clean()
 
     def test_resume_settled_neutral_slot_three_without_dispatching_feed(self):

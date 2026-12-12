@@ -7,7 +7,7 @@ import struct
 import unittest
 
 from klippy.extras.cfs_happy_hare.protocol import CfsError
-from klippy.extras.cfs_happy_hare.warmup_recovery import settled_neutral_arrival, validate
+from klippy.extras.cfs_happy_hare.warmup_recovery import partial_neutral_draw, settled_neutral_arrival, validate
 from test_arrival_handoff import _record as _arrival_record
 
 
@@ -92,7 +92,54 @@ def neutral_macro_stop():
     return dict(stop=evidence["fault"], exit=evidence["exit"], checks=checks)
 
 
+def stopped_neutral_draw(arrival):
+    trip = -530.003173828125
+    rows = [dict(t=45.+step, e=step, wheel=-530., low=-530., high=-530., buffer=0, temperature=260.)
+            for step in range(16)]
+    rows.append(dict(t=61., e=16, wheel=trip, low=trip, high=-530.))
+    load = dict(arrival=arrival, grip=dict(extruded_mm=16, neutral_to_tension=False), nozzle={}, trace=[],
+                cycle=dict(operation="finish_neutral", stage="grip", target_gate=2,
+                           neutral_at_cutoff=True, commands=[], grip_anchor=-530.),
+                capture=dict(kind="neutral_grip", phase="grip", prior_e_mm=0, attempted_mm=16,
+                             completed_mm=16, limit_mm=.003, anchor=-530.),
+                grip_samples=rows, capture_samples=[dict(t=61., wheel=trip, span_mm=-530.-trip, e=16)])
+    def snapshot(y, t):
+        state = deepcopy(neutral_macro_stop()["exit"]["state"])
+        state["toolhead"]["position"] = [188., y, 40., 16.]
+        wheel = dict(hub_mask=4, inlet_mask=14, buffer=0, wheel=trip, captured_at=t)
+        return dict(state=state, mmu=dict(cfs_load=deepcopy(load), cfs_gates=wheel,
+                                        reason_for_pause="CFS wheel changed during gear capture"),
+                    watch=dict(available=True, level=True, edge_count=0, edges=[]))
+    return dict(stop=snapshot(303.5, 62.), exit=snapshot(285., 64.),
+                checks=[dict(hub_mask=4, inlet_mask=14, buffer=0, wheel=trip, captured_at=t) for t in (71., 75.)])
+
+
 class WarmupRecoveryTests(unittest.TestCase):
+    def test_partial_draw_preserves_the_original_16_mm_and_wheel_envelope(self):
+        edge, _, _, arrival = settled_neutral_arrival(neutral_macro_stop())
+        evidence = stopped_neutral_draw(arrival)
+        wheel, last, band = partial_neutral_draw(evidence, edge, arrival)
+        self.assertEqual((wheel, last, band), (-530.003173828125, 75., (-530.003173828125, -530.)))
+        for fault in ("steps", "refill", "thermal", "moved", "stale", "switch"):
+            with self.subTest(fault=fault):
+                modified = deepcopy(evidence)
+                load = modified["stop"]["mmu"]["cfs_load"]
+                modified["exit"]["mmu"]["cfs_load"] = load
+                if fault == "steps":
+                    load["capture"]["completed_mm"] = 15
+                elif fault == "refill":
+                    load["nozzle"]["refills"] = [1]
+                elif fault == "thermal":
+                    load["grip_samples"][14]["temperature"] = 240.
+                elif fault == "moved":
+                    modified["exit"]["state"]["toolhead"]["position"][3] = 17.
+                elif fault == "stale":
+                    modified["checks"][1]["captured_at"] = 71.1
+                elif fault == "switch":
+                    modified["exit"]["watch"]["edge_count"] = 1
+                with self.assertRaises(CfsError):
+                    partial_neutral_draw(modified, edge, arrival)
+
     def test_settled_neutral_macro_stop_can_be_proven_without_feed_or_grip_history(self):
         captured = neutral_macro_stop()
         edge, reference, last, arrival = settled_neutral_arrival(captured)

@@ -487,12 +487,15 @@ class AttendedLoad:
 
     def _neutral_grip(self, driver, adapter, heater, deadline):
         """Draw from neutral in IDLE, stopping at the first sign of tension."""
-        measured = "prior_draw_mm" in self.cycle
+        measured = "prior_draw_mm" in self.cycle or self.cycle.get("bounded_neutral_draw") is True
         previous = self.cycle.get("prior_draw_mm", self.cycle.get("partial_grip_mm", 0))
-        if type(previous) is not int or previous not in ((7,) if measured else (0, 3)):
+        if type(previous) is not int or previous not in ((0, 7, 16) if measured else (0, 3)):
             raise CfsError("Unexpected previous slot 3 grip distance")
-        limit = DRAW_LIMIT_MM if measured else 26
+        limit = DRAW_LIMIT_MM if previous == 7 else 26
         low, high, worst = self.low, self.high, 0.
+        if previous == 16:
+            previous_low, previous_high = self.cycle["prior_neutral_band"]
+            low, high = min(low, previous_low), max(high, previous_high)
 
         def sample():
             nonlocal low, high, worst

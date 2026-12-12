@@ -165,6 +165,8 @@ class SupervisedCycle:
             raise CfsError("Unexpected buffer at the confirmed arrival")
         self.held_buffer = buffer
         self.neutral_start = buffer == 0
+        if self.neutral_start:
+            self.report["bounded_neutral_draw"] = True
 
     def _read_path(self, name, wheel, *, hub=None, buffers=(0,), **kwargs):
         owner, hw = self.owner, self.host.hardware

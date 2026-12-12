@@ -9,7 +9,7 @@ import stat
 
 from .arrival_recovery import _number, _sample
 from .arrival_trial import _STAGE6_MAX_POLL_AGE
-from .load_operator import MAX_FEED_MM, SETTLING, WARMUP_SPAN_MM
+from .load_operator import DRAW_SPAN_MM, MAX_FEED_MM, SETTLING, WARMUP_SPAN_MM
 from .protocol import CfsError
 from .slot3_rewind import MAX_SAMPLE_GAP, QUIET_SECONDS, STOPPED_SPAN_MM
 
@@ -226,6 +226,65 @@ def settled_neutral_arrival(history):
     return edge, wheels[-1], last, arrival
 
 
+def partial_neutral_draw(history, edge, arrival):
+    """Reconcile a spent neutral arrival stopped after exactly 16 gear steps."""
+    stop, leave = history["stop"], history["exit"]
+    load = stop["mmu"]["cfs_load"]
+    _check(load == leave["mmu"]["cfs_load"] and load["arrival"] == arrival)
+    cycle, capture, grip = load["cycle"], load["capture"], load["grip"]
+    rows = load["grip_samples"]
+    watch = stop["watch"]
+    _check(watch == leave["watch"] and watch == dict(available=True, level=True, edge_count=0, edges=[]))
+    _check(cycle["operation"] == "finish_neutral" and cycle["stage"] == "grip"
+           and cycle["target_gate"] == 2 and cycle["neutral_at_cutoff"] is True and cycle["commands"] == []
+           and load["nozzle"] == {} and load["trace"] == []
+           and capture["kind"] == "neutral_grip" and capture["phase"] == "grip"
+           and capture["prior_e_mm"] == 0 and capture["attempted_mm"] == capture["completed_mm"] == 16
+           and grip["extruded_mm"] == 16 and grip["neutral_to_tension"] is False
+           and capture["limit_mm"] == STOPPED_SPAN_MM and capture["anchor"] == cycle["grip_anchor"]
+           and len(rows) >= 17 and rows[0]["e"] == 0 and rows[-1]["e"] == 16)
+    last, low, high = edge, rows[0]["wheel"], rows[0]["wheel"]
+    for i, row in enumerate(rows):
+        wheel, when, steps = _number(row["wheel"]), _number(row["t"]), _number(row["e"])
+        _check(when > last and (i == 0 or steps in (rows[i-1]["e"], rows[i-1]["e"]+1)))
+        low, high = min(low, wheel), max(high, wheel)
+        _check(row["low"] == low and row["high"] == high and wheel-low <= STOPPED_SPAN_MM)
+        if i < len(rows)-1:
+            _check(row["buffer"] == 0 and 258. <= _number(row["temperature"]) <= 262.
+                   and high-low <= STOPPED_SPAN_MM)
+        last = when
+    trip = load["capture_samples"][-1]
+    _check(trip["t"] == last and trip["wheel"] == rows[-1]["wheel"]
+           and trip["span_mm"] == high-low and STOPPED_SPAN_MM < high-low <= .004
+           and trip["e"] == 16 and "buffer" not in trip and "temperature" not in trip)
+    for record,y in ((stop, 303.5), (leave, 285.)):
+        state, mmu = record["state"], record["mmu"]
+        state_mmu = state["mmu"]
+        _check(state["webhooks"]["state"] == "ready" and state["print_stats"]["state"] == "standby"
+               and not state["virtual_sdcard"]["is_active"] and not state["virtual_sdcard"]["file_path"]
+               and state["pause_resume"]["is_paused"] is True and state_mmu["cfs_faulted"] is True
+               and state_mmu["filament"] == "Unknown" and state_mmu["motion_locked"] is True
+               and state_mmu["cfs_serial_open"] is False and state_mmu["operation"] is None
+               and state_mmu["cfs_sensor_levels"]["toolhead_runout_pin"] is True
+               and state_mmu["cfs_sensor_levels"]["cutter_pin"] is False
+               and state["toolhead"]["position"] == [188., y, 40., 16.]
+               and state["extruder"]["target"] == state["heater_bed"]["target"] == 0.
+               and mmu["reason_for_pause"] == "CFS wheel changed during gear capture")
+    samples = [leave["mmu"]["cfs_gates"], *history["checks"]]
+    _check(len(samples) == 3)
+    positions = []
+    for row in samples:
+        when, position = _number(row["captured_at"]), _number(row["wheel"])
+        _check(when > last and row["hub_mask"] == 4 and row["inlet_mask"] == 14 and row["buffer"] == 0
+               and abs(position - trip["wheel"]) <= STOPPED_SPAN_MM)
+        last = when
+        positions.append(position)
+    _check(samples[-1]["captured_at"]-samples[1]["captured_at"] >= QUIET_SECONDS
+           and max(positions)-min(positions) <= STOPPED_SPAN_MM
+           and max(high, *positions)-min(low, *positions) <= DRAW_SPAN_MM)
+    return positions[-1], last, (min(low, *positions), max(high, *positions))
+
+
 def consume(host, reading, *, neutral):
     """Only the local supervisor can provision the private startup receipt."""
     directory = Path.home() / ".cfs-happy-hare"
@@ -241,8 +300,16 @@ def consume(host, reading, *, neutral):
         _check(data["pid"] == os.getpid() and data["checked"] == current
                and data["identity"] == identity_tag(host.hardware.expected_identity)
                and 0 <= host.reactor.monotonic()-current <= 60.)
+        marker = None
         if "settled_neutral" in data:
             edge, reference, checked, arrival = settled_neutral_arrival(data["settled_neutral"])
+            if "partial_neutral_draw" in data:
+                original = incident_path(directory, edge)
+                meta = original.lstat()
+                _check(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid() and stat.S_IMODE(meta.st_mode) == 0o600)
+                reference, checked, band = partial_neutral_draw(data["partial_neutral_draw"], edge, arrival)
+                arrival.update(prior_neutral_mm=16, prior_neutral_band=band)
+                marker = original.with_name(original.name + "-draw16")
             _check(neutral and data["operator"] == "SLOT3_PETG_NEUTRAL_QUIET"
                    and 0 < current-edge <= 7200. and 0 < current-checked <= 1800.
                    and reading["hub_mask"] == 4 and reading["inlet_mask"] == 14 and reading["buffer"] == 0
@@ -262,7 +329,7 @@ def consume(host, reading, *, neutral):
                    and abs(reading["wheel"]-cold) <= STOPPED_SPAN_MM
                    and -STOPPED_SPAN_MM <= reading["wheel"]-anchor <= WARMUP_SPAN_MM)
             reference = anchor
-        fd = os.open(incident_path(directory, edge), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        fd = os.open(marker or incident_path(directory, edge), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         try:
             os.fsync(fd)
         finally:

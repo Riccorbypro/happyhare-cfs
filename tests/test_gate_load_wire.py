@@ -8,7 +8,7 @@ from klippy.extras.cfs_happy_hare.arrival_trial import _TrialSerial
 from klippy.extras.cfs_happy_hare.driver import Command, Feed
 from klippy.extras.cfs_happy_hare.load_operator import AttendedLoad, PROFILE, _LoadDriver
 from klippy.extras.cfs_happy_hare.nozzle_trial import NozzleDriver, NozzleSerial, PathSerial, _idle_window, prime
-from klippy.extras.cfs_happy_hare.protocol import CfsError, Frame, LinkError, REQUEST, Session
+from klippy.extras.cfs_happy_hare.protocol import CfsError, Frame, LinkError, ReplyTimeout, REQUEST, Session
 from sim import Rig, UID, VERSION_SERIAL
 from test_arrival_trial import SerialEndpoint
 
@@ -142,3 +142,45 @@ class GateWireTests(unittest.TestCase):
         with self.assertRaisesRegex(CfsError, "Slot 4 hub"):
             owner._arrival(feed)
         self.assertEqual(owner.result, {})
+
+    def test_missing_feed_reply_identifies_stage_and_stops_dispatch(self):
+        for stage, expected_writes in ((Feed.START, [0]), (Feed.PREPARE, [0, 4]), (Feed.ADVANCE, [0, 4, 5])):
+            with self.subTest(stage=stage):
+                owner, box, port, feed = self.route(0)
+                original = port.handle
+
+                def drop_reply(frame):
+                    reply = original(frame)
+                    if frame.function == Command.FEED and frame.data[1] == stage:
+                        return None
+                    return reply
+
+                port.handle = drop_reply
+                with self.assertRaisesRegex(ReplyTimeout, rf"slot 1 feed stage {stage.value} \({stage.name}\)"):
+                    owner._arrival(feed)
+                self.assertEqual([f.data[1] for f in port.tx if f.function == Command.FEED], expected_writes)
+                self.assertFalse(feed.session.ready)
+                failure = owner.trace.events[-1]
+                self.assertEqual((failure["event"], failure["slot"], failure["stage"]),
+                                 ("feed_timeout", 1, stage.value))
+                wait = {Feed.START: PROFILE.feed_start_timeout, Feed.PREPARE: PROFILE.motor_timeout,
+                        Feed.ADVANCE: PROFILE.reply_timeout}
+                self.assertAlmostEqual(failure["elapsed_seconds"], wait[stage])
+                if stage == Feed.START:
+                    self.assertEqual(box.connected_mask, 1)
+
+    def test_start_acknowledgement_at_captured_delay(self):
+        owner, _, port, feed = self.route(0)
+        original = port.handle
+
+        def delayed_start(frame):
+            reply = original(frame)
+            if frame.function == Command.FEED and frame.data[1] == Feed.START:
+                owner.clock.schedule(6.684, lambda: port.pending_append(reply))
+                return None
+            return reply
+
+        port.handle = delayed_start
+        owner._arrival(feed)
+        self.assertTrue(owner.result["stage6_completed"])
+        self.assertEqual([f.data[1] for f in port.tx if f.function == Command.FEED], [0, 4, 5, 5, 5, 6])

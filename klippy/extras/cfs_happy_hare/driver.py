@@ -40,10 +40,14 @@ class WireProfile:
     reply_timeout: float
     motor_timeout: float
     feed_args: tuple[int, int, int, int, int]  # In Feed declaration order.
+    feed_start_timeout: float | None = None
 
     def __post_init__(self):
         if any(not isfinite(t) or t <= 0 for t in (self.reply_timeout, self.motor_timeout)):
             raise ValueError("Reply and motor deadlines must be positive and finite")
+        if self.feed_start_timeout is not None and (
+                not isfinite(self.feed_start_timeout) or self.feed_start_timeout <= 0):
+            raise ValueError("Feed START deadline must be positive and finite")
         if len(self.feed_args) != len(Feed) or any(
             type(arg) is not int or not 0 <= arg <= 255 for arg in self.feed_args
         ):
@@ -57,6 +61,9 @@ class Driver:
 
     def _request(self, command, data=b"", *, motor=False, deadline=None):
         timeout = self.profile.motor_timeout if motor else self.profile.reply_timeout
+        if (command == Command.FEED and len(data) > 1 and data[1] == Feed.START
+                and self.profile.feed_start_timeout is not None):
+            timeout = self.profile.feed_start_timeout
         if deadline is not None:
             timeout = min(timeout, deadline - self.session.clock.now())
             if timeout <= 0:

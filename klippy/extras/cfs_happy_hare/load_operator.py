@@ -11,7 +11,7 @@ from .arrival_trial import (_ArrivalTrace, _EncoderArrivalUnit, _ObservationStat
 from .driver import Command, Feed, WireProfile
 from .klippy_backend import KlippyToolhead
 from .nozzle_trial import NozzleDriver, NozzleSerial, grip_evidence, prime
-from .protocol import CfsError, Session, slot_mask
+from .protocol import CfsError, ReplyTimeout, Session, slot_mask
 from .read_first import ADDRESS, INITIAL_QUIET, REPLY_TIMEOUT
 from .rewind_operator import AttendedSupervisor
 from .slot3_rewind import MAX_SAMPLE_GAP, POLL_SECONDS, QUIET_SECONDS, STOPPED_SPAN_MM
@@ -28,7 +28,9 @@ class _FeedOnly:
     stage_settle: float = 0.07
 
 
-PROFILE = WireProfile(REPLY_TIMEOUT, 6., (0, 0, 0, 0, 0))
+# A stock CFS capture contains a valid START reply at 6.684 s.
+# Give only START more time. The later feed stages keep their own deadlines.
+PROFILE = WireProfile(REPLY_TIMEOUT, 6., (0, 0, 0, 0, 0), feed_start_timeout=7.)
 # Reject observations outside the preceding rewind's total wheel travel
 # (1042.5 mm) and initial pull (24.09 mm), rounded up. These diagnostic
 # thresholds cannot stop an in-flight drive. The operator owns the cutoff.
@@ -51,13 +53,24 @@ CYCLE_STEPS = {"ROUNDTRIP": "LOADED_AT_CUTOFF", "AFTER_PULL": "QUIET_AT_CUTOFF",
 
 class _LoadDriver(_TrialDriver):
     def _request(self, command, data=b"", **kwargs):
-        result = super()._request(command, data, **kwargs)
-        if command == Command.FEED:
-            stage = data[1]
-            if stage in (Feed.START, Feed.PREPARE):
-                self.trace.record("start_reply" if stage == Feed.START else "prepare_reply", raw=result.hex())
-                if result != (b"\x00" if stage == Feed.START else b""):
-                    raise CfsError("Unexpected stock feed reply")
+        if command != Command.FEED:
+            return super()._request(command, data, **kwargs)
+
+        stage = Feed(data[1])
+        started = self.trace.clock.now()
+        try:
+            result = super()._request(command, data, **kwargs)
+        except ReplyTimeout as error:
+            slot = data[0].bit_length()
+            timed_out = self.trace.clock.now()
+            self.trace.record("feed_timeout", at=timed_out, slot=slot, stage=stage.value,
+                              elapsed_seconds=timed_out - started)
+            raise ReplyTimeout(f"{error} during slot {slot} feed stage {stage.value} ({stage.name})") from error
+
+        if stage in (Feed.START, Feed.PREPARE):
+            self.trace.record("start_reply" if stage == Feed.START else "prepare_reply", raw=result.hex())
+            if result != (b"\x00" if stage == Feed.START else b""):
+                raise CfsError("Unexpected stock feed reply")
         return result
 
 

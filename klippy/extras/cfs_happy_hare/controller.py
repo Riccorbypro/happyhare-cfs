@@ -13,7 +13,7 @@ from ..mmu.mmu_constants import (FILAMENT_POS_HOMED_TS, FILAMENT_POS_IN_EXTRUDER
 from ..mmu.mmu_gate_maps import MmuGateMaps
 from ..mmu.mmu_print_state_machine import MmuPrintStateMachine
 from .gate_ui import COMMANDS as GATE_COMMANDS, GatePanel
-from .environment import AIR_OBJECT, CfsAir
+from .environment import CfsAir
 from .fluidd_cycle import CONFIRM, FluiddOperation
 from .flowguard import FlowGuard
 from .happy_hare import ExternalFilamentCommands, ExternalToolChange, FILAMENT_COMMANDS
@@ -77,13 +77,18 @@ class CfsReadOnlyUnit:
         self.toolhead = ToolheadConfig.read(config)
         if self.hardware_backend == "klippy" and (not pinned or self.toolhead.safe_z is None):
             raise config.error("The locked Klippy CFS backend requires pinned identity and safe_z")
+        sections = {section.get_name().casefold(): section for section in config.get_prefix_sections("")}
         self.environment_sensor = ""
-        if config.getchoice("environment_sensor", ["", "cfs_air"], ""):
+        air_name = config.getchoice("environment_sensor", ["", "CFS", "cfs_air"], "")
+        if air_name:
             if self.hardware_backend != "klippy":
                 raise config.error("CFS internal air readings require the pinned Klippy backend")
-            if config.has_section(AIR_OBJECT) or config.get_printer().lookup_object(AIR_OBJECT, None) is not None:
-                raise config.error(f"Remove the conflicting [{AIR_OBJECT}] before enabling CFS air readings")
-            self.environment_sensor = AIR_OBJECT
+            # Fluidd uses this exact suffix for both the MMU footer lookup
+            # and the temperature list. Preserve existing cfs_air integrations.
+            self.environment_sensor = f"temperature_sensor {air_name}"
+            if (self.environment_sensor.casefold() in sections
+                    or config.get_printer().lookup_object(self.environment_sensor, None) is not None):
+                raise config.error(f"Remove the conflicting [{self.environment_sensor}] before enabling CFS air readings")
         gates = config.get("native_gates", None)
         self.native_gates = ()
         if gates is not None:
@@ -119,7 +124,6 @@ class CfsReadOnlyUnit:
                 raise config.error("Use the default virtual_sdcard error handler or TURN_OFF_HEATERS")
         self.legacy_inputs = {}
         # Keep established Klippy pin owners, including existing status monitors.
-        sections = {section.get_name().casefold(): section for section in config.get_prefix_sections("")}
         for option, role, prefix, pin_key in (
             ("toolhead_sensor", "toolhead_runout_pin", "filament_switch_sensor", "switch_pin"),
             ("cutter_button", "cutter_pin", "gcode_button", "pin"),

@@ -2,7 +2,6 @@
 """The original CFS enclosure's internal air sensor, for display only."""
 
 
-AIR_OBJECT = "temperature_sensor cfs_air"
 FRESH_SECONDS = 120.
 
 

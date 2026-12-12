@@ -236,7 +236,7 @@ To show the air **inside the CFS**, add the following option to the existing
 the box and enabling the Klippy backend.
 
 ```ini
-environment_sensor: cfs_air
+environment_sensor: CFS
 ```
 
 Restart Klippy when idle. Use **MMU → Check Gate** or **Check All Gates**.
@@ -246,8 +246,11 @@ and sample age. On KlipperScreen use the MMU status report for both
 values. Some touchscreen temperature lists can show a missing reading as
 zero. Check the report before interpreting a zero in that list.
 
-The driver publishes `temperature_sensor cfs_air` to Moonraker. Leave
-that name free and omit a separate sensor section. Both readings come
+The driver publishes `temperature_sensor CFS` to Moonraker. Fluidd lists it
+as **CFS**. Existing installations can keep `environment_sensor: cfs_air`
+to retain their original object name. Changing the option renames the object,
+so update any external references to it. Leave the chosen name free
+and omit a separate sensor section. Both readings come
 from one box. They say nothing about moisture content in a specific
 spool. The driver provides no dryer, target, history service or heater
 control. `mmu.cfs_environment` exposes the sample and its monotonic

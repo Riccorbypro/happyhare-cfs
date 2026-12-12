@@ -249,9 +249,10 @@ class FluiddGateTests(unittest.TestCase):
         return port
 
     def test_fluidd_air_sensor_is_opt_in_and_passive(self):
-        obj = "temperature_sensor cfs_air"
+        obj = "temperature_sensor CFS"
         self.assertNotIn(obj, self.p.objects)
-        self.start("environment_sensor: cfs_air\n")
+        self.start("environment_sensor: CFS\n")
+        self.assertNotIn("temperature_sensor cfs_air", self.p.objects)
         self.assertEqual(self.p.machine.get_status(0)["unit_0"]["environment_sensor"], obj)
         sensor = self.p.objects[obj]
         missing = dict(temperature=None, humidity=None)
@@ -281,7 +282,7 @@ class FluiddGateTests(unittest.TestCase):
             self.p.run("MMU_CHECK_GATES")
         self.assertEqual(sensor.get_status(self.p.clock.now()), missing)
         self.assertEqual(self.status()["cfs_environment"], {})
-        self.start("environment_sensor: cfs_air\n")
+        self.start("environment_sensor: CFS\n")
         self.assertEqual(self.p.objects[obj].get_status(0), missing)
         port = self.port()
         self.p.run("MMU_RECOVER")
@@ -290,11 +291,16 @@ class FluiddGateTests(unittest.TestCase):
     def test_fluidd_air_sensor_config_conflict_and_display_bounds(self):
         opts = "hardware_backend: klippy\nsafe_z: 40\nenvironment_sensor: cfs_air\n"
         for options, extra in (("environment_sensor: cfs_air\n", ""), (opts.replace("cfs_air", "extruder"), ""),
-                               (opts, "[temperature_sensor cfs_air]\nsensor_type: temperature_host\n")):
+                               (opts, "[temperature_sensor cfs_air]\nsensor_type: temperature_host\n"),
+                               (opts.replace("cfs_air", "CFS"), "[temperature_sensor cfs]\nsensor_type: temperature_host\n"),
+                               (opts.replace("cfs_air", "CFS"), "[temperature_sensor CFS]\nsensor_type: temperature_host\n")):
             with self.assertRaises(configfile.error):
                 FixturePrinter(pinned=True, unit_options=options, extra_config=extra)
         self.start("environment_sensor: cfs_air\n")
         sensor = self.p.mmu.air
+        self.assertIs(self.p.objects["temperature_sensor cfs_air"], sensor)
+        self.assertNotIn("temperature_sensor CFS", self.p.objects)
+        self.assertEqual(self.p.machine.get_status(0)["unit_0"]["environment_sensor"], "temperature_sensor cfs_air")
         for data in ((0, 0, 0, 0), (255, 45, 0, 0), (20, 101, 0, 2), (23, 50, 0, 4), (28, 33)):
             sensor.observe(bytes(data), 1.)
             self.assertEqual(sensor.get_status(1.), dict(temperature=None, humidity=None))
@@ -4467,7 +4473,7 @@ max_accel: 300
             root = Path(temporary)
             config, commands = root / "printer.cfg", root / "commands.gcode"
             if monitor:
-                files["mmu_parameters_cfs.cfg"] += "flowguard_print: True\nenvironment_sensor: cfs_air\n"
+                files["mmu_parameters_cfs.cfg"] += "flowguard_print: True\nenvironment_sensor: CFS\n"
                 header += f"\n[virtual_sdcard]\npath: {root}\n"
             files["mmu_hardware_cfs.cfg"] = hardware
             folder = root / "mmu/cfs"

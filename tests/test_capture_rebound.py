@@ -26,6 +26,12 @@ RECORDED = (
 # earlier feed samples and individual hub/buffer reply delays are synthetic.
 STILL = tuple((2.464 + .108*i, RECORDED[-1][1]) for i in range(1, 17))
 
+# Measured settling after a later load. Every hub reply was slot 3 and
+# every buffer reply was compression. No early reverse step was present.
+SMALL_REBOUND = ((.09079, -743.930114746), (.19888, -744.330749512), (.30674, -744.328369141)) + tuple(
+    (at, -744.327575684) for at in (.41975, .52728, .63530, .74174, .84866, .95630, 1.06377, 1.17204, 1.27960, 1.38748)
+)
+
 
 class Capture:
     def __init__(self, samples=RECORDED + STILL, *, gate=2, profile=("PETG", 260), fault=None,
@@ -159,12 +165,33 @@ class CaptureReboundTests(unittest.TestCase):
                 self.assertEqual(capture.stages()[-1], Feed.CAPTURE)
                 self.assertFalse(capture.owner.result)
 
-    def test_no_pre_edge_extension_or_net_travel_exception_for_unrelated_shape(self):
+    def test_pre_edge_cap_still_applies_without_arrival(self):
         no_arrival = Capture(pre=-744.)
         with self.assertRaisesRegex(CfsError, "No PC14 edge"):
             no_arrival.run()
         self.assertEqual(no_arrival.stages(), [0, 4, 5])
-        no_recoil = Capture(tuple((at, -744.4) for at, _ in RECORDED))
-        with self.assertRaisesRegex(CfsError, "unexpected slot 3 travel"):
-            no_recoil.run()
-        self.assertEqual(no_recoil.stages(), [0, 4, 5, 5, 6])
+
+    def test_slot_three_settles_within_capture_limit_without_early_recoil(self):
+        capture = Capture(SMALL_REBOUND, baseline=298.988128662, pre=-726.129699707, last=-735.20300293)
+        result = capture.run()
+        self.assertEqual(capture.stages(), [0, 4, 5, 5, 6])
+        self.assertAlmostEqual(result["forward_mm"], 1043.315704, places=4)
+        self.assertGreaterEqual(result["wheel_settled_seconds"], 1.)
+        self.assertNotIn("capture_recoil_mm", result)
+        self.assertNotIn("rebound_seconds", result)
+
+    def test_capture_cap_is_peak_based_and_scoped_to_pinned_petg_path(self):
+        spike = ((SMALL_REBOUND[0][0], -745.05),) + SMALL_REBOUND[1:]
+        for options, message in ((dict(samples=spike), "peak travel"),
+                                 (dict(gate=0), "settled travel"),
+                                 (dict(profile=("PLA", 240)), "settled travel"),
+                                 (dict(fault="inlet"), "inlet changed"),
+                                 (dict(fault="compression"), "compression")):
+            with self.subTest(options=options):
+                source = dict(samples=SMALL_REBOUND, baseline=298.988128662, pre=-726.129699707,
+                              last=-735.20300293) | options
+                capture = Capture(**source)
+                with self.assertRaisesRegex(CfsError, message):
+                    capture.run()
+                self.assertEqual(capture.stages(), [0, 4, 5, 5, 6])
+                self.assertFalse(capture.owner.result)

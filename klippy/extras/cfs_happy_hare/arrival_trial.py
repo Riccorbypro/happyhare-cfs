@@ -193,7 +193,7 @@ class _EncoderArrivalUnit(ExternalCfsUnit):
     # The load operator can bound decreasing absolute encoder readings
     # from its pre-feed baseline. The isolated observation has neither.
     pre_edge_minimum = None
-    recoil_minimum = None
+    capture_minimum = None
 
     def _verify_empty_path(self):
         self._verify_clear_filament_path()
@@ -230,6 +230,8 @@ class _EncoderArrivalUnit(ExternalCfsUnit):
             reverse = max(reverse, value - low)
         if high - low >= limits.max_travel_mm:
             raise CfsError(f"Slot {gate + 1} wheel reached the arrival travel cap before stage 6")
+        if self.capture_minimum is not None and low < self.capture_minimum:
+            raise CfsError(f"Slot {gate + 1} capture exceeded the measured peak travel limit")
 
         # The driver rejects any invalid CAPTURE reply. The transport is now
         # read-only. A longer dwell must never extend CAPTURE or allow a retry.
@@ -245,11 +247,9 @@ class _EncoderArrivalUnit(ExternalCfsUnit):
             if sampled >= trace.deadline:
                 raise CfsError("Gap in CFS wheel observations during settling")
             readings += 1
-            if (self.recoil_minimum is not None and gate == 2 and readings == 2 and compressed
+            if (self.capture_minimum is not None and gate == 2 and readings == 2 and compressed
                     and reverse == 0. and sampled - edge <= _FIRST_RECOIL_SECONDS
                     and _REBOUND_MAX_MM < wheel - previous_wheel <= _FIRST_RECOIL_MM):
-                if low < self.recoil_minimum:
-                    raise CfsError("Slot 3 capture exceeded the measured peak travel limit")
                 early_recoil = wheel - previous_wheel
             if early_recoil:
                 if wheel < previous_wheel:
@@ -259,6 +259,8 @@ class _EncoderArrivalUnit(ExternalCfsUnit):
             previous_wheel = wheel
             low, high = min(low, wheel), max(high, wheel)
             reverse = max(reverse, wheel - low)
+            if self.capture_minimum is not None and low < self.capture_minimum:
+                raise CfsError(f"Slot {gate + 1} capture exceeded the measured peak travel limit")
             if high - low >= limits.max_travel_mm:
                 raise CfsError(f"Slot {gate + 1} wheel reached the arrival travel cap after stage 6")
             if rebound_anchor is not None:

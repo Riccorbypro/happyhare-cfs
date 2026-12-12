@@ -35,8 +35,8 @@ PROFILE = WireProfile(REPLY_TIMEOUT, 6., (0, 0, 0, 0, 0), feed_start_timeout=7.)
 # (1042.5 mm) and initial pull (24.09 mm), rounded up. These diagnostic
 # thresholds cannot stop an in-flight drive. The operator owns the cutoff.
 MAX_FEED_MM = 1043.
-# A compressed native slot 3 PETG capture peaked at 1043.769 mm after
-# PC14. This separate peak bound never extends the active feed.
+# The qualified native slot 3 PETG path peaked at 1043.769 mm after PC14.
+# Apply the separate peak bound throughout capture, regardless of recoil.
 _CAPTURE_PEAK_MM = 1044.
 SETTLING = SettlingLimits(STOPPED_SPAN_MM, 2.5, 24.1, rebound_seconds=1.5)
 PETG_TARGET = 260.
@@ -408,7 +408,7 @@ class AttendedLoad:
         unit.origin = _steady_wheel(driver, self.clock, STOPPED_SPAN_MM)
         unit.pre_edge_minimum = unit.origin - MAX_FEED_MM
         if self.compressed_warmup:
-            unit.recoil_minimum = unit.origin - _CAPTURE_PEAK_MM
+            unit.capture_minimum = unit.origin - _CAPTURE_PEAK_MM
         self.trace.record("baseline", wheel=unit.origin, buffer=unit.rest, inlets=self.inlets)
         if self.filament.edges_after(baseline) or driver.inlet_mask() != self.inlets:
             raise CfsError("The parked path changed")
@@ -418,14 +418,20 @@ class AttendedLoad:
             raise CfsError(f"The slot {gate + 1} path changed between unload and feed")
         result = unit._observe_arrival(gate)
         self.trace.deadline = None
-        if (driver.inlet_mask() != self.inlets or result["buffer_state"] != 1
-                or any(e["value"] != 1 for e in self.trace.events if e["event"] == "buffer_state")
-                or ("capture_recoil_mm" not in result and unit.origin - result["wheel"] > MAX_FEED_MM)
-                or self.filament.level is not True or len(self.filament.edges_after(baseline)) != 1):
-            raise CfsError(f"Missing stable compression or unexpected slot {gate + 1} travel or sensors")
+        slot = gate + 1
+        if driver.inlet_mask() != self.inlets:
+            raise CfsError(f"Slot {slot} inlet changed after stage 6")
+        if result["buffer_state"] != 1 or any(
+                e["value"] != 1 for e in self.trace.events if e["event"] == "buffer_state"):
+            raise CfsError(f"Slot {slot} buffer did not stay in compression after stage 6")
+        if self.filament.level is not True or len(self.filament.edges_after(baseline)) != 1:
+            raise CfsError(f"Slot {slot} toolhead switch changed after stage 6")
+        travel = unit.origin - result["wheel"]
+        if unit.capture_minimum is None and travel > MAX_FEED_MM:
+            raise CfsError(f"Slot {slot} settled travel {travel:.2f} mm exceeds {MAX_FEED_MM:g} mm")
         self.checkpoint = self.filament.checkpoint()
         self.arrived_at = self.clock.now()
-        self.result = dict(result, forward_mm=unit.origin - result["wheel"], parked=self.parked)
+        self.result = dict(result, forward_mm=travel, parked=self.parked)
 
     def _observe(self, driver, *, allow_tension=False, grip_e=None, capture=False):
         self._active()

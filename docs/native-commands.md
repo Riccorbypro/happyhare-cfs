@@ -240,6 +240,13 @@ during bounded gear uptake. The purge budget includes uptake and totals
 wheel again, exits via safe Y, keeps Z at clearance and preserves logical
 E. It never automatically returns XY to the previous position.
 
+For the qualified slot 3 PETG path, the approach limit is 1,043 mm up to
+the fresh toolhead edge. The post-edge check caps total peak travel at
+1,044 mm and still limits travel from the last pre-edge reading to
+24.1 mm. Every settling sample must match the hub and compression
+switches. Only the independently bounded early-recoil case can use
+the additional read-only dwell.
+
 ## Cold rewind after a settling timeout
 
 A manual load from empty can reach the arrival switch and time out waiting

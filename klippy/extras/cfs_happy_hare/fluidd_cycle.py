@@ -115,7 +115,7 @@ class FluiddOperation(AttendedLoad):
         host = self.host
         self._guard()
         sd = host.printer.lookup_object("virtual_sdcard", None)
-        if (not host.is_enabled or host.hardware.motion_transport is not None
+        if (not host.is_enabled or host.panel.other_dialog or host.hardware.motion_transport is not None
                 or (sd is not None and (sd.current_file is not None or sd.is_active()))
                 or self._status("idle_timeout")["state"] not in ("Idle", "Ready")
                 or not 0 < self._status("extruder")["temperature"] <= 50.
@@ -182,7 +182,12 @@ class FluiddOperation(AttendedLoad):
                 token = self._reserve(request)
             # No reactor pause between offer and consumption. The trial owns
             # the bus throughout, but button clicks need the G-code mutex.
-            self.host._slot3_trial.run(self.operation, token)
+            try:
+                self.host._slot3_trial.run(self.operation, token)
+            except BaseException:
+                self.host.panel.counts["incomplete"] += 1
+                raise
+            self.host.panel.counts["loads" if self.loading else "unloads"] += 1
         except (CfsError, OSError, ImportError, self.host.gcode.error, KeyError, AttributeError,
                 TypeError, ValueError, IndexError) as error:
             reason = str(error) if isinstance(error, CfsError) else "Check slot 3 supervision and printer state"
@@ -213,14 +218,16 @@ class FluiddOperation(AttendedLoad):
         if state != "running":
             outcome = self.host.selection.path
             action = {Path.UNKNOWN: "Path unknown", Path.EMPTY: "Unloaded", Path.LOADED: "Loaded"}[outcome]
-            return {"action": action + " - locked", "cfs_fluidd": {"operation": self.operation, "phase": state}}
+            return {"action": "Idle" if state == "complete" else "Unknown",
+                    "cfs_fluidd": {"operation": self.operation, "phase": state, "message": action + " - locked"}}
         stage = self.cycle["stage"]
         action = {"button": "Click " + self.verb.title(), "confirm": "Confirm " + self.verb.title(),
                   "checking": "Checking path"}.get(self.phase)
         if not action:
             action = {"OUTPUT": "Witness purge", "FINISH": "Witness stop"}.get(stage, stage)
-        return {"action": "Slot 3 - " + action,
-                "cfs_fluidd": {"operation": self.operation, "phase": self.phase}}
+        message = "Slot 3 - " + action
+        return {"action": "Idle" if self.phase == "button" else message,
+                "cfs_fluidd": {"operation": self.operation, "phase": self.phase, "message": message}}
 
     def _waiting(self):
         self._active()
@@ -239,6 +246,14 @@ class FluiddOperation(AttendedLoad):
             self.challenge = None
             self.host.gcode.respond_info("action:prompt_end")
 
+    def check_button_wait(self):
+        try:
+            self._waiting()
+        except CfsError:
+            self.phase = "cancelled"
+            self._end_prompt()
+            raise
+
     def button(self, gcmd):
         if self.phase not in ("button", "confirm"):
             raise CfsError("No slot 3 button is available")
@@ -247,21 +262,17 @@ class FluiddOperation(AttendedLoad):
             self.phase = "cancelled"
             self._end_prompt()
             return
-        try:
-            self._waiting()
-        except CfsError:
-            self.phase = "cancelled"
-            self._end_prompt()
-            raise
+        self.check_button_wait()
         if self.phase == "button" and line == "MMU_" + self.verb and not gcmd.get_command_parameters():
+            self.host.panel.close()
             self.phase = "confirm"
             self.expires = min(self.expires, self.clock.now() + CONFIRM_SECONDS)
             self.challenge = token_hex(16)
             self.start_line = f"{CONFIRM} ACTION={self.verb} ID={self.challenge}"
             self.cancel_line = f"{CONFIRM} ACTION=CANCEL ID={self.challenge}"
             detail = "Feed, grip and purge" if self.loading else "Cut, release and rewind"
-            for part in (f"begin {self.verb.title()} slot 3 only?",
-                         f"text {detail} at 260 C. Stay at both stops. Keep hands clear.",
+            self.host.panel.begin(f"{self.verb.title()} slot 3 only?")
+            for part in (f"text {detail} at 260 C. Stay at both stops. Keep hands clear.",
                          f"footer_button Cancel|{self.cancel_line}|secondary",
                          f"footer_button {self.verb.title()} slot 3|{self.start_line}|warning", "show"):
                 self.host.gcode.respond_info("action:prompt_" + part)
@@ -281,7 +292,8 @@ class FluiddOperation(AttendedLoad):
                 self.host.commit(self.initial)
                 self.expires = self.clock.now() + BUTTON_SECONDS
                 self.phase = "button"
-                self.host.gcode.respond_info(f"Slot 3 ready. Click {self.verb.title()} in Fluidd within 90 seconds.")
+                self.host.gcode.respond_info(
+                    f"Slot 3 ready. Use {self.verb.title()} in Fluidd or KlipperScreen within 90 seconds.")
             while self.phase in ("button", "confirm"):
                 self._waiting()
                 self.clock.wait_until(min(self.expires, self.clock.now() + .1))

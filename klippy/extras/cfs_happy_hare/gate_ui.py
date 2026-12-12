@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""The non-moving subset of Fluidd's Happy Hare gate controls."""
+"""Shared non-moving Happy Hare controls for Fluidd and KlipperScreen."""
 
 from pathlib import Path
+import re
 
 from ..mmu.mmu_constants import GATE_AVAILABLE, GATE_EMPTY, GATE_UNKNOWN, TOOL_GATE_UNKNOWN
-from .gate_profiles import load_profiles, parse_map, save_profiles
+from ..mmu.mmu_utils import MmuColorUtils
+from .fluidd_panel import show
+from .gate_profiles import load_mapping, load_profiles, parse_map, save_mapping, save_profiles, screen_profile
 from .gate_snapshot import read_gates
 from .protocol import CfsError
+from .unit import Path as FilamentPath
 
 
 COMMANDS = {
@@ -14,7 +18,14 @@ COMMANDS = {
     "MMU_CHECK_GATES": "Refresh all four CFS gates without moving",
     "MMU_SELECT": "Select a CFS gate in the MMU panel without moving filament",
     "MMU_GATE_MAP": "Edit CFS gate profiles without changing sensor status or heater targets",
+    "MMU_SLICER_TOOL_MAP": "Begin a manual Fluidd tool map update",
+    "MMU_TTG_MAP": "Save or reset the manual CFS tool map",
+    "MMU_ENDLESS_SPOOL": "Save gate groups with the Fluidd map, without automatic substitution",
+    "MMU_STATS": "Report CFS panel and button counts since startup",
+    "MMU_PAUSE": "Lock the CFS path without parking or automatic recovery",
+    "CFS_PANEL": "Show the CFS controls in Fluidd or Happy Hare KlipperScreen",
 }
+MAP_COMMANDS = ("MMU_SLICER_TOOL_MAP", "MMU_TTG_MAP", "MMU_ENDLESS_SPOOL")
 SNAPSHOT_SECONDS = 120.
 FIELDS = {"name": "gate_filament_name", "material": "gate_material", "color": "gate_color",
           "temp": "gate_temperature", "spool_id": "gate_spool_id", "speed_override": "gate_speed_override"}
@@ -25,16 +36,112 @@ class GatePanel:
 
     def __init__(self, host):
         self.host = host
+        self.visible = False
+        self.opening = self.other_dialog = False
         self.clear()
         self.defaults = {attr: list(getattr(host.gate_maps, attr)) for attr in FIELDS.values()}
         config_file = host.printer.get_start_args().get("config_file")
         self.path = Path(config_file).absolute().with_name("cfs-gate-profiles.json") if config_file else None
         self.rows = load_profiles(self.path) if self.path else {}
         self._publish_profiles()
+        self.map_path = self.path.with_name("cfs-tool-map.json") if self.path else None
+        self._publish_mapping(*(load_mapping(self.map_path) if self.map_path else (None, None)))
+        self.counts = dict(checks=0, read_errors=0, map_saves=0, loads=0, unloads=0, incomplete=0)
+        self.counts_reset = False
+        host.printer.register_event_handler("gcode:command_error", self._discard_edit)
+
+    def begin(self, title):
+        if self.other_dialog:
+            raise CfsError("Close the other printer dialog before opening CFS controls")
+        self.opening = True
+        try:
+            self.host.gcode.respond_info("action:prompt_begin " + title)
+        finally:
+            self.opening = False
+
+    def close(self):
+        if self.visible:
+            self.visible = False
+            self.host.gcode.respond_info("action:prompt_end")
+
+    def expire_dialog(self):
+        # Only close the same, non-moving snapshot. A later confirmation
+        # prompt may be using the shared dialog by the time this callback runs.
+        dialog = self.visible
+        now = self.host.reactor.monotonic()
+        expiry = self.status(now)["cfs_gates"].get("expires_at", now + 30.)
+
+        def expire(eventtime):
+            if self.visible is dialog:
+                self.close()
+
+        self.host.reactor.register_callback(expire, min(expiry, now + 30.))
 
     def clear(self):
+        self.close()
         self.target = TOOL_GATE_UNKNOWN
         self.snapshot = None
+        self.pending = None
+
+    def _publish_mapping(self, mapping, groups):
+        maps = self.host.gate_maps
+        maps.ttg_map = list(mapping if mapping is not None else self.host.p.default_ttg_map)
+        maps.endless_spool_groups = list(groups if groups is not None else self.host.p.default_endless_spool_groups)
+        # Fluidd checks these flags with a strict numeric comparison to zero.
+        maps.endless_spool_enabled = 0
+        self.mapping, self.groups = mapping, groups
+
+    @staticmethod
+    def _four(value):
+        if not re.fullmatch(r"[0-3](,[0-3]){3}", value):
+            raise CfsError("Expected four comma-separated CFS gate numbers from 0 to 3")
+        return [int(n) for n in value.split(",")]
+
+    def _mapping(self, gcmd, keys, pending):
+        # Fluidd sends three lines in one synchronous script. Publish neither
+        # list until both validate. Discard incomplete edits on reactor yield.
+        if self.map_path is None or self.host.selection.path != FilamentPath.UNKNOWN:
+            raise CfsError("CFS tool mapping needs a config directory and no committed path")
+        cmd = gcmd.get_command()
+        if cmd == "MMU_ENDLESS_SPOOL" and "ENABLE" in keys:
+            if gcmd.get("ENABLE").lower() not in ("0", "false"):
+                raise CfsError("Automatic gate switching is locked. A separate tool map save may already have applied.")
+            if keys == {"ENABLE"}:
+                gcmd.respond_info("Automatic gate switching is already disabled.")
+                return
+        if cmd == "MMU_SLICER_TOOL_MAP" and keys == {"SKIP_AUTOMAP"} and gcmd.get("SKIP_AUTOMAP") in ("0", "1"):
+            self.pending = []
+            self.host.reactor.register_callback(self._discard_edit)
+            return
+        # Happy Hare KlipperScreen submits two independent requests. Each
+        # changes only its own list and never enables automatic gate changes.
+        if cmd in MAP_COMMANDS[1:] and keys - {"QUIET"} == {"RESET"} and gcmd.get("RESET") == "1":
+            gcmd.get_int("QUIET", 0, minval=0, maxval=1)
+            mapping, groups = (None, self.groups) if cmd == "MMU_TTG_MAP" else (self.mapping, None)
+        elif pending == [] and cmd == "MMU_TTG_MAP" and keys == {"MAP", "QUIET"} and gcmd.get("QUIET") == "1":
+            self.pending = self._four(gcmd.get("MAP"))
+            return
+        elif pending and cmd == "MMU_ENDLESS_SPOOL" and keys == {"GROUPS", "QUIET"} and gcmd.get("QUIET") == "1":
+            mapping, groups = pending, self._four(gcmd.get("GROUPS"))
+        elif (pending is None and cmd == "MMU_TTG_MAP" and
+              re.fullmatch(r"MMU_TTG_MAP MAP=[0-3](,[0-3]){3} QUIET=1", gcmd.get_commandline())):
+            mapping, groups = self._four(gcmd.get("MAP")), self.groups
+        elif (pending is None and cmd == "MMU_ENDLESS_SPOOL" and keys == {"GROUPS", "QUIET", "ENABLE"}
+              and gcmd.get("QUIET") == "1"):
+            mapping, groups = self.mapping, self._four(gcmd.get("GROUPS"))
+        else:
+            raise CfsError("Use the Fluidd tool map editor or MMU_TTG_MAP RESET=1. Automatic switching is locked.")
+        save_mapping(self.map_path, mapping, groups)
+        self._publish_mapping(mapping, groups)
+        self.target = TOOL_GATE_UNKNOWN
+        self.counts["map_saves"] += 1
+        if self.host.ttg_map != [0, 1, 2, 3]:
+            gcmd.respond_info("Manual map saved. Supervised slot 3 requires the 0,1,2,3 map.")
+        elif mapping is None and cmd == "MMU_TTG_MAP":
+            gcmd.respond_info("Restored configured tool assignments. Gate groups unchanged.")
+
+    def _discard_edit(self, eventtime=None):
+        self.pending = None
 
     def _publish_profiles(self):
         # The native gate map owns the published arrays. Replace the lists so
@@ -66,18 +173,53 @@ class GatePanel:
             raise CfsError("Wait for the printer to be idle before using the CFS gate panel")
 
     def command(self, gcmd):
+        pending, self.pending = self.pending, None
         try:
             command = gcmd.get_command()
-            self._require_idle(check=command in ("MMU_CHECK_GATE", "MMU_CHECK_GATES"))
             keys = set(gcmd.get_command_parameters())
-            if command == "MMU_GATE_MAP":
+            if command == "MMU_PAUSE":
+                if keys and (keys != {"FORCE_IN_PRINT"} or gcmd.get("FORCE_IN_PRINT") != "1"):
+                    raise CfsError("Use MMU_PAUSE without arguments")
+                return self.host.pause(gcmd)
+            if command == "MMU_STATS":
+                if keys == {"RESET"} and gcmd.get("RESET") == "1":
+                    self._require_idle(check=True)
+                    self.close()
+                    self.counts = dict.fromkeys(self.counts, 0)
+                    self.counts_reset = True
+                elif keys and (keys != {"SHOWCOUNTS"} or gcmd.get("SHOWCOUNTS") != "1"):
+                    raise CfsError("Use MMU_STATS SHOWCOUNTS=1")
+                gcmd.respond_info(self._stats())
+                return
+            if command == "CFS_PANEL":
+                if keys - {"VIEW"}:
+                    raise CfsError("Use CFS_PANEL without arguments")
+                return show(self, gcmd, gcmd.get("VIEW", "HOME"))
+            self._require_idle(check=command in ("MMU_CHECK_GATE", "MMU_CHECK_GATES", "MMU_RECOVER"))
+            self.close()
+            if command in MAP_COMMANDS:
+                self._mapping(gcmd, keys, pending)
+            elif command == "MMU_RECOVER":
+                self._recover(gcmd, keys)
+            elif command == "MMU_GATE_MAP":
                 self._edit(gcmd, keys)
             elif command == "MMU_SELECT":
-                if keys != {"GATE"}:
+                quiet = gcmd.get_int("QUIET", 0, minval=0, maxval=1)
+                if keys - {"QUIET"} == {"GATE"}:
+                    self.target = gcmd.get_int("GATE", minval=0, maxval=3)
+                elif keys == {"TOOL", "QUIET"} and quiet:
+                    self.target = self.host.ttg_map[gcmd.get_int("TOOL", minval=0, maxval=3)]
+                else:
                     raise CfsError("Use MMU_SELECT GATE=0..3 for a non-moving selection")
-                self.target = gcmd.get_int("GATE", minval=0, maxval=3)
-                gcmd.respond_info(f"CFS slot {self.target+1} selected in the panel. Filament path unchanged.")
-            elif command in ("MMU_CHECK_GATE", "MMU_CHECK_GATES") and not keys:
+                if not quiet:
+                    gcmd.respond_info(f"CFS slot {self.target+1} selected in the panel. Filament path unchanged.")
+            elif command == "MMU_CHECK_GATE" or (command == "MMU_CHECK_GATES" and not keys):
+                if keys:
+                    gcmd.get_int("QUIET", 0, minval=0, maxval=1)
+                    if keys - {"QUIET"} == {"GATE"}:
+                        gcmd.get_int("GATE", minval=0, maxval=3)
+                    elif keys - {"QUIET"} != {"ALL"} or gcmd.get("ALL") != "1":
+                        raise CfsError("Choose one gate or check all gates")
                 self._check(gcmd)
             else:
                 raise CfsError("Use MMU_CHECK_GATE or MMU_CHECK_GATES without arguments")
@@ -90,6 +232,14 @@ class GatePanel:
         quiet = gcmd.get_int("QUIET", 0, minval=0, maxval=1)
         if keys - {"QUIET"} == {"MAP"}:
             updated = {**self.rows, **parse_map(gcmd.get("MAP"))}
+        elif keys == {"GATE", "COLOR", "MATERIAL", "AVAILABLE", "SPOOLID", "QUIET"} and quiet:
+            gate = gcmd.get_int("GATE", minval=0, maxval=3)
+            gcmd.get_int("AVAILABLE", minval=-1, maxval=2)
+            base = {field: getattr(self.host.gate_maps, attr)[gate] for field, attr in FIELDS.items()}
+            color = gcmd.get("COLOR").lower()
+            updated = {**self.rows, gate: screen_profile(
+                base, MmuColorUtils.W3C_COLORS.get(color, color).lstrip("#"),
+                gcmd.get("MATERIAL"), gcmd.get_int("SPOOLID"))}
         elif keys - {"QUIET"} == {"RESET"} and gcmd.get_int("RESET") == 1:
             updated = {}
         else:
@@ -100,7 +250,45 @@ class GatePanel:
         if not quiet:
             gcmd.respond_info("CFS gate profiles saved. Sensor readings and heater targets unchanged.")
 
+    def _stats(self):
+        since = "reset" if self.counts_reset else "Klippy startup"
+        return f"CFS panel since {since}. " + ", ".join(f"{k}={v}" for k, v in self.counts.items())
+
+    def _route(self):
+        host = self.host
+        parts = ["Path " + host.selection.path.name.lower()]
+        for key, title, labels in (
+            ("toolhead_runout_pin", "Arrival", ("clear", "present")),
+            ("cutter_pin", "Cutter", ("released", "triggered")),
+            ("bypass_runout_pin", "Bypass", ("clear", "present")),
+        ):
+            if key in host.cfs_inputs:
+                level = host.cfs_inputs[key].level
+                parts.append(title + " " + ("unknown" if level is None else labels[level]))
+        return ". ".join(parts) + "."
+
+    def _recover(self, gcmd, keys):
+        # Fluidd also offers a manual loaded/unloaded override. A declaration
+        # can only be compared with an independently verified button result.
+        if keys:
+            if keys not in ({"TOOL", "GATE"}, {"TOOL", "GATE", "LOADED"}):
+                raise CfsError("CFS motion locked. Use Recover for a read-only check.")
+            tool = gcmd.get_int("TOOL", minval=0, maxval=3)
+            gate = gcmd.get_int("GATE", minval=0, maxval=3)
+            if self.host.ttg_map[tool] != gate:
+                raise CfsError("The tool does not map to that gate")
+            if "LOADED" in keys:
+                path = (FilamentPath.EMPTY, FilamentPath.LOADED)[gcmd.get_int("LOADED", minval=0, maxval=1)]
+                s = self.host.selection
+                if not self.host._fluidd or (s.tool, s.gate, s.path) != (tool, gate, path):
+                    raise CfsError("CFS motion locked. Recover cannot override an unverified path.")
+        self._check(gcmd)
+        gcmd.respond_info(self._route() + " Read-only recovery check. No path, pause or permit was set.")
+        if keys and self.snapshot["hub_gate"] not in (-1, gate):
+            raise CfsError("The shared hub is occupied by another slot")
+
     def _check(self, gcmd):
+        self.close()
         self.snapshot = None
         try:
             reading = read_gates(self.host.hardware)
@@ -108,8 +296,10 @@ class GatePanel:
             if self.host._fluidd:
                 self.host._fluidd.check_snapshot(reading)
         except CfsError:
+            self.counts["read_errors"] += 1
             self.clear()
             raise
+        self.counts["checks"] += 1
         now = self.host.reactor.monotonic()
         inlet, hub = reading["inlet_mask"], reading["hub_mask"]
         # Occupied means a strand is detected at an inlet or in the hub.
@@ -144,4 +334,22 @@ class GatePanel:
             current = dict(current, inlet_present=current["inlet_present"].copy())
         else:
             gates = [GATE_UNKNOWN] * 4
-        return {"gate_status": gates, "cfs_gates": current or {}, "cfs_selected_gate": self.target}
+        gate = self.host.selection.gate
+        if gate is None:
+            gate = self.target
+        sensors = dict(mmu_pre_gate=None, mmu_gate=None, filament_compression=None, filament_tension=None)
+        if "toolhead_runout_pin" in self.host.cfs_inputs:
+            sensors["toolhead"] = self.host.cfs_inputs["toolhead_runout_pin"].level
+        feedback = None
+        if current:
+            if gate in range(4):
+                sensors["mmu_pre_gate"] = current["inlet_present"][gate]
+            sensors.update(mmu_gate=bool(current["hub_mask"]), filament_compression=current["buffer"] == 1,
+                           filament_tension=current["buffer"] == 2)
+            feedback = ("neutral", "compressed", "tension")[current["buffer"]]
+        # v4 KlipperScreen and Fluidd use different names for the same switches.
+        sensors.update(mmu_entry=sensors["mmu_pre_gate"], mmu_shared_exit=sensors["mmu_gate"],
+                       mmu_exit=bool(current["hub_mask"] & (1 << gate)) if current and gate in range(4) else None)
+        return {"gate_status": gates, "cfs_gates": current or {}, "cfs_selected_gate": self.target,
+                "sensors": sensors, "sync_feedback_state": feedback, "spoolman_support": "off",
+                "clog_detection_enabled": 0, "cfs_counts": self.counts.copy()}

@@ -200,6 +200,8 @@ class FluiddGateTests(unittest.TestCase):
 
     def start(self):
         self.p = FixturePrinter(pinned=True, unit_options="hardware_backend: klippy\nsafe_z: 40\n")
+        self.callbacks = []
+        self.p.clock.register_callback = lambda cb, when=None: self.callbacks.append((cb, when))
         self.p.ready()
         self.assertEqual(self.p.endpoint.opened, 0)
         self.assertEqual(self.status()["gate_status"], [-1]*4)
@@ -327,7 +329,7 @@ class FluiddGateTests(unittest.TestCase):
         self.assertEqual(self.status()["gate_temperature"], [210, 211, 212, 213])
         self.assertEqual(self.status()["gate_status"], [1, 0, 1, 1])
         saved = self.profiles.read_bytes()
-        for bad in ("MMU_SELECT GATE=4", "MMU_SELECT TOOL=2", "MMU_CHECK_GATE GATE=2",
+        for bad in ("MMU_SELECT GATE=4", "MMU_SELECT TOOL=2", "MMU_CHECK_GATE GATE=4",
                     "MMU_CHECK_GATES LOAD=1", 'MMU_GATE_MAP MAP="invalid"',
                     'MMU_GATE_MAP MAP="{0: {\'name\': \'bad\'}, 4: {\'temp\': 210}}"'):
             with self.subTest(command=bad), self.assertRaises(gcode.CommandError):
@@ -344,10 +346,190 @@ class FluiddGateTests(unittest.TestCase):
         self.start()
         self.assertEqual({key: self.status()[key] for key in fields}, original)
 
+    def test_fluidd_tool_editor_save_reject_reset_and_restart(self):
+        dispatch = self.p.gcode.run_script
+        save = ('MMU_SLICER_TOOL_MAP SKIP_AUTOMAP=0\nMMU_TTG_MAP MAP="0,2,2,1" QUIET=1\n'
+                'MMU_ENDLESS_SPOOL GROUPS="1,1,0,0" QUIET=1')
+        path = self.profiles.with_name("cfs-tool-map.json")
+        dispatch("MMU_SELECT GATE=2")
+        old = self.status()
+        dispatch(save)
+        status = self.status()
+        self.assertEqual(old["ttg_map"], [2, 0, 3, 1])
+        self.assertEqual(status["ttg_map"], [0, 2, 2, 1])
+        self.assertEqual(status["endless_spool_groups"], [1, 1, 0, 0])
+        self.assertFalse(status["endless_spool_enabled"] or status["endless_spool"])
+        for key in ("endless_spool_enabled", "clog_detection_enabled"):
+            self.assertIs(type(status[key]), int)
+            self.assertEqual(status[key], 0)
+        self.assertEqual((status["gate"], status["tool"], status["filament"]), (-1, -1, "Unknown"))
+        saved = path.read_bytes()
+        other = save.replace("0,2,2,1", "0,1,2,3").replace("AUTOMAP=0", "AUTOMAP=1")
+        for line in (other.replace("1,1,0,0", "1,4,0,0"), other + " ENABLE=1", other.replace("0,1,2,3", "-1,0"),
+                     other.splitlines()[2], "MMU_ENDLESS_SPOOL ENABLE=1", "MMU_TTG_MAP TOOL=0 GATE=2",
+                     "MMU_TTG_MAP RESET=1 EXTRA=1", "SDCARD_PRINT_FILE FILENAME=test.gcode"):
+            with self.subTest(line=line), self.assertRaises(gcode.CommandError):
+                dispatch(line)
+            self.assertEqual(path.read_bytes(), saved)
+            self.assertEqual(self.status()["ttg_map"], [0, 2, 2, 1])
+        dispatch(other.rsplit("\n", 1)[0])
+        self.callbacks.pop()[0](self.p.clock.now())
+        with self.assertRaises(gcode.CommandError):
+            dispatch(other.splitlines()[2])
+        self.assertEqual(path.read_bytes(), saved)
+        self.assertEqual(self.p.endpoint.opened, 0)
+        self.start()
+        self.assertEqual(self.status()["ttg_map"], [0, 2, 2, 1])
+        self.assertEqual(self.status()["endless_spool_groups"], [1, 1, 0, 0])
+        self.p.run(other)
+        self.assertEqual(self.status()["ttg_map"], [0, 1, 2, 3])
+        self.p.run("MMU_TTG_MAP RESET=1")
+        self.assertEqual(self.status()["ttg_map"], old["ttg_map"])
+        self.assertEqual(self.status()["endless_spool_groups"], [1, 1, 0, 0])
+        self.assertEqual(self.p.endpoint.opened, 0)
+
+    def test_fluidd_klipperscreen_split_edits_and_native_status(self):
+        send = self.p.gcode.run_script
+        unit = self.p.machine.get_status(0)["unit_0"]
+        self.assertEqual(unit["selector_type"], "VirtualSelector")
+        self.assertFalse(unit["can_crossload"])
+        for field in ("last_tool", "next_tool", "filament_position", "filament_direction", "sensors",
+                      "sync_feedback_state", "spoolman_support"):
+            self.assertIn(field, self.status())
+        self.assertEqual((self.status()["unit"], self.status()["action"]), (0, "Idle"))
+        self.assertFalse(self.status()["is_homed"])
+        send("MMU_TTG_MAP MAP=0,2,2,3 QUIET=1")
+        send("MMU_ENDLESS_SPOOL GROUPS=0,0,2,2 QUIET=1 ENABLE=False")
+        send("MMU_ENDLESS_SPOOL GROUPS=0,0,2,2 QUIET=1 ENABLE=0")
+        self.assertEqual(self.status()["ttg_map"], [0, 2, 2, 3])
+        self.assertEqual(self.status()["endless_spool_groups"], [0, 0, 2, 2])
+        send("MMU_SELECT TOOL=1 QUIET=1")
+        self.assertEqual((self.status()["gate"], self.status()["tool"]), (2, -1))
+        send("MMU_SELECT GATE=1 QUIET=1")
+        self.assertEqual(self.status()["gate"], 1)
+        send(self.edit)
+        edit = "MMU_GATE_MAP GATE=2 COLOR=orange MATERIAL=PETG AVAILABLE=1 SPOOLID=28 QUIET=1"
+        send(edit)
+        self.assertEqual(self.status()["gate_spool_id"][2], 28)
+        self.assertEqual(self.status()["gate_color"][2], "ffa500")
+        self.assertEqual(self.status()["gate_temperature"][2], 260)
+        self.assertEqual(self.status()["gate_filament_name"][2], "Orange Fillamentum PETG")
+        self.assertEqual(self.status()["gate_status"], [-1]*4)
+        send("MMU_GATE_MAP GATE=1 COLOR= MATERIAL= AVAILABLE=-1 SPOOLID=-1 QUIET=1")
+        for line in (edit.replace("orange", "madeup"), edit + " TEMP=330", edit.replace("AVAILABLE=1", "AVAILABLE=4"),
+                     "MMU_ENDLESS_SPOOL GROUPS=1,1,1,1 QUIET=1 ENABLE=1", "MMU_SELECT_BYPASS",
+                     "MMU_SELECT BYPASS=1 QUIET=1", "MMU_EJECT FORCE=1 GATE=2", "MMU_CHANGE_TOOL TOOL=2 QUIET=1"):
+            with self.subTest(line=line), self.assertRaises(gcode.CommandError):
+                send(line)
+        self.assertEqual(self.p.endpoint.opened, 0)
+        self.start()
+        self.assertEqual(self.status()["ttg_map"], [0, 2, 2, 3])
+        self.assertEqual(self.status()["gate_spool_id"][2], 28)
+        self.assertFalse(self.status()["endless_spool_enabled"])
+        self.p.run("MMU_TTG_MAP RESET=1 QUIET=1")
+        self.p.run("MMU_ENDLESS_SPOOL RESET=1 QUIET=1")
+        self.assertEqual(self.status()["ttg_map"], [2, 0, 3, 1])
+        self.assertEqual(self.status()["endless_spool_groups"], list(range(4)))
+
+    def test_fluidd_and_touchscreen_recovery_is_read_only(self):
+        for bad in ("MMU_RECOVER TOOL=0 GATE=1", "MMU_RECOVER TOOL=0 GATE=2 LOADED=1",
+                    "MMU_RECOVER TOOL=0 GATE=2 LOADED=0", "MMU_RECOVER GATE=2", "MMU_RESET"):
+            with self.assertRaises(gcode.CommandError):
+                self.p.run(bad)
+        self.assertEqual(self.p.endpoint.opened, 0)
+        self.p.run("MMU_SELECT GATE=2")
+        for command in ("MMU_CHECK_GATE GATE=2 QUIET=1", "MMU_CHECK_GATE ALL=1 QUIET=1",
+                        "MMU_CHECK_GATE GATE=2", "MMU_RECOVER", "MMU_RECOVER TOOL=0 GATE=2"):
+            port = self.port()
+            self.p.run(command)
+            status = self.status()
+            self.assertEqual((status["filament"], status["cfs_confirmed_gate"]), ("Unknown", -1))
+            self.assertEqual(status["sync_feedback_state"], "compressed")
+            for name in ("mmu_entry", "mmu_pre_gate", "filament_tension"):
+                self.assertIs(status["sensors"][name], False)
+            for name in ("mmu_exit", "mmu_shared_exit", "mmu_gate", "filament_compression"):
+                self.assertIs(status["sensors"][name], True)
+            self.assertEqual((port.closed, port.writes), (1, list(GATE_REQUESTS)))
+        self.assertIn("Read-only recovery", self.p.output[-1])
+        self.p.clock.time += 121.
+        self.assertTrue(all(v is None for v in self.status()["sensors"].values()))
+        self.assertIsNone(self.status()["sync_feedback_state"])
+        self.p.run("MMU_STATS SHOWCOUNTS=1")
+        self.assertIn("checks=5", self.p.output[-1])
+        self.p.run("MMU_STATS RESET=1")
+        self.assertEqual(self.status()["cfs_counts"]["checks"], 0)
+        self.p.run("MMU_PAUSE FORCE_IN_PRINT=1")
+        self.assertEqual(self.status()["print_state"], "pause_locked")
+        for cmd in ("MMU_UNLOCK", "MMU_RECOVER", "CFS_PANEL", "RESUME", "MMU_STATS RESET=1"):
+            with self.assertRaises(gcode.CommandError):
+                self.p.run(cmd)
+        self.p.run("MMU_STATS")
+        self.assertTrue(self.status()["motion_locked"])
+
+    def test_fluidd_and_touchscreen_control_panel(self):
+        def click(label):
+            item = next(line for line in reversed(self.p.output) if "prompt_" in line and label in line)
+            self.p.gcode.run_script(item.split("|")[1])
+        port = self.port()
+        macro = (EXAMPLE.parent / "cfs-fluidd.cfg").read_text().split("gcode:\n")[1].strip()
+        menu = RawConfigParser()
+        menu.read(EXAMPLE.parent / "cfs-klipperscreen.conf")
+        self.assertEqual(json.loads(menu.get("menu __main cfs_controls", "params")), {"script": macro})
+        self.assertEqual(macro, "CFS_PANEL")
+        self.p.gcode.run_script(macro)
+        click("Slot 3 ?|")
+        self.assertEqual(self.status()["gate"], 2)
+        click("Tool map|")
+        self.assertTrue(any("T0 to slot 3" in x for x in self.p.output))
+        click("Stats|")
+        self.assertEqual(port.opened, 0)
+        click("Read gates|")
+        self.callbacks[0][0](self.p.clock.now() + 30.)
+        self.assertTrue(any("Hub: 3" in x for x in self.p.output))
+        self.assertTrue(self.p.mmu.panel.visible)
+        click("Close|")
+        self.assertFalse(self.p.mmu.panel.visible)
+        self.assertEqual(self.p.output[-1], "// action:prompt_end")
+        self.assertEqual((port.opened, port.closed, port.writes), (1, 1, list(GATE_REQUESTS)))
+        self.assertTrue(self.status()["motion_locked"])
+        self.assertFalse(any("|MMU_LOAD|" in x or "|MMU_UNLOAD|" in x for x in self.p.output))
+        for line in ("CFS_PANEL VIEW=LOAD", "CFS_PANEL VIEW=SLOT5", "CFS_PANEL VIEW=CHECK EXTRA=1"):
+            with self.assertRaises(gcode.CommandError):
+                self.p.run(line)
+
+    def test_fluidd_snapshot_expiry_and_replacement(self):
+        self.port()
+        self.p.run("CFS_PANEL VIEW=CHECK")
+        self.assertTrue(self.p.mmu.panel.visible)
+        self.p.clock.time += 115.
+        self.p.run("CFS_PANEL")
+        expire, when = self.callbacks[-1]
+        self.assertEqual(when, self.status()["cfs_gates"]["expires_at"])
+        self.p.clock.time = when
+        expire(when)
+        self.assertEqual(self.p.output[-1], "// action:prompt_end")
+        self.assertFalse(self.p.mmu.panel.visible)
+        self.port()
+        self.p.run("CFS_PANEL VIEW=CHECK")
+        self.p.mmu.cfs.opener = self.p.endpoint.open
+        self.p.run("CFS_READ MODE=PINNED")
+        self.assertFalse(self.p.mmu.panel.visible)
+        self.assertEqual(self.status()["cfs_gates"], {})
+        self.p.run("CFS_PANEL")
+        self.p.gcode.respond_info("action:prompt_begin Another dialog")
+        expire, when = self.callbacks[-1]
+        expire(when)
+        self.assertTrue(self.p.output[-1].endswith("Another dialog"))
+        with self.assertRaises(gcode.CommandError):
+            self.p.run("CFS_PANEL")
+        self.p.gcode.respond_info("action:prompt_end")
+        self.p.run("CFS_PANEL")
+
     def test_fluidd_commands_respect_bus_ownership_and_motion_lock(self):
         port = self.port()
         trial = self.p.mmu._slot3_trial
-        commands = ("MMU_CHECK_GATE", "MMU_CHECK_GATES", "MMU_SELECT GATE=2", self.edit)
+        commands = ("MMU_CHECK_GATE", "MMU_CHECK_GATES", "MMU_SELECT GATE=2", self.edit, "MMU_RECOVER",
+                    "MMU_TTG_MAP RESET=1", "CFS_PANEL", "MMU_STATS RESET=1")
         guarded = (LOAD, UNLOAD, "T2", "MMU_CHANGE_TOOL TOOL=2", "MMU_TTG_MAP TOOL=2 GATE=1",
                    "MMU_PRELOAD", "MMU_SYNC_GEAR_MOTOR", "MMU_RECOVER LOADED=1")
         for line in (*guarded, "CFS_SUPERVISED_TRIAL OP=ARRIVAL PERMIT=none"):
@@ -1085,7 +1267,7 @@ class PinnedLifecycleTests(unittest.TestCase):
             "no_cutoff", "bad_history", "wrong_gate", "wrong_profile", "stale_wheel", "already_cut",
             "button_timeout", "prompt_timeout", "cancel_prompt", "dismiss", "lost_operator", "pause_prompt",
             "pc14_bounce", "position_change", "restart_prompt", "sd_prompt", "busy_prompt", "hub_change",
-            "cancel_hot", "invalid_click"))
+            "cancel_hot", "invalid_click", "replaced_prompt"))
 
     def test_fluidd_independent_motion_and_observation_failures(self):
         self._roundtrip_cases(paired=True, buttons=True, faults=(
@@ -1584,7 +1766,8 @@ class PinnedLifecycleTests(unittest.TestCase):
                 phase = status()["cfs_fluidd"]["phase"]
                 if phase == "button" and fault != "button_timeout":
                     self.assertEqual(subscribed, set(status()))
-                    self.assertIn("Click " + verb.title(), status()["action"])
+                    self.assertEqual(status()["action"], "Idle")
+                    self.assertIn("Click " + verb.title(), status()["cfs_fluidd"]["message"])
                     self.assertFalse(p.gcode.get_mutex().test())
                     self.assertEqual(status()["filament_pos"], 0 if loading else 10)
                     self.assertEqual(status()["gate"], 2)
@@ -1596,8 +1779,15 @@ class PinnedLifecycleTests(unittest.TestCase):
                             "MMU_LOAD SKIP_PURGE=1", "T2", "MMU_CHANGE_TOOL GATE=2", "MMU_SELECT GATE=1",
                             "MMU_CHECK_GATES", "CFS_READ MODE=PINNED", "CFS_REWIND_CHECK",
                             "CFS_SUPERVISED_TRIAL OP=" + op + " PERMIT=0")
+                    if fault == "none":
+                        p.gcode.run_script("CFS_PANEL")
+                        button, = [line.split("|")[1] for line in p.output
+                                   if f"action:prompt_button {verb.title()} slot 3|" in line]
+                        self.assertEqual(button, bare)
+                        bare = button
                     p.gcode.run_script(bare)
                     self.assertEqual(status()["cfs_fluidd"]["phase"], "confirm")
+                    blocked("CFS_PANEL", "CFS_PANEL VIEW=CLOSE", "MMU_RECOVER")
                     self.assertEqual((xy, heat, extrusion), before)
                     buttons = [line.split("|")[1] for line in p.output if "action:prompt_footer_button " in line]
                     cancel, accept = buttons[-2:]
@@ -1610,6 +1800,10 @@ class PinnedLifecycleTests(unittest.TestCase):
                     elif fault == "dismiss":
                         p.gcode.respond_info("action:prompt_end")
                         blocked(accept)
+                    elif fault == "replaced_prompt":
+                        p.gcode.respond_info("action:prompt_begin Other")
+                        blocked(accept)
+                        self.assertTrue(p.mmu.panel.other_dialog)
                     elif fault in ("cancel_hot", "invalid_click"):
                         hot["target"] = 10.
                         if fault == "cancel_hot":
@@ -1732,6 +1926,10 @@ class PinnedLifecycleTests(unittest.TestCase):
             source = status()
             self.assertEqual(source["filament_pos"], 0)
             self.assertFalse(source["cfs_sensor_levels"]["toolhead_runout_pin"])
+            if fault == "none":
+                p.gcode.run_script("MMU_RECOVER TOOL=2 GATE=2 LOADED=0")
+                self.assertEqual(status()["filament"], "Unloaded")
+                blocked("MMU_RECOVER TOOL=2 GATE=2 LOADED=1", "MMU_TTG_MAP RESET=1")
             if fault == "clear_bounce":
                 pc14(p.clock.now(), True)
                 pc14(p.clock.now(), False)
@@ -1759,6 +1957,8 @@ class PinnedLifecycleTests(unittest.TestCase):
             self.assertEqual(position[:3], [188., 285., 40.])
             self.assertEqual(sum(extrusion) - prior_e, 150.)
             self.assertEqual(status()["filament_pos"], 10)
+            self.assertEqual(status()["cfs_counts"]["loads"], 1)
+            self.assertEqual(status()["cfs_counts"]["unloads"], int(fault != "fresh_load"))
             self.assertEqual(reports[-1], "OUTPUT")
             record = json.dumps(dict(recorded=time.time(), mmu=status()))
             self.assertAlmostEqual(prior_path("FLUIDD_UNLOAD", record, p.mmu.hardware.layout),
@@ -1766,6 +1966,10 @@ class PinnedLifecycleTests(unittest.TestCase):
             p.gcode.run_script("MMU_CHECK_GATES")
             self.assertEqual(status()["gate_status"], [1] * 4)
             self.assertEqual(status()["filament_pos"], 10)
+            p.gcode.run_script("MMU_RECOVER TOOL=2 GATE=2 LOADED=1")
+            self.assertEqual(status()["filament"], "Loaded")
+            blocked("MMU_RECOVER TOOL=2 GATE=2 LOADED=0", "MMU_SELECT GATE=1",
+                    "CFS_READ MODE=PINNED", "CFS_REWIND_CHECK")
             box.connected_mask = 0
             blocked("MMU_CHECK_GATE", "MMU_UNLOAD")
             self.assertEqual(status()["filament_pos"], -1)
@@ -2783,6 +2987,13 @@ purge_position: 3, 200
 
     @unittest.skipUnless(os.environ.get("CFS_KALICO_DICTIONARY"), "Set CFS_KALICO_DICTIONARY for full Klippy startup")
     def test_full_klippy_starts_with_dummy_mcu_and_no_cfs_device(self):
+        self._full_klippy(False)
+
+    @unittest.skipUnless(os.environ.get("CFS_KALICO_DICTIONARY"), "Set CFS_KALICO_DICTIONARY for full Klippy startup")
+    def test_full_klippy_fluidd_macro_and_persistent_map(self):
+        self._full_klippy(True)
+
+    def _full_klippy(self, panel):
         header = """[mcu]
 serial: /dev/null
 
@@ -2796,11 +3007,19 @@ max_accel: 300
         example = EXAMPLE.read_text(encoding="utf-8").replace(
             "REPLACE_WITH_CONFIRMED_LINUX_DEVICE_PATH", "/dev/nonexistent-cfs-offline-fixture"
         )
+        script = ""
+        if panel:
+            example = example.replace("identity_mode: discover", "identity_mode: pinned")
+            example += (f"\nexpected_uid_hex: {UID.hex()}\nexpected_version_serial_hex: {VERSION.hex()}\n"
+                        "hardware_backend: klippy\nsafe_z: 40\n[respond]\n")
+            example += (EXAMPLE.parent / "cfs-fluidd.cfg").read_text(encoding="utf-8")
+            script = ('MMU_SLICER_TOOL_MAP SKIP_AUTOMAP=0\nMMU_TTG_MAP MAP="0,2,2,3" QUIET=1\n'
+                      'MMU_ENDLESS_SPOOL GROUPS="0,0,1,1" QUIET=1\nCFS_CONTROLS\nCFS_PANEL VIEW=CLOSE\n')
         with TemporaryDirectory(prefix="cfs-full-klippy-") as temporary:
             root = Path(temporary)
             config, commands = root / "printer.cfg", root / "commands.gcode"
             config.write_text(header + example, encoding="utf-8")
-            commands.write_text("MMU_STATUS\nPAUSE\nMMU_STATUS\n", encoding="utf-8")
+            commands.write_text(script + "MMU_STATUS\nPAUSE\nMMU_STATUS\n", encoding="utf-8")
             result = subprocess.run([
                 sys.executable, "-m", "klippy", str(config),
                 "-d", os.environ["CFS_KALICO_DICTIONARY"],
@@ -2810,6 +3029,11 @@ max_accel: 300
             self.assertEqual(result.returncode, 0, log)
             self.assertIn("link=unread; print_state=ready", log)
             self.assertIn("link=unread; print_state=pause_locked", log)
+            if panel:
+                self.assertIn("action:prompt_begin Happy Hare CFS", log)
+                self.assertIn("action:prompt_end", log)
+                self.assertIn("tool_to_gate_map=[0, 2, 2, 3]", log)
+                self.assertEqual(json.loads((root / "cfs-tool-map.json").read_text())["groups"], [0, 0, 1, 1])
             self.assertNotIn("Shutdown", log)
 
     def test_linux_pyserial_and_real_reactor_against_pty(self):

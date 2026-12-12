@@ -9,7 +9,9 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from klippy.extras.cfs_happy_hare.gate_profiles import load_profiles, parse_map, save_profiles
+from klippy.extras.cfs_happy_hare.gate_profiles import (
+    load_mapping, load_profiles, parse_map, save_mapping, save_profiles,
+)
 from klippy.extras.cfs_happy_hare.protocol import CfsError
 
 
@@ -183,4 +185,89 @@ class ProfileStorageTests(unittest.TestCase):
         self.target.chmod(0o600)
         with patch.object(os, "getuid", return_value=self.target.stat().st_uid + 1), self.assertRaises(CfsError):
             load_profiles(self.target)
+        self.assertEqual(self.target.read_bytes(), before)
+
+
+class ToolMapStorageTests(unittest.TestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.target = self.root / "tools.json"
+
+    def test_many_to_one_replace_and_reset(self):
+        self.assertEqual(load_mapping(self.target), (None, None))
+        for mapping, groups in (([0, 1, 2, 3], [1, 1, 0, 0]), ([3, 3, 0, 2], None),
+                                (None, [3, 3, 3, 3]), (None, None), ([2, 2, 2, 2], [3, 2, 1, 0])):
+            save_mapping(self.target, mapping, groups)
+            self.assertEqual(load_mapping(self.target), (mapping, groups))
+            self.assertEqual(json.loads(self.target.read_text()),
+                             {"format": "happyhare-cfs-tool-map-v1", "mapping": mapping, "groups": groups})
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(self.target.stat().st_mode), 0o600)
+        self.assertEqual(list(self.root.iterdir()), [self.target])
+
+    def test_profile_and_tool_map_files_cannot_replace_each_other(self):
+        profiles = self.root / "profiles.json"
+        save_profiles(profiles, {2: PROFILE})
+        save_mapping(self.target, None, None)
+        before = profiles.read_bytes(), self.target.read_bytes()
+        with self.assertRaises(CfsError):
+            load_mapping(profiles)
+        with self.assertRaises(CfsError):
+            save_mapping(profiles, None, None)
+        with self.assertRaises(CfsError):
+            load_profiles(self.target)
+        with self.assertRaises(CfsError):
+            save_profiles(self.target, {})
+        self.assertEqual((profiles.read_bytes(), self.target.read_bytes()), before)
+
+    def test_save_rejects_invalid_assignments_without_touching_file(self):
+        save_mapping(self.target, [1, 2, 3, 0], [1, 1, 2, 2])
+        before = self.target.read_bytes()
+        for bad in (False, {}, "0123", (0, 1, 2, 3), [], [0, 1, 2], [0, 1, 2, 3, 0],
+                    [-1, 1, 2, 3], [0, 1, 2, 4], [0, True, 2, 3], [0, 1, 2., 3],
+                    [0, "1", 2, 3], [0, 1, [2], 3], [0, 1, 2, None]):
+            with self.subTest(mapping=bad), self.assertRaises(CfsError):
+                save_mapping(self.target, bad, None)
+            with self.subTest(groups=bad), self.assertRaises(CfsError):
+                save_mapping(self.target, [3, 2, 1, 0], bad)
+        self.assertEqual(self.target.read_bytes(), before)
+
+    def test_invalid_snapshot_blocks_load_and_reset(self):
+        save_mapping(self.target, None, None)
+        raw = self.target.read_bytes()
+        for bad in (b"", b"{}", b"\xff", b" " * 8193, raw.replace(b"v1", b"v2"),
+                    raw.replace(b'"mapping":', b'"mapping": null, "mapping":'),
+                    raw.replace(b'"groups":', b'"groups": null, "groups":'),
+                    raw.replace(b'"groups": null, ', b''),
+                    raw.replace(b'"groups": null', b'"groups": [0, 1, true, 3]'),
+                    raw.replace(b'"mapping": null', b'"mapping": [0, 1, 2, 4]'),
+                    raw.replace(b'"mapping":', b'"other": 0, "mapping":'),
+                    raw.replace(b"null", b"[0, 1, true, 3]"), raw.replace(b"null", b"[0, 1, -1, 3]"),
+                    raw.replace(b"null", b"[0, 1, 2, NaN]"), raw.replace(b"null", b"[0, 1, 2]"),
+                    raw.replace(b"null", b"[" * 2000 + b"]" * 2000)):
+            with self.subTest(prefix=bad[:80]):
+                self.target.write_bytes(bad)
+                with self.assertRaises(CfsError):
+                    load_mapping(self.target)
+                with self.assertRaises(CfsError):
+                    save_mapping(self.target, None, None)
+                self.assertEqual(self.target.read_bytes(), bad)
+
+    def test_failed_reset_and_linked_targets_preserve_assignments(self):
+        save_mapping(self.target, [3, 2, 1, 0], [2, 2, 0, 1])
+        before = self.target.read_bytes()
+        with patch.object(os, "replace", side_effect=OSError("write failed")), self.assertRaises(CfsError):
+            save_mapping(self.target, None, None)
+        self.assertEqual(list(self.root.iterdir()), [self.target])
+        alias = self.root / "alias"
+        if os.name == "posix":
+            alias.symlink_to(self.target)
+        else:
+            os.link(self.target, alias)
+        with self.assertRaises(CfsError):
+            load_mapping(alias)
+        with self.assertRaises(CfsError):
+            save_mapping(alias, None, None)
         self.assertEqual(self.target.read_bytes(), before)

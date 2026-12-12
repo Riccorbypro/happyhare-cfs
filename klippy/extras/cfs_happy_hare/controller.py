@@ -85,7 +85,7 @@ class CfsReadOnlyUnit:
 
     def get_status(self, eventtime):
         return {"name": self.name, "display_name": self.vendor, "vendor": self.vendor, "num_gates": self.num_gates,
-                "has_bypass": False,
+                "has_bypass": False, "selector_type": "VirtualSelector", "can_crossload": False,
                 "first_gate": 0, "show_bypass": False, "read_only": True, "hardware_backend": self.hardware_backend,
                 "safe_z": self.toolhead.safe_z, "safe_y": self.toolhead.safe_y,
                 "cut_position": self.toolhead.cut_position,
@@ -137,7 +137,7 @@ class CfsReadOnlyController:
         try:
             self.panel = GatePanel(self) if self.hardware is not None else None
         except CfsError as error:
-            raise config.error(f"Cannot load CFS gate profiles: {error}") from error
+            raise config.error(f"Cannot load CFS gate profiles or mapping: {error}") from error
         self.external_cfs_toolchange = ExternalToolChange(self.cfs)
         COMMAND_REGISTRY["MmuChangeToolCommand"](self)
         for tool in range(self.num_gates):
@@ -241,6 +241,8 @@ class CfsReadOnlyController:
                 and self._slot3_trial.state == "running"):
             return self.fluidd_button(gcmd)
         if self._filament_commands is None:
+            if self.panel and gcmd.get_command() == "MMU_RECOVER":
+                return self.panel.command(gcmd)
             if (self.panel and gcmd.get_command() in ("MMU_LOAD", "MMU_UNLOAD")
                     and not gcmd.get_command_parameters()):
                 raise gcmd.error("CFS motion locked. Select gate 2 and wait for a verified slot 3 session.")
@@ -248,9 +250,15 @@ class CfsReadOnlyController:
         self._filament_commands.run(gcmd)
 
     def _fluidd_output(self, message):
-        # Closing the dialog in Fluidd sends RESPOND instead of a Cancel click.
-        if self._fluidd is not None and message.strip() == "// action:prompt_end":
-            self._fluidd.dismiss()
+        # Both clients share one printer-wide dialog. Another macro can
+        # replace a prompt without sending an explicit end.
+        line = message.strip()
+        if (line == "// action:prompt_end" or
+                (line.startswith("// action:prompt_begin") and not self.panel.opening)):
+            self.panel.other_dialog = line != "// action:prompt_end"
+            self.panel.visible = False
+            if self._fluidd is not None:
+                self._fluidd.dismiss()
 
     def fluidd_button(self, gcmd):
         if self._fluidd is None or self._slot3_trial.state != "running":
@@ -393,6 +401,9 @@ class CfsReadOnlyController:
             raise gcmd.error(f"{REWIND_CHECK} takes no parameters")
         try:
             self._require_slot3_host_idle()
+            if self._fluidd is not None:
+                raise CfsError("Use MMU_CHECK_GATES to recheck a supervised button result")
+            self.panel.clear()
             arrival = self.cfs_inputs.get("toolhead_runout_pin")
             if arrival is None:
                 raise CfsError("The rewind check needs the configured toolhead arrival switch")
@@ -413,6 +424,10 @@ class CfsReadOnlyController:
         virtual_sd = self.printer.lookup_object("virtual_sdcard", None)
         if virtual_sd is not None and (virtual_sd.current_file is not None or virtual_sd.is_active()):
             raise gcmd.error("Cancel the virtual SD job before attempting a CFS read")
+        if self._fluidd is not None:
+            raise gcmd.error("Use MMU_CHECK_GATES to recheck a supervised button result")
+        if self.panel:
+            self.panel.clear()
         initial_state = self.cfs.state
         try:
             result = self.cfs.run(mode)
@@ -451,14 +466,18 @@ class CfsReadOnlyController:
             **panel,
             # Kalico fixes the keys of an all-fields subscription on first read.
             **(self._fluidd.ui_status() if self._fluidd else {
-                "action": "CFS motion locked" if locked else "Idle",
-                "cfs_fluidd": {"operation": None, "phase": "unavailable"},
+                "action": "Idle" if self.panel and self._slot3_trial.state == "unavailable" else "Unknown",
+                "cfs_fluidd": {"operation": None, "phase": "unavailable",
+                               "message": "CFS motion locked" if locked else "Idle"},
             }),
             "enabled": self.is_enabled, "num_gates": self.num_gates,
             "print_state": self.psm.print_state, "reason_for_pause": self.psm.reason_for_pause,
             "tool": TOOL_GATE_UNKNOWN if selection.tool is None else selection.tool,
             "gate": gate, "cfs_confirmed_gate": confirmed,
-            "unit": None if gate == TOOL_GATE_UNKNOWN else 0,
+            "unit": 0, "last_tool": TOOL_GATE_UNKNOWN, "next_tool": TOOL_GATE_UNKNOWN,
+            # The external unit has no HH gear coordinate. Keep its relative
+            # origin fixed and publish measured wheel samples under cfs_gates.
+            "filament_position": 0., "filament_direction": 0,
             "filament": label, "filament_pos": position,
             "sync_drive": False, "is_homed": False, "is_locked": locked, "motion_locked": locked,
             "is_paused": self.psm.is_mmu_paused(),

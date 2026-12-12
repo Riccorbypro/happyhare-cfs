@@ -8,6 +8,7 @@
 | --- | --- |
 | Identity and status reads | Verified on Johnny, the K1 Max test printer. `CFS_READ` closes the port after one diagnostic. |
 | [Fluidd MMU panel](docs/fluidd.md) | Johnny verified a live Check Gate, gate 2 selection and a saved PETG profile. These controls leave the heaters and drives off. |
+| [Fluidd and KlipperScreen Happy Hare Edition](docs/fluidd.md#shared-cfs-controls) | Offline-tested CFS controls, tool mapping, session counters, read-only recovery checks and touchscreen profile edits. Includes a Fluidd macro and a KlipperScreen menu entry. |
 | [Supervised Fluidd Load and Unload](docs/fluidd.md#supervised-slot-3-buttons) | Tested offline through Kalico. Each button needs its own local operator session and a verified starting path. Only physical slot 3 is eligible. |
 | [Supervised slot 3 rewind](docs/supervised-slot3-cycle.md#attended-slot-3-rewind) | One cold rewind completed on Johnny with an operator at the cutoff. The strand had reached the arrival switch above the gears. Separate read-only verification confirmed an empty hub and an unloaded path. |
 | [Slot 3 arrival and gear uptake](docs/supervised-slot3-load.md#happy-hare-attended-load-on-12-december-2026) | On Johnny a fresh PC14 edge triggered stage 6. After the operator confirmed the stop, two 1 mm extruder steps at a 260 °C target released compression to neutral. The CFS wheel stayed within 0.001 mm during uptake. |
@@ -49,7 +50,7 @@ After the fixture checks, remove the overlay and compare against the original cl
 python tools/install_offline.py uninstall --kalico "$KALICO_FIXTURE"
 ```
 
-Use the same installer and [read-only config template](config/cfs-read-only.cfg) for the later approved cutover. The template deliberately requires a confirmed Linux adapter path. The unit uses Happy Hare’s configured `default_ttg_map` and gate map. It starts every process with an unknown selection and holds that state throughout the diagnostic. The read-only controller leaves stock hardware initialization, saved selection restoration, print workflows, and motion callbacks disabled. Native pause suspends the virtual SD job or host and updates pause state without saving or restoring position. Recovery, resume and starting a virtual SD print are blocked until a later motion implementation.
+Use the same installer and [read-only config template](config/cfs-read-only.cfg) for the later approved cutover. The template requires a confirmed Linux adapter path. Gate labels, tool assignments and groups default to Happy Hare configuration until saved in the panel. Every process starts with an unknown physical path. The controller leaves stock hardware initialization, saved selection restoration, print workflows and motion callbacks disabled. Native pause suspends the virtual SD job or host without saving or restoring position. The pinned panel can check a path during recovery. Overriding the path, resuming or starting a virtual SD print stays blocked.
 
 ## Configure the printer in one file
 
@@ -90,10 +91,13 @@ For the pinned command tests, set these to local source directories and run the 
 ```powershell
 $env:CFS_HH_SOURCE = 'C:\path\to\Happy-Hare-c096ee2'
 $env:CFS_KALICO_SOURCE = 'C:\path\to\kalico-10fcfc3'
+$env:CFS_KLIPPERSCREEN_SOURCE = 'C:\path\to\KlipperScreen-Happy-Hare-Edition-77e076c'
 python -m unittest discover -s tests -v
 ```
 
 `CFS_HH_SOURCE` should contain `extras/mmu` from Happy Hare 4.2.0. `CFS_KALICO_SOURCE` should contain `klippy/gcode.py`, `klippy/mathutil.py`, and `klippy/queuelogger.py` from the December host revision. If either source variable is unset, the runner skips the four pinned proof-of-concept command tests.
+
+The optional touchscreen suite uses an unmodified [KlipperScreen Happy Hare Edition checkout](https://github.com/moggieuk/KlipperScreen-Happy-Hare-Edition/tree/77e076c8a2bd669199a678887a2f6ec5368b8abf). It verifies the source fingerprints before running selected handlers with fake widgets and a recording websocket. Leave `CFS_KLIPPERSCREEN_SOURCE` unset to skip those tests. See the [UI verification notes](docs/fluidd.md#offline-verification) for details.
 
 To exercise the installed integration on Linux, run from the installed disposable Kalico tree with the repo path in `BUNDLE`. Use a disposable Python environment with dependencies from Kalico’s `scripts/klippy-requirements.txt`. The tests load the patched machine and controller, use actual Kalico G-code dispatch and pause/resume code with an in-process host fixture, and exercise the real reactor and pySerial adapter against a local pseudo-terminal. For the additional complete Klippy process startup check, build only the simulator dictionary in the disposable tree. Its G-code and MCU I/O use files.
 

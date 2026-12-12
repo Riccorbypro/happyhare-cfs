@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Fluidd gate labels for the original four-slot CFS. No printer actions."""
+"""Fluidd gate labels, tool assignments and gate groups. No printer actions."""
 
 from contextlib import contextmanager
 import json
@@ -13,6 +13,7 @@ from .protocol import CfsError
 
 
 _FORMAT = "happyhare-cfs-gate-profiles-v1"
+_TOOL_FORMAT = "happyhare-cfs-tool-map-v1"
 _MAX_BYTES = 8192
 _FIELDS = {"spool_id", "material", "color", "name", "temp", "speed_override"}
 # Fluidd sends a dictionary with unquoted gate numbers and flat, single-quoted
@@ -29,9 +30,11 @@ def _unique(pairs):
     return result
 
 
-def _json(text):
-    # Neither format needs arrays, escapes or more than six objects.
-    if any(c in text for c in "[]\\") or text.count("{") > 6:
+def _json(text, *, tool_map=False):
+    # Limit nesting before decoding. Only tool mappings and groups need arrays.
+    arrays = 2 if tool_map else 0
+    if ("\\" in text or text.count("{") > (1 if tool_map else 6)
+            or text.count("[") > arrays or text.count("]") > arrays):
         raise CfsError("Invalid CFS gate profile structure")
     try:
         return json.loads(text, object_pairs_hook=_unique)
@@ -75,6 +78,11 @@ def _profile(row, *, incoming=False):
         "temp": _integer(row["temp"], -1, 350),
         "speed_override": _integer(row["speed_override"], 10, 200),
     }
+
+
+def screen_profile(base, color, material, spool_id):
+    """Preserve fields not offered by KlipperScreen and normalize its partial edit."""
+    return _profile(dict(base, color=color, material=material, spool_id=spool_id))
 
 
 def parse_map(text):
@@ -137,11 +145,19 @@ def _info(name, directory):
     return info
 
 
-def _read(name, directory):
+def _assignments(values):
+    if values is None:
+        return None
+    if type(values) is not list or len(values) != 4 or any(type(g) is not int or not 0 <= g <= 3 for g in values):
+        raise CfsError("Expected four integer gate or group assignments in the range 0 through 3")
+    return values.copy()
+
+
+def _read(name, directory, file_format):
     try:
         info = _info(name, directory)
     except FileNotFoundError:
-        return {}, None
+        return None, None
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     with os.fdopen(os.open(name, flags, dir_fd=directory), "rb") as stream:
         if not os.path.samestat(info, os.fstat(stream.fileno())):
@@ -149,33 +165,34 @@ def _read(name, directory):
         raw = stream.read(_MAX_BYTES + 1)
     if len(raw) > _MAX_BYTES:
         raise CfsError("Oversized CFS gate profile file")
-    data = _json(raw.decode("utf-8"))
-    if (type(data) is not dict or data.keys() != {"format", "gates"} or data["format"] != _FORMAT
-            or type(data["gates"]) is not dict or not data["gates"].keys() <= {"0", "1", "2", "3"}):
+    data = _json(raw.decode("utf-8"), tool_map=file_format == _TOOL_FORMAT)
+    if type(data) is not dict or data.get("format") != file_format:
+        raise CfsError("Unexpected CFS gate data format")
+    if file_format == _TOOL_FORMAT:
+        if data.keys() != {"format", "mapping", "groups"}:
+            raise CfsError("Unrecognized CFS tool map file")
+        return (_assignments(data["mapping"]), _assignments(data["groups"])), info
+    if (data.keys() != {"format", "gates"} or type(data["gates"]) is not dict
+            or not data["gates"].keys() <= {"0", "1", "2", "3"}):
         raise CfsError("Unrecognized CFS gate profile file")
     return {int(gate): _profile(row) for gate, row in data["gates"].items()}, info
 
 
-def load_profiles(path):
-    """Read a private metadata snapshot. Only a missing path means no profiles."""
+def _load(path, file_format):
     try:
         with _target(path) as (name, directory):
-            return _read(name, directory)[0]
+            return _read(name, directory, file_format)[0]
     except FileNotFoundError:
-        return {}
+        return None
     except (OSError, ValueError) as error:
-        raise CfsError("Cannot read CFS gate profiles") from error
+        raise CfsError("Cannot read CFS gate data") from error
 
 
-def save_profiles(path, rows):
-    """Install the caller's full snapshot, replacing only a recognized profile file."""
-    if type(rows) is not dict or len(rows) > 4:
-        raise CfsError("Expected up to four CFS gate profiles")
-    gates = {_integer(gate, 0, 3): _profile(row) for gate, row in rows.items()}
-    payload = json.dumps({"format": _FORMAT, "gates": gates}, ensure_ascii=False, sort_keys=True)
+def _save(path, file_format, **content):
+    payload = json.dumps({"format": file_format, **content}, ensure_ascii=False, sort_keys=True)
     try:
         with _target(path) as (name, directory):
-            _, original = _read(name, directory)
+            _, original = _read(name, directory, file_format)
             temp = name.with_name(".cfs-gates-" + token_hex(12) + ".tmp")
             fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
             try:
@@ -198,4 +215,27 @@ def save_profiles(path, rows):
             if directory is not None:
                 os.fsync(directory)
     except (OSError, ValueError) as error:
-        raise CfsError("Cannot save CFS gate profiles") from error
+        raise CfsError("Cannot save CFS gate data") from error
+
+
+def load_profiles(path):
+    """Read a private metadata snapshot. Only a missing path means no profiles."""
+    return _load(path, _FORMAT) or {}
+
+
+def save_profiles(path, rows):
+    """Install the caller's full snapshot, replacing only a recognized profile file."""
+    if type(rows) is not dict or len(rows) > 4:
+        raise CfsError("Expected up to four CFS gate profiles")
+    gates = {_integer(gate, 0, 3): _profile(row) for gate, row in rows.items()}
+    _save(path, _FORMAT, gates=gates)
+
+
+def load_mapping(path):
+    """Return (tool-to-gate assignments, gate groups). Each defaults independently."""
+    return _load(path, _TOOL_FORMAT) or (None, None)
+
+
+def save_mapping(path, mapping, groups):
+    """Persist both lists atomically. None uses the current config for that list."""
+    _save(path, _TOOL_FORMAT, mapping=_assignments(mapping), groups=_assignments(groups))

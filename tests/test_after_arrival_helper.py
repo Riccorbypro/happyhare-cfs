@@ -66,7 +66,14 @@ class AfterArrivalTests(unittest.TestCase):
             self.assertEqual(params["proof"], self.proof.read_text())
             self.assertEqual(params["confirmation"], "LOADED_AT_CUTOFF")
             self.assertEqual(params["supervision"], "WATCHING_BOTH_STOPS")
-            self.assertEqual(json.loads(params["arrival_record"]),
+            if "--from-partial-grip" in self.flags:
+                self.assertEqual(params["neutral_at_cutoff"], "NEUTRAL_AT_CUTOFF")
+                self.assertNotIn("arrival_record", params)
+                key = "partial_grip_record"
+            else:
+                self.assertNotIn("partial_grip_record", params)
+                key = "arrival_record"
+            self.assertEqual(json.loads(params[key]),
                              dict(recorded=self.now - 10., mmu=self.mmu, checks=self.checks))
             return {"accepted": True, "permit": "b" * 32}
         self.assertEqual(method, "cfs_load/run_cycle")
@@ -90,12 +97,102 @@ class AfterArrivalTests(unittest.TestCase):
 
     def test_exact_recovery_dispatch_and_loaded_output(self):
         self.assertEqual(self.cli(*self.flags), (0, self.state["mmu"]))
+        self.assertNotIn("neutral_at_cutoff", self.query.call_args_list[0].args[2])
         self.assertEqual(json.loads(self.output.read_text()), self.state["mmu"])
         self.assertEqual(self.private.call_args_list, [call(path) for path in self.files])
         self.assertFalse(self.proof.exists())
         with self.assertRaisesRegex(RuntimeError, "already been consumed"):
             self.recover()
         self.assertEqual(self.query.call_count, 2)
+
+    def neutral_result(self):
+        load = self.state["mmu"]["cfs_load"]
+        load["cycle"].update(after_arrival=True, neutral_at_cutoff=True)
+        load["grip"].update(neutral=False, neutral_to_tension=True, extruded_mm=18)
+        load["nozzle"].update(start_buffer=2, previous_mm=0, commanded_mm=132, buffer=0,
+                              forward_mm=138., refill_count=5, refills=[
+                                  dict(e=e, forward_mm=28. if e else 26.) for e in (0, 28, 56, 84, 112)])
+        return load
+
+    def test_neutral_opt_in_shares_the_single_arrival_permit(self):
+        load = self.neutral_result()
+        self.assertEqual(self.cli(*self.flags, "--neutral-at-cutoff"), (0, self.state["mmu"]))
+        self.assertEqual(self.query.call_args_list[0].args[2]["neutral_at_cutoff"], "NEUTRAL_AT_CUTOFF")
+        with self.assertRaisesRegex(RuntimeError, "already been consumed"):
+            self.recover()
+        with self.assertRaises(ValueError):
+            helper.run_local(None, "MMU_CYCLE", neutral_at_cutoff=True)
+        load["nozzle"]["refills"][0]["e"] = 1
+        with self.assertRaises(ValueError):
+            helper._check_cycle(self.state["mmu"])
+
+    def partial_grip(self):
+        self.neutral_result()
+        self.flags[self.flags.index("--from-arrival")] = "--from-partial-grip"
+        self.flags.append("--neutral-at-cutoff")
+        self.mmu["reason_for_pause"] = "The PETG temperature left its capture band"
+        load = self.mmu["cfs_load"]
+        load["cycle"].update(stage="grip", after_arrival=True, neutral_at_cutoff=True,
+                             commands=["MMU_LOAD TOOL=2 RESTORE=0"])
+        load["arrival"].update(stage6_completed=True, settled_after_deadline=True, pc14="present", hub_mask="0x04")
+        load["grip"].update(extruded_mm=3, neutral=False, neutral_to_tension=False)
+        self.checks = self.checks[:2]
+        self.files.clear()
+        self.files[self.source] = self.now - 10., self.failure
+        for name, check in zip(("thermal-hold.json", "thermal-exit.json"), self.checks):
+            check["printer"]["cfs_pc14_watch"].update(edge_count=0, edges=[])
+            check["reading"]["buffer"] = 0
+            self.files[self.home / name] = check["recorded"], check
+        return dict(from_partial_grip=self.source, watching_both_stops=True, neutral_at_cutoff=True)
+
+    def test_partial_grip_dispatch_once_with_thermal_observations(self):
+        args = self.partial_grip()
+        self.assertEqual(self.cli(*self.flags), (0, self.state["mmu"]))
+        self.assertEqual(self.private.call_args_list, [call(path) for path in self.files])
+        with self.assertRaisesRegex(RuntimeError, "already been consumed"):
+            helper.run_local(None, "AFTER_ARRIVAL", **args)
+        self.assertTrue(self.used.is_file())
+        self.assertFalse(self.proof.exists())
+        self.assertEqual(self.query.call_count, 2)
+
+    def test_partial_grip_needs_neutral_consent_and_exclusive_input(self):
+        args = self.partial_grip()
+        with self.assertRaises(SystemExit):
+            self.cli(*self.flags, "--from-arrival", str(self.source))
+        with self.assertRaises(SystemExit):
+            self.cli(*self.flags[:-1])
+        for bad in (dict(from_arrival=self.source), dict(neutral_at_cutoff=False), dict(watching_both_stops=False)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                helper.run_local(None, "AFTER_ARRIVAL", **dict(args, **bad))
+        self.preflight.assert_not_called()
+        self.query.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_partial_grip_rejects_wrong_failure_or_changed_path(self):
+        args = self.partial_grip()
+        load = self.mmu["cfs_load"]
+        check = self.checks[1]
+        fields = dict(failure=self.failure, mmu=self.mmu, load=load, cycle=load["cycle"], grip=load["grip"],
+                      arrival=load["arrival"], check=check, watch=check["printer"]["cfs_pc14_watch"],
+                      reading=check["reading"])
+        for part, key, value in (
+            ("failure", "complete", True), ("mmu", "reason_for_pause", "Other failure"),
+            ("cycle", "stage", "purge"), ("cycle", "after_arrival", False), ("cycle", "neutral_at_cutoff", False),
+            ("cycle", "commands", []), ("grip", "extruded_mm", 4), ("grip", "neutral", True),
+            ("grip", "neutral_to_tension", True), ("arrival", "stage6_completed", False),
+            ("load", "nozzle", {"commanded_mm": 0}), ("check", "recorded", self.now - 9.),
+            ("watch", "edge_count", 1), ("watch", "edges", [[3., False]]), ("watch", "level", False),
+            ("watch", "available", False), ("reading", "hub_mask", 8), ("reading", "inlet_mask", 11),
+            ("reading", "pc14_present", False), ("reading", "wheel_span", .004),
+            ("reading", "wheel", -267.5), ("reading", "buffer", 1),
+        ):
+            with self.subTest(part=part, key=key), patch.dict(fields[part], {key: value}), self.assertRaises(ValueError):
+                helper.run_local(None, "AFTER_ARRIVAL", **args)
+        self.files[self.source] = self.now - 1801., self.failure
+        with self.assertRaises(ValueError):
+            helper.run_local(None, "AFTER_ARRIVAL", **args)
+        self.query.assert_not_called()
+        self.assertFalse(self.proof.exists() or self.used.exists())
 
     def test_lost_reply_leaves_record_consumed_and_no_retry(self):
         self.lose_reply = True

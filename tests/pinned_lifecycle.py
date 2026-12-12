@@ -35,6 +35,7 @@ from klippy.extras.cfs_happy_hare.unit import Action, Extrusion
 from sim import CALIBRATION, PROFILE, Rig, SimTransport
 from test_arrival_recovery import arrival_record
 from test_mmu_cycle import history
+from test_partial_grip import partial_grip_record
 from test_read_first import Clock, Endpoint, REPLIES, TX, UID, VERSION
 
 
@@ -614,17 +615,32 @@ class PinnedLifecycleTests(unittest.TestCase):
                                  else [b"\x04\x00", b"\x00\x01"])
 
     def test_single_load_from_stationary_arrival(self):
+        self._arrival_cases(neutral=False, faults=("none", "wheel", "neutral", "lost_after_park", "no_grip", "abort"))
+
+    def test_single_load_from_neutral_arrival(self):
+        self._arrival_cases(neutral=True, faults=("none", "wheel", "compression", "hot_tension", "grip_drift",
+                            "no_grip", "first_missing", "first_short", "early_six", "abort"))
+
+    def test_single_load_after_neutral_grip_thermal_stop(self):
+        self._arrival_cases(neutral=True, partial=True, faults=("none",))
+
+    def _arrival_cases(self, *, neutral, faults, partial=False):
         # Exercise the local client, proof, native dispatch, live sensor owners
         # and actual recovery validator together. All I/O ends in this fixture.
         with patch.object(sys, "path", [str(EXAMPLE.parents[1] / "tools"), *sys.path]):
             import cfs_load_operator as helper
-        for fault in ("none", "wheel", "neutral", "lost_after_park", "no_grip", "abort"):
+        for fault in faults:
             with self.subTest(fault=fault), TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
-                record = arrival_record()
+                record = partial_grip_record() if partial else arrival_record()
+                # Klippy restarted with E at zero, but the prior grip still
+                # counts against both the 26 mm draw and 150 mm total.
+                previous_mm = 3 if partial else 0
+                final_e = 150. - previous_mm
                 source = Path(home) / "cycle.json"
                 files = [("cycle.json", dict(complete=False, mmu=record["mmu"]))]
-                files.extend(zip(("after-stage6-0.json", "after-stage6-1.json", "settled-after-exit.json"),
-                                 record["checks"]))
+                names = (("thermal-hold.json", "thermal-exit.json") if partial else
+                         ("after-stage6-0.json", "after-stage6-1.json", "settled-after-exit.json"))
+                files.extend(zip(names, record["checks"], strict=True))
                 for name, data in files:
                     path = Path(home) / name
                     path.write_text(json.dumps(data))
@@ -640,8 +656,14 @@ class PinnedLifecycleTests(unittest.TestCase):
                 pos, moves, heat = [153., 153., 3., 0.], [], []
                 box = Rig().box
                 box.uid, box.version = UID, VERSION
-                box.inlet_mask, box.connected_mask, box.buffer_state = 15, 4, int(fault != "neutral")
+                box.inlet_mask, box.connected_mask = 15, 4
+                box.buffer_state = int(fault == "compression" if neutral else fault != "neutral")
                 box.wheel_position = record["checks"][-1]["reading"]["wheel"] + (.01 if fault == "wheel" else 0)
+                origin = box.wheel_position
+                # The earlier compression report is unchanged. Only an explicitly
+                # authorized continuation may find the same parked wheel at neutral.
+                tension_at = compressed_at = None
+                grip_steps, initial_refill = [], []
                 sensor = dict(filament_detected=True, enabled=True, smart=False)
                 p.objects["filament_switch_sensor toolhead_sensor"] = SimpleNamespace(
                     get_status=lambda now: sensor, runout_helper=SimpleNamespace(sensor_enabled=True, min_event_systime=0.))
@@ -650,11 +672,16 @@ class PinnedLifecycleTests(unittest.TestCase):
                 hot = dict(temperature=35., target=0.)
                 def set_temp(value):
                     self.assertIn(value, (0., 260.))
+                    if neutral and value and not heat:
+                        self.assertEqual((box.buffer_state, box.wheel_position, pos), (0, origin, [188.,303.5,40.,0.]))
+                        if fault == "hot_tension":
+                            box.buffer_state = 2
                     heat.append(value)
                     hot.update(target=value, temperature=value or hot["temperature"])
                 heater = SimpleNamespace(set_temp=set_temp, can_extrude=True,
                                          get_temp=lambda now: (hot["temperature"], hot["target"]))
                 def move(target, speed):
+                    nonlocal tension_at
                     old_e = pos[3]
                     for i, value in enumerate(target):
                         if value is not None:
@@ -669,8 +696,28 @@ class PinnedLifecycleTests(unittest.TestCase):
                     self.assertEqual(pos[:3], [188.,303.5,40.])
                     self.assertTrue(0 < pos[3] - old_e <= 2.)
                     self.assertEqual(hot["target"], 260.)
+                    if neutral and box.print_enabled:
+                        self.assertIsNotNone(compressed_at)
+                        self.assertGreaterEqual(p.clock.now() - compressed_at, .5)
+                        self.assertEqual(speed, 2.)
+                        self.assertLessEqual(pos[3], final_e)
                     p.clock.time += (pos[3] - old_e) / speed
-                    if not box.print_enabled:
+                    if neutral and not box.print_enabled:
+                        self.assertEqual((box.buffer_state, pos[3]-old_e, speed), (0, 1., 1.))
+                        grip_steps.append(pos[3])
+                        if fault == "grip_drift":
+                            box.wheel_position += .01
+                        elif pos[3] == 12. and fault != "no_grip":
+                            box.buffer_state = 2
+                            tension_at = p.clock.now()
+                    elif neutral:
+                        # Four normal draws after the first stationary refill
+                        # leave the last 23 or 26 mm of the purge at neutral.
+                        interval = 22. if fault == "early_six" else 28.
+                        refills, remainder = divmod(pos[3]-12., interval)
+                        box.wheel_position = origin - 26. - interval*refills
+                        box.buffer_state = int(remainder == 0.)
+                    elif not box.print_enabled:
                         if fault != "no_grip":
                             box.buffer_state = 0
                     elif (pos[3] - 1) % 27 == 0:
@@ -687,7 +734,27 @@ class PinnedLifecycleTests(unittest.TestCase):
                     p.objects[name] = SimpleNamespace(get_status=lambda now, s=state: s)
                 p.objects["extruder"].get_heater = lambda: heater
                 p.ready()
-                port = MotionPort(box.handle)
+
+                def respond(frame):
+                    nonlocal compressed_at
+                    if frame.function == Command.BOX_MODE and frame.data == b"\x04\x00":
+                        self.assertEqual(grip_steps, list(range(1, 13)))
+                        self.assertEqual((pos[3], hot["target"], box.buffer_state, box.wheel_position),
+                                         (12., 260., 2, origin))
+                        self.assertGreaterEqual(p.clock.now() - tension_at, .5)
+                    if frame.function == Command.BUFFER_STATE and box.print_enabled and pos[3] == 12.:
+                        # Stock refill while E is stopped. Read tension, neutral,
+                        # then compression with matching signed encoder displacement.
+                        if fault != "first_missing" and len(initial_refill) < 3:
+                            distance = (4., 13., 22. if fault == "first_short" else 26.)[len(initial_refill)]
+                            box.buffer_state = (2, 0, 1)[len(initial_refill)]
+                            box.wheel_position = origin - distance
+                            initial_refill.append(distance)
+                            if box.buffer_state == 1:
+                                compressed_at = p.clock.now()
+                    return box.handle(frame)
+
+                port = MotionPort(respond if neutral else box.handle)
                 p.mmu.hardware.opener = port.open
                 def query(sock, name, params=None, **kwargs):
                     if name == "objects/query":
@@ -700,7 +767,8 @@ class PinnedLifecycleTests(unittest.TestCase):
                     prompt = p.webhooks.request("cfs_rewind/stop_prompt")
                     if prompt["pending"]:
                         self.assertEqual(prompt["stage"], "OUTPUT")
-                        self.assertEqual((pos, hot["target"]), ([188.,285.,40.,150.], 0.))
+                        self.assertEqual((pos, hot["target"]), ([188.,285.,40.,final_e], 0.))
+                        self.assertFalse(box.print_enabled)
                         args = SimpleNamespace(klippy_socket=None, action="confirm", after_arrival=True, mmu_cycle=False,
                             stage="OUTPUT", challenge=prompt["challenge"], answer="ABORT" if fault == "abort" else "PURGED")
                         self.assertTrue(helper._operator_prompt(args)["accepted"])
@@ -709,13 +777,38 @@ class PinnedLifecycleTests(unittest.TestCase):
                 with (patch.object(helper, "_preflight"), patch.object(helper, "assert_released"),
                       patch.object(helper, "query", side_effect=query)):
                     def run():
-                        return helper.run_local(None, "AFTER_ARRIVAL", from_arrival=source, watching_both_stops=True)
+                        if partial:
+                            return helper.run_local(None, "AFTER_ARRIVAL", from_partial_grip=source,
+                                                    watching_both_stops=True, neutral_at_cutoff=True)
+                        options = {"neutral_at_cutoff": True} if neutral else {}
+                        return helper.run_local(None, "AFTER_ARRIVAL", from_arrival=source, watching_both_stops=True,
+                                                **options)
                     if fault == "none":
                         mmu = run()
                         self.assertEqual(mmu["cfs_load"]["cycle"]["commands"], [LOAD])
                         self.assertAlmostEqual(prior_wheel(json.dumps(dict(recorded=time.time(),mmu=mmu)),
                                                           p.mmu.hardware.layout), box.wheel_position, places=3)
                         self.assertEqual((mmu["filament"], mmu["tool"], mmu["gate"]), ("Loaded", 2, 2))
+                        if neutral:
+                            load = mmu["cfs_load"]
+                            self.assertIs(load["cycle"]["neutral_at_cutoff"], True)
+                            self.assertIs(load["grip"]["neutral_to_tension"], True)
+                            self.assertEqual(load["grip"]["extruded_mm"], 12 + previous_mm)
+                            if partial:
+                                self.assertEqual(load["cycle"]["partial_grip_mm"], 3)
+                                self.assertEqual(load["cycle"]["previous_commands"], [UNLOAD, LOAD])
+                                self.assertIs(load["cycle"]["output_confirmed"], True)
+                            self.assertEqual(initial_refill, [4., 13., 26.])
+                            nozzle = load["nozzle"]
+                            self.assertEqual((nozzle["start_buffer"], nozzle["commanded_mm"], nozzle["buffer"]),
+                                             (2, 138 - previous_mm, 0))
+                            self.assertIs(nozzle["idle_ack"], True)
+                            self.assertIs(nozzle["idle_verified"], True)
+                            self.assertEqual(nozzle["refill_count"], 5)
+                            self.assertEqual([r["e"] for r in nozzle["refills"]], [0, 28, 56, 84, 112])
+                            self.assertAlmostEqual(nozzle["refills"][0]["forward_mm"], 26.)
+                            self.assertAlmostEqual(nozzle["forward_mm"], 138.)
+                            self.assertEqual((pos[3], box.buffer_state), (final_e, 0))
                     else:
                         with self.assertRaises(RuntimeError):
                             run()
@@ -729,14 +822,22 @@ class PinnedLifecycleTests(unittest.TestCase):
                            Command.BOX_STATE, Command.BOX_MODE)
                 self.assertTrue(all(frame.function in allowed for frame in port.frames))
                 modes = [frame.data for frame in port.frames if frame.function == Command.BOX_MODE]
-                self.assertEqual(modes, [b"\x04\x00", b"\x00\x01"] if fault in ("none", "abort") else [])
+                printed = fault in ("none", "abort", "first_missing", "first_short", "early_six")
+                self.assertEqual(modes, [b"\x04\x00", b"\x00\x01"] if printed else [])
                 expected = [(153.,153.,40.), (188.,153.,40.), (188.,303.5,40.)]
-                if fault in ("neutral", "wheel"):
+                if fault in ("neutral", "compression", "wheel"):
                     self.assertFalse(heat or moves)
-                elif fault in ("none", "abort"):
+                elif fault in ("none", "abort", "early_six"):
                     self.assertEqual(moves, expected + [(188.,285.,40.)])
                 else:
                     self.assertEqual(moves, expected)
+                if neutral:
+                    if fault == "early_six":
+                        self.assertEqual(p.mmu.get_status(0)["cfs_load"]["nozzle"]["refill_count"], 6)
+                        self.assertEqual(pos[3], 122.)
+                    elif fault not in ("none", "abort"):
+                        self.assertEqual(pos[3], {"grip_drift": 1., "no_grip": 26.,
+                                                  "first_missing": 12., "first_short": 12.}.get(fault, 0.))
 
     def test_paired_mmu_commands(self):
         self._roundtrip_cases(paired=True, faults=("none", "no_cutoff", "bad_history", "stale_wheel",

@@ -151,6 +151,9 @@ class AttendedLoad:
             if (op not in confirmations or request.get_str("confirmation") != confirmations[op]
                     or not AttendedSupervisor._authorized(request.get_str("proof"), op.lower())):
                 raise CfsError("Missing local load authorization")
+            neutral = request.get_str("neutral_at_cutoff", "")
+            if neutral and (op != "AFTER_ARRIVAL" or neutral != "NEUTRAL_AT_CUTOFF"):
+                raise CfsError("Neutral grip is restricted to a supervised arrival continuation")
             self.head = host.hardware.toolhead_adapter.toolhead
             self.filament = host.hardware.toolhead_adapter.filament
             self._guard()
@@ -169,9 +172,20 @@ class AttendedLoad:
                     if request.get_str("supervision") != "WATCHING_BOTH_STOPS":
                         raise CfsError("The continuous cycle requires supervision at both stops")
                     if op == "AFTER_ARRIVAL":
-                        from .arrival_recovery import recover_arrival
-                        self.cycle, self.result, self.starting_wheel = recover_arrival(
-                            request.get_str("arrival_record"), host.hardware.layout)
+                        from .arrival_recovery import recover_arrival, recover_partial_grip
+                        arrival = request.get_str("arrival_record", "")
+                        partial = request.get_str("partial_grip_record", "")
+                        if bool(arrival) == bool(partial) or (partial and not neutral):
+                            raise CfsError("Expected one matching slot 3 arrival or partial grip record")
+                        if partial:
+                            self.cycle, self.result, self.starting_wheel = recover_partial_grip(
+                                partial, host.hardware.layout)
+                            self.cycle["partial_grip_mm"] = 3
+                        else:
+                            self.cycle, self.result, self.starting_wheel = recover_arrival(
+                                arrival, host.hardware.layout)
+                        if neutral:
+                            self.cycle["neutral_at_cutoff"] = True
                         self.inlets = 15
                     else:
                         from .mmu_cycle import prior_wheel
@@ -181,6 +195,8 @@ class AttendedLoad:
                 else:
                     require_loaded(request.get_str("loaded_record"), host.hardware.layout)
                 self.checkpoint = self.filament.checkpoint()
+                if neutral and self.checkpoint != 0:
+                    raise CfsError("PC14 changed since restart before neutral grip")
             elif op in NOZZLE_RECORDS:
                 if host._slot3_trial.state != "unavailable" or self.filament.level is not True:
                     raise CfsError("Nozzle advance needs a fresh locked controller and occupied PC14")
@@ -336,12 +352,59 @@ class AttendedLoad:
             raise CfsError("Buffer reached tension")
         return state
 
-    def _capture(self, driver, adapter, deadline, nozzle=None):
-        expected = self.start_buffer if nozzle is not None else 1
+    def _neutral_grip(self, driver, adapter, heater, deadline):
+        """Draw from neutral in IDLE, stopping at the first sign of tension."""
+        def sample():
+            driver.mode(0)
+            state = self._observe(driver, allow_tension=True)
+            if state not in (0, 2):
+                raise CfsError("Unexpected compression during neutral grip")
+            temp, target = heater.get_temp(self.clock.now())
+            if not isfinite(temp) or abs(temp - PETG_TARGET) > 2. or target != PETG_TARGET:
+                raise CfsError("The PETG temperature left its capture band")
+            return state, temp
+
+        state, temp = sample()
+        if state != 0:
+            raise CfsError("Expected neutral before the first grip step")
+        previous = self.cycle.get("partial_grip_mm", 0)
+        if type(previous) is not int or previous not in (0, 3):
+            raise CfsError("Unexpected previous slot 3 grip distance")
+        for step in range(previous + 1, 27):
+            adapter.execute(Action.CAPTURE_FIRST, Extrusion(1., 1.), deadline)
+            self.grip = dict(extruded_mm=step, temperature=temp, neutral=False, neutral_to_tension=False)
+            # Sample immediately, and again before moving. Only the final
+            # step gets an extended wait for late buffer tension.
+            end = min(deadline, self.clock.now() + (3. if step == 26 else .15))
+            state, temp = sample()
+            while state == 0:
+                remaining = end - self.clock.now()
+                if remaining <= 0.:
+                    break
+                self.clock.sleep(min(.1 if step == 26 else .15, remaining))
+                state, temp = sample()
+            if state == 2:
+                break
+        else:
+            raise CfsError("No tension after 26 mm of neutral grip")
+
+        for _ in range(5):
+            self.clock.sleep(.1)
+            state, temp = sample()
+            if state != 2:
+                raise CfsError("The tension indication was transient")
+        self.grip.update(neutral_to_tension=True, temperature=temp, wheel_span=self.high - self.low)
+
+    def _capture(self, driver, adapter, deadline, nozzle=None, *, neutral_grip=False):
+        if neutral_grip and (nozzle is not None or self.checkpoint is None):
+            raise CfsError("Neutral grip requires a PC14 checkpoint and a separate grip operation")
+        expected = self.start_buffer if nozzle is not None else (0 if neutral_grip else 1)
         self.low = self.high = (self.anchor if nozzle is not None
                                 else self.cycle.get("grip_anchor", self.result["wheel"]))
         heater = self.head.get_extruder().get_heater()
         for _ in range(6):
+            if neutral_grip:
+                driver.mode(0)
             if self._observe(driver, allow_tension=expected == 2) != expected:
                 raise CfsError("Buffer changed before heating")
             self.clock.sleep(.2)
@@ -350,8 +413,11 @@ class AttendedLoad:
             self.heating = True
             heater.set_temp(PETG_TARGET)
             stable = None
-            heating_deadline = min(self.clock.now() + 150., deadline - (120. if nozzle is not None else 15.))
+            reserve = 120. if nozzle is not None else (45. if neutral_grip else 15.)
+            heating_deadline = min(self.clock.now() + 150., deadline - reserve)
             while True:
+                if neutral_grip:
+                    driver.mode(0)
                 if self._observe(driver, allow_tension=expected == 2) != expected:
                     raise CfsError("Buffer changed during heating")
                 now = self.clock.now()
@@ -362,7 +428,10 @@ class AttendedLoad:
                     stable = None
                 elif stable is None:
                     stable = now
-                elif now - stable >= 3.:
+                # On the neutral start the initial ramp crossed the top of
+                # the band after three 1 mm steps. Wait out the overshoot
+                # before drawing. Keep the 258–262 °C limits during uptake.
+                elif now - stable >= (15. if neutral_grip else 3.):
                     break
                 if now >= heating_deadline:
                     raise CfsError("PETG temperature did not stabilize")
@@ -370,6 +439,8 @@ class AttendedLoad:
 
             if nozzle is not None:
                 return prime(self, driver, nozzle, adapter, heater, deadline)
+            if neutral_grip:
+                return self._neutral_grip(driver, adapter, heater, deadline)
             for i in range(1, 6):
                 if self._observe(driver) != 1:
                     raise CfsError("Lost compression before a capture step")

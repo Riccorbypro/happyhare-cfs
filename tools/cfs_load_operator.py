@@ -24,6 +24,8 @@ OPERATIONS = {"ARRIVAL": ("CLEAR_AT_CUTOFF", 50), "GRIP": ("QUIET_AT_CUTOFF", 21
               "ROUNDTRIP": ("LOADED_AT_CUTOFF", 960), "AFTER_PULL": ("QUIET_AT_CUTOFF", 960),
               "MMU_CYCLE": ("LOADED_AT_CUTOFF", 960), "AFTER_ARRIVAL": ("LOADED_AT_CUTOFF", 600)}
 CYCLE_ENDPOINT_OPERATIONS = ("MMU_CYCLE", "AFTER_ARRIVAL")
+PRIME_TOTAL = 150
+REFILL_LIMIT = 6
 ROUNDTRIP_STAGES = ("START", "FINISH", "ARRIVAL")
 OBSERVATIONS = (*ROUNDTRIP_STAGES, "OUTPUT")
 MMU_FIELDS = ["cfs_load", "filament", "tool", "gate", "ttg_map", "motion_locked",
@@ -195,14 +197,32 @@ def _check_cycle(mmu, *, historical=False):
                   and cycle.get("continued") is True)
     loaded = (mmu["filament"] == "Loaded" and mmu["tool"] == mmu["gate"] == 2
               and cycle.get("output_confirmed") is True)
+    steps = grip["extruded_mm"]
+    if cycle.get("neutral_at_cutoff") is True or grip.get("neutral_to_tension") is True:
+        # This recovery starts PRINT under tension. The first refill must
+        # precede any nozzle advance and counts against the six-refill cap.
+        refills = nozzle.get("refills")
+        grip_ok = (loaded and cycle.get("after_arrival") is True and cycle.get("neutral_at_cutoff") is True
+                   and grip["neutral"] is False and grip.get("neutral_to_tension") is True
+                   and type(steps) is int and 1 <= steps <= 26
+                   and nozzle.get("start_buffer") == 2 and nozzle.get("previous_mm") == 0
+                   and type(nozzle.get("commanded_mm")) is int and steps + nozzle["commanded_mm"] == PRIME_TOTAL
+                   and type(nozzle.get("buffer")) is int and nozzle["buffer"] == 0
+                   and isinstance(refills, list) and type(nozzle.get("refill_count")) is int
+                   and 1 <= len(refills) == nozzle["refill_count"] <= REFILL_LIMIT
+                   and isinstance(refills[0], dict) and refills[0].get("e") == 0
+                   and 24. <= refills[0]["forward_mm"] <= 28.
+                   and nozzle["commanded_mm"] - 32 <= nozzle["forward_mm"] - refills[0]["forward_mm"]
+                   <= nozzle["commanded_mm"] + 5)
+    else:
+        grip_ok = grip["neutral"] is True and type(steps) is int and 1 <= steps <= 5
     if not ((after_pull or loaded) and mmu["ttg_map"] == [0, 1, 2, 3]
             and mmu["motion_locked"] is True and mmu["cfs_serial_open"] is False
             and mmu["cfs_slot3_trial"] == "complete" and cycle["stage"] == "complete"
             and cycle["cleared"] is True and levels["toolhead_runout_pin"] is True
             and levels["cutter_pin"] is False and arrival["stage6_completed"] is True
             and arrival["pc14"] == "present" and arrival["hub_mask"] == "0x04"
-            and grip["neutral"] is True and type(grip["extruded_mm"]) is int
-            and 1 <= grip["extruded_mm"] <= 5
+            and grip_ok
             and nozzle["idle_ack"] is True and nozzle["idle_verified"] is True):
         raise ValueError("Expected a complete slot 3 unload, reload and idle stop with the cutter released")
 
@@ -244,6 +264,41 @@ def _after_arrival(path, recorded, failure):
     return dict(recorded=recorded, mmu=mmu, checks=checks)
 
 
+def _partial_grip(path, recorded, failure):
+    """Recognize the 3 mm thermal stop before the first tension signal or PRINT."""
+    if not isinstance(failure, dict) or failure.get("complete") is not False:
+        raise ValueError("Expected the private failed AFTER_ARRIVAL report")
+    mmu = failure["mmu"]
+    load, levels = mmu["cfs_load"], mmu["cfs_sensor_levels"]
+    cycle, grip, arrival = load["cycle"], load["grip"], load["arrival"]
+    if not (mmu["motion_locked"] is True and mmu["cfs_serial_open"] is False
+            and mmu["cfs_slot3_trial"] == "failed" and mmu["filament"] == "Unknown"
+            and mmu["reason_for_pause"] == "The PETG temperature left its capture band"
+            and levels["toolhead_runout_pin"] is True and levels["cutter_pin"] is False
+            and cycle["stage"] == "grip" and cycle["after_arrival"] is True and cycle["neutral_at_cutoff"] is True
+            and cycle["commands"] == ["MMU_LOAD TOOL=2 RESTORE=0"]
+            and arrival["stage6_completed"] is True and arrival["settled_after_deadline"] is True
+            and arrival["pc14"] == "present" and arrival["hub_mask"] == "0x04"
+            and type(grip["extruded_mm"]) is int and grip["extruded_mm"] == 3
+            and grip["neutral"] is False and grip["neutral_to_tension"] is False and load["nozzle"] == {}):
+        raise ValueError("Expected the neutral slot 3 thermal stop after exactly 3 mm of grip travel")
+
+    checks = []
+    previous = recorded
+    for name in ("thermal-hold.json", "thermal-exit.json"):
+        _, check = _private_record(path.with_name(name))
+        watch, reading = check["printer"]["cfs_pc14_watch"], check["reading"]
+        now = time.time()
+        if not (now - 1800. <= recorded <= previous < check["recorded"] <= now
+                and _stationary_slot3(reading, (0,)) and watch["available"] is True and watch["level"] is True
+                and watch["edge_count"] == 0 and watch["edges"] == []
+                and (not checks or abs(checks[0]["reading"]["wheel"] - reading["wheel"]) <= .003)):
+            raise ValueError(f"Expected neutral, stationary slot 3 and continuous PC14 presence in {name}")
+        checks.append(check)
+        previous = check["recorded"]
+    return dict(recorded=recorded, mmu=mmu, checks=checks)
+
+
 def _load_record(path, operation):
     if operation == "MMU_CYCLE":
         recorded, mmu = _private_record(path, cycle_history=True)
@@ -251,6 +306,8 @@ def _load_record(path, operation):
         recorded, mmu = _private_record(path)
     if operation == "AFTER_ARRIVAL":
         return json.dumps(_after_arrival(path, recorded, mmu), allow_nan=False)
+    if operation == "PARTIAL_GRIP":
+        return json.dumps(_partial_grip(path, recorded, mmu), allow_nan=False)
     if not isinstance(mmu, dict) or not isinstance(mmu.get("cfs_load"), dict):
         raise ValueError("Expected the original MMU JSON from the load helper")
     record = {"recorded": recorded, "mmu": mmu}
@@ -304,11 +361,21 @@ def _consume(path):
 
 
 def run_local(sock, operation, *, from_grip=None, from_stopped_test=None, from_refill=None, from_prime=None,
-              from_pull=None, from_cycle=None, from_arrival=None, watching_both_stops=False):
+              from_pull=None, from_cycle=None, from_arrival=None, from_partial_grip=None,
+              watching_both_stops=False, neutral_at_cutoff=False):
     confirmation, timeout = OPERATIONS[operation]
     params = {"operation": operation, "confirmation": confirmation}
+    arrival_key, arrival_source = "arrival_record", from_arrival
+    if from_partial_grip is not None:
+        if operation != "AFTER_ARRIVAL" or from_arrival is not None or neutral_at_cutoff is not True:
+            raise ValueError("The partial grip requires only its own AFTER_ARRIVAL input and neutral confirmation")
+        arrival_key, arrival_source = "partial_grip_record", from_partial_grip
+    if neutral_at_cutoff is not False:
+        if operation != "AFTER_ARRIVAL" or neutral_at_cutoff is not True:
+            raise ValueError("Neutral buffer confirmation applies only to AFTER_ARRIVAL")
+        params["neutral_at_cutoff"] = "NEUTRAL_AT_CUTOFF"
     if operation in CYCLE_ENDPOINT_OPERATIONS:
-        source = from_cycle if operation == "MMU_CYCLE" else from_arrival
+        source = from_cycle if operation == "MMU_CYCLE" else arrival_source
         if watching_both_stops is not True or source is None:
             raise ValueError(f"{operation} requires a previous cycle record and continuous supervision at both stops")
         params["supervision"] = "WATCHING_BOTH_STOPS"
@@ -316,11 +383,11 @@ def run_local(sock, operation, *, from_grip=None, from_stopped_test=None, from_r
     sources = {"NOZZLE": ("grip_record", from_grip), "CONTINUE": ("stopped_record", from_stopped_test),
                "PRIME": ("refill_record", from_refill), "ROUNDTRIP": ("loaded_record", from_prime),
                "AFTER_PULL": ("pull_record", from_pull), "MMU_CYCLE": ("loaded_record", from_cycle),
-               "AFTER_ARRIVAL": ("arrival_record", from_arrival)}
+               "AFTER_ARRIVAL": (arrival_key, arrival_source)}
     nozzle_move = operation in sources
     if nozzle_move:
         key, source = sources[operation]
-        params[key] = _load_record(source, operation)
+        params[key] = _load_record(source, "PARTIAL_GRIP" if from_partial_grip is not None else operation)
         used = source.with_name(source.name + "." + operation.lower() + "-used")
         if used.exists():
             raise RuntimeError("This load record has already been consumed")
@@ -364,6 +431,8 @@ def run_local(sock, operation, *, from_grip=None, from_stopped_test=None, from_r
             raise RuntimeError("Nozzle operation did not finish idle")
     if operation in CYCLE_ENDPOINT_OPERATIONS:
         _check_cycle(state["mmu"])
+        if state["mmu"]["cfs_load"]["cycle"].get("neutral_at_cutoff", False) is not neutral_at_cutoff:
+            raise RuntimeError("Completed grip profile did not match the supervised request")
     return state["mmu"]
 
 
@@ -427,14 +496,21 @@ def main():
             sub.add_argument("--from-cycle", type=Path, required=True,
                              help="Private MMU JSON saved by a completed after_pull or mmu_cycle")
         if operation == "AFTER_ARRIVAL":
-            sub.add_argument("--from-arrival", type=Path, required=True,
-                             help="Failed MMU cycle JSON beside the three stationary stage 6 observations")
+            arrival_source = sub.add_mutually_exclusive_group(required=True)
+            arrival_source.add_argument("--from-arrival", type=Path,
+                                        help="Failed MMU cycle JSON beside the three stationary stage 6 observations")
+            arrival_source.add_argument("--from-partial-grip", type=Path,
+                                        help="Failed 3 mm grip JSON beside thermal-hold.json and thermal-exit.json")
+            sub.add_argument("--neutral-at-cutoff", action="store_true",
+                             help="Confirm a neutral buffer at the cutoff for the supervised grip check")
         if operation in CYCLE_ENDPOINT_OPERATIONS:
             sub.add_argument("--watching-both-stops", action="store_true", required=True,
                              help="Confirm continuous supervision at the printer stop and CFS power cutoff")
         sub.add_argument("--output", type=Path, required=operation in CYCLE_ENDPOINT_OPERATIONS,
                          help="Write the resulting MMU status to a new JSON file")
     args = parser.parse_args()
+    if args.action == "after_arrival" and args.from_partial_grip is not None and not args.neutral_at_cutoff:
+        parser.error("--from-partial-grip requires --neutral-at-cutoff")
     output = None
     try:
         if args.action in ("status", "confirm"):
@@ -451,6 +527,8 @@ def main():
                                from_pull=getattr(args, "from_pull", None),
                                from_cycle=getattr(args, "from_cycle", None),
                                from_arrival=getattr(args, "from_arrival", None),
+                               from_partial_grip=getattr(args, "from_partial_grip", None),
+                               neutral_at_cutoff=getattr(args, "neutral_at_cutoff", False),
                                watching_both_stops=getattr(args, "watching_both_stops", False))
             code = 0
         except (OSError, RuntimeError, ValueError, TypeError, KeyError, IndexError) as error:

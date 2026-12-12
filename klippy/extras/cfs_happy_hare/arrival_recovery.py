@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Read-only validation of Johnny's interrupted MMU_CYCLE at slot 3 arrival."""
+"""Validate slot 3 arrival and interrupted grip records without accessing hardware."""
 
 from math import isfinite
 import time
@@ -14,6 +14,7 @@ from .slot3_rewind import MAX_SAMPLE_GAP, QUIET_SECONDS, STOPPED_SPAN_MM
 
 
 _FAULT = "Slot 3 settling deadline elapsed before confirmation"
+_THERMAL_FAULT = "The PETG temperature left its capture band"
 _CYCLE_FIELDS = {
     "stage", "commands", "windows", "hub_idle_confirmed", "baseline", "released_before_cut",
     "full_depth", "released_after_cut", "start_seconds", "start_wheel", "start_mm", "start_settle",
@@ -27,14 +28,17 @@ def _number(value):
     return value
 
 
-def _failed(mmu):
+def _failed(mmu, fault=_FAULT, *, require_selection=True):
     levels = mmu["cfs_sensor_levels"]
     if not (mmu["motion_locked"] is True and mmu["cfs_serial_open"] is False
-            and mmu["filament"] == "Unknown" and mmu["tool"] == mmu["gate"] == -1
-            and mmu["cfs_slot3_trial"] == "failed" and mmu["reason_for_pause"] == _FAULT
+            and mmu["filament"] == "Unknown"
+            and (not require_selection or ("tool" in mmu and "gate" in mmu))
+            and mmu.get("tool", -1) == mmu.get("gate", -1) == -1
+            and mmu.get("ttg_map", [0, 1, 2, 3]) == [0, 1, 2, 3]
+            and mmu["cfs_slot3_trial"] == "failed" and mmu["reason_for_pause"] == fault
             and levels["toolhead_runout_pin"] is True and levels["cutter_pin"] is False
             and levels.get("bypass_runout_pin", False) is False):
-        raise CfsError("Expected the failed slot 3 settling check with PC14 still present")
+        raise CfsError("Expected the original locked slot 3 failure with PC14 still present")
 
 
 def _unloaded(cycle):
@@ -63,6 +67,19 @@ def _unloaded(cycle):
     return parked
 
 
+def _stationary_reading(check, *, y, extrusion, buffer):
+    printer, reading = check["printer"], check["reading"]
+    if not (printer["toolhead"]["position"] == [188., y, 40., extrusion]
+            and 0 < _number(printer["extruder"]["temperature"]) <= 270.
+            and _number(printer["extruder"]["target"]) == _number(printer["heater_bed"]["target"]) == 0.
+            and reading["permit"] == "failed" and reading["slot3_path_present"] is True
+            and reading["pc14_present"] is True and reading["inlet_mask"] == 15
+            and reading["hub_mask"] == 4 and _number(reading["buffer"]) == buffer
+            and _number(reading["wheel_span"]) == 0.):
+        raise CfsError("Changed route, heat, toolhead or wheel during slot 3 checks")
+    return _number(reading["wheel"])
+
+
 def _later_checks(data, trace_start, edge):
     checks, previous, now = data["checks"], _number(data["recorded"]), time.time()
     if not isinstance(checks, list) or len(checks) != 3:
@@ -70,7 +87,7 @@ def _later_checks(data, trace_start, edge):
     cleared = None
     wheels = []
     for check, y in zip(checks, (303.5, 303.5, 285.)):
-        printer, reading = check["printer"], check["reading"]
+        printer = check["printer"]
         _failed(printer["mmu"])
         when, watch = _number(check["recorded"]), printer["cfs_pc14_watch"]
         edges = watch["edges"]
@@ -80,15 +97,7 @@ def _later_checks(data, trace_start, edge):
                 and 0 < _number(edges[0][0]) < trace_start and (cleared is None or edges[0][0] == cleared)):
             raise CfsError("Stale check or inconsistent slot 3 PC14 history")
         previous, cleared = when, edges[0][0]
-        if not (printer["toolhead"]["position"] == [188., y, 40., -12.]
-                and 0 < _number(printer["extruder"]["temperature"]) <= 270.
-                and printer["extruder"]["target"] == printer["heater_bed"]["target"] == 0.
-                and reading["permit"] == "failed" and reading["slot3_path_present"] is True
-                and reading["pc14_present"] is True and reading["inlet_mask"] == 15
-                and reading["hub_mask"] == 4 and _number(reading["buffer"]) == 1
-                and _number(reading["wheel_span"]) == 0.):
-            raise CfsError("Changed route, heat, toolhead or wheel during slot 3 checks")
-        wheels.append(_number(reading["wheel"]))
+        wheels.append(_stationary_reading(check, y=y, extrusion=-12., buffer=1))
     return wheels
 
 
@@ -179,3 +188,72 @@ def recover_arrival(record, layout):
         return cycle.copy(), arrival, arrival["wheel"]
     except (AttributeError, IndexError, KeyError, OverflowError, TypeError, ValueError) as error:
         raise CfsError("Malformed slot 3 arrival evidence") from error
+
+
+def _previous_arrival(cycle, arrival):
+    if not (cycle["after_arrival"] is True and cycle["neutral_at_cutoff"] is True
+            and cycle["stage"] == "grip" and cycle["commands"] == [LOAD]
+            and set(cycle["windows"]) == {"held", "ARRIVAL"}):
+        raise CfsError("Expected a single neutral slot 3 grip attempt")
+    # Reconstruct the pre-continuation report for the original unload checks.
+    # Extra fields from a later continuation must not survive validation.
+    original = cycle.copy()
+    original.update(stage="feed", commands=original.pop("previous_commands"),
+                    windows=original.pop("previous_windows"))
+    for key in ("after_arrival", "neutral_at_cutoff", "grip_anchor"):
+        original.pop(key)
+    parked = _unloaded(original)
+    wheel, forward = _number(arrival["wheel"]), _number(arrival["forward_mm"])
+    reverse = _number(arrival["max_reverse_excursion_mm"])
+    post_edge = _number(arrival["max_forward_mm_from_last_pre_edge_sample"])
+    if not (arrival["stage6_completed"] is True and arrival["pc14"] == "present"
+            and arrival["hub_mask"] == "0x04" and _number(arrival["buffer_state"]) == 1
+            and arrival["parked"] == [188., 303.5, 40.] and arrival["hub_idle_confirmed"] is False
+            and arrival["settled_after_deadline"] is True and arrival["stable_since_seconds_from_pc14"] is None
+            and _number(arrival["wheel_settled_seconds"]) == QUIET_SECONDS
+            and _number(arrival["settled_span_mm"]) == 0.
+            and 0 < post_edge == _number(arrival["wheel_span_mm"]) < SETTLING.max_travel_mm
+            and 0 <= reverse <= _REBOUND_MAX_MM and post_edge < forward <= MAX_FEED_MM - reverse
+            and abs(parked - wheel - forward) <= STOPPED_SPAN_MM):
+        raise CfsError("Inconsistent prior slot 3 arrival before neutral grip")
+    positions = [wheel, _number(cycle["grip_anchor"])]
+    for window in cycle["windows"].values():
+        if not (_number(window["seconds"]) >= QUIET_SECONDS and _number(window["span_mm"]) == 0.):
+            raise CfsError("Missing stationary pre-grip window")
+        positions.append(_number(window["wheel"]))
+    return positions
+
+
+def recover_partial_grip(record, layout):
+    """Accept only the thermal stop after 3 mm of E, before tension or PRINT."""
+    try:
+        data = _source(record, layout)
+        mmu = data["mmu"]
+        _failed(mmu, _THERMAL_FAULT)
+        load = mmu["cfs_load"]
+        cycle, arrival, grip = load["cycle"], load["arrival"], load["grip"]
+        # The saved temperature is the last valid reading before that step.
+        if not (load["trace"] == [] and load["motion_attempted"] is False and load["nozzle"] == {}
+                and set(grip) == {"extruded_mm", "temperature", "neutral", "neutral_to_tension"}
+                and type(grip["extruded_mm"]) is int and grip["extruded_mm"] == 3
+                and grip["neutral"] is False and grip["neutral_to_tension"] is False
+                and 258. <= _number(grip["temperature"]) <= 262.):
+            raise CfsError("Expected exactly three neutral grip steps and no CFS drive")
+        wheels = _previous_arrival(cycle, arrival)
+        checks, previous, now = data["checks"], _number(data["recorded"]), time.time()
+        if not isinstance(checks, list) or len(checks) != 2:
+            raise CfsError("Expected two subsequent neutral slot 3 checks")
+        for check, y in zip(checks, (303.5, 285.)):
+            printer = check["printer"]
+            _failed(printer["mmu"], _THERMAL_FAULT, require_selection=False)
+            when, watch = _number(check["recorded"]), printer["cfs_pc14_watch"]
+            if not (previous < when <= now and watch["available"] is True and watch["level"] is True
+                    and _number(watch["edge_count"]) == 0 and watch["edges"] == []):
+                raise CfsError("Stale grip check or interrupted PC14 presence")
+            previous = when
+            wheels.append(_stationary_reading(check, y=y, extrusion=3., buffer=0))
+        if max(wheels)-min(wheels) > STOPPED_SPAN_MM:
+            raise CfsError("Filament moved across the slot 3 grip checks")
+        return cycle.copy(), arrival.copy(), wheels[-1]
+    except (AttributeError, IndexError, KeyError, OverflowError, TypeError, ValueError) as error:
+        raise CfsError("Malformed slot 3 grip evidence") from error

@@ -406,8 +406,8 @@ def _reload(owner, adapter, deadline, *, check_boundary=None):
     _grip_and_purge(owner, adapter, deadline, check_boundary=check_boundary)
 
 
-def _grip_and_purge(owner, adapter, deadline, *, check_boundary):
-    """From a separately confirmed, compressed arrival. No feed or retract transport."""
+def _grip_and_purge(owner, adapter, deadline, *, check_boundary, neutral_grip=False):
+    """Grip a verified arrival. No feed or retract transport."""
     hw, clock = owner.host.hardware, owner.clock
     owner._active()
     adapter._require_parked(deadline)
@@ -416,13 +416,18 @@ def _grip_and_purge(owner, adapter, deadline, *, check_boundary):
         driver = NozzleDriver(session, PROFILE)
         if check_boundary is not None:
             check_boundary(Observation.ARRIVAL, driver, owner.result["wheel"])
-        owner.cycle["grip_anchor"] = _unchanged(owner, driver, owner.result["wheel"], 4, (1,))
+        owner.cycle["grip_anchor"] = _unchanged(owner, driver, owner.result["wheel"], 4, (0,) if neutral_grip else (1,))
+        if neutral_grip and abs(owner.cycle["grip_anchor"] - owner.result["wheel"]) > STOPPED_SPAN_MM:
+            raise CfsError("Slot 3 wheel moved before neutral grip")
         owner.cycle["stage"] = "grip"
-        owner._capture(driver, adapter, deadline)
+        owner._capture(driver, adapter, deadline, neutral_grip=neutral_grip)
         owner.refilled = True
         owner.previous_e = 0
-        owner.start_buffer = 0
+        owner.start_buffer = 2 if neutral_grip else 0
         owner.anchor = _steady_wheel(driver, clock, STOPPED_SPAN_MM)
+        if neutral_grip and (owner.grip.get("neutral_to_tension") is not True
+                             or abs(owner.anchor - owner.cycle["grip_anchor"]) > STOPPED_SPAN_MM):
+            raise CfsError("Missing stationary tension evidence before PRINT")
         owner.cycle["stage"] = "purge"
         owner._capture(driver, adapter, deadline, nozzle=link)
     owner._active()

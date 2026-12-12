@@ -172,6 +172,48 @@ and one exit to IDLE. A final OUTPUT confirmation and a new pinned
 check are required to report Loaded. Completion across two permits is a
 recovery, and leaves an uninterrupted cycle to be demonstrated.
 
+### Neutral buffer after cold homing
+
+During preparation for recovery on Johnny, compression released to neutral
+while homing. PC14 remained occupied and the wheel stayed within 0.001 mm
+of the previous check. The operator reported no handling. That change
+alone cannot demonstrate gear grip.
+
+The default continuation still requires compression. For this specific
+interrupted arrival, the operator can instead specify `--neutral-at-cutoff`
+with `after_arrival`. Both paths consume the same record. Require an untouched
+route and constant PC14, the same stationary wheel and slot 3 hub, and
+neutral readings before parking and over the bucket at Z40. Maintain
+supervision at both stops. Stop for unexpected movement, clicking,
+grinding, buckling, the wrong spool, continued drive into compression
+or a refill lasting over two seconds.
+
+With the box in IDLE and the nozzle at 260 °C, draw 1 mm at a time at
+1 mm/s until the buffer reaches tension. Stop at 26 mm even if tension
+never appears. Reject a transient, lost PC14, compression, wheel movement
+or missing tension. Only sustained tension after the draw permits PRINT.
+Hold the extruder still for the first 24–28 mm refill into compression.
+The first refill counts against the six-refill limit. Grip counts toward
+the 150 mm total. Require IDLE, a stationary wheel, neutral buffer,
+straight exit and the operator's OUTPUT observation before committing
+Loaded. The test cannot measure shaft speed or infer nozzle delivery.
+
+The first neutral-start attempt stopped after three 1 mm extruder steps.
+The temperature left the 258–262 °C capture band. Heat went off before
+PRINT, and the head exited straight to Y285 at Z40 after the operator
+checked clearance. Pinned checks on both sides of the exit showed neutral,
+PC14 still present and no measurable wheel movement within either check.
+
+The neutral grip now requires 15 continuous seconds inside the same
+temperature band before its first step. A single separately supervised
+`after_arrival --neutral-at-cutoff --from-partial-grip` continuation accepts
+only the private thermal failure record and its `thermal-hold.json` and
+`thermal-exit.json` checks, each under 30 minutes old. It rejects records
+with a previous partial-grip continuation, PRINT, a changed route or a
+different failure. The earlier arrival permit stays consumed. The 3 mm
+already commanded leave at most 23 mm of grip and 147 mm of combined
+grip and purge. A restarted Klippy reports only newly commanded E.
+
 ## Attended geared unload, reload and purge
 
 This is a separate slot 3 test on Johnny, using the operator-confirmed

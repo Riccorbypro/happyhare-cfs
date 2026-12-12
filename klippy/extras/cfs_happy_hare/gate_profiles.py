@@ -60,9 +60,14 @@ def _profile(row, *, incoming=False):
     expected = _FIELDS | {"status"} if incoming else _FIELDS
     if type(row) is not dict or row.keys() != expected:
         raise CfsError("Expected a complete CFS gate profile")
+    temp = row["temp"]
     if incoming:
         # Status belongs exclusively to the physical sensors.
         _integer(row["status"], -1, 2)
+        # Fluidd 1.38.2 can serialize edits from its temperature text field
+        # as strings. Only accept whole degrees within that editor's limits.
+        if type(temp) is str and re.fullmatch(r"[0-9]{3}", temp):
+            temp = _integer(int(temp), 100, 290)
     color = row["color"]
     if type(color) is not str:
         raise CfsError("Invalid CFS gate color")
@@ -75,7 +80,7 @@ def _profile(row, *, incoming=False):
         "material": _label(row["material"], 64),
         "color": color.lower(),
         "name": _label(row["name"], 128),
-        "temp": _integer(row["temp"], -1, 350),
+        "temp": _integer(temp, -1, 350),
         "speed_override": _integer(row["speed_override"], 10, 200),
     }
 

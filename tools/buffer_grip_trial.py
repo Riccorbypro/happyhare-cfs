@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 PHASES = ("baseline", "feed", "capture", "tension", "compression")
-JOHNNY_TRIAL_SLOT = 3
+K1_MAX_TRIAL_SLOT = 3
 PREREQUISITES = (
     "pinned_identity", "afc_disabled", "exclusive_bus", "mapped_with_motors_idle",
     "path_checked_free_before_capture", "motion_limits_enforced_by_actuators",
@@ -126,8 +126,8 @@ def evaluate(record):
             "Record the buffer calibration, witness locations and independent idle method")
     lane = record["lane"]
     require(type(lane) is int and 0 <= lane <= 3, "Select exactly one lane from 0 through 3")
-    require(origin != "supervised" or lane + 1 == JOHNNY_TRIAL_SLOT,
-            f"Johnny's supervised trial is restricted to physical slot {JOHNNY_TRIAL_SLOT}")
+    require(origin != "supervised" or lane + 1 == K1_MAX_TRIAL_SLOT,
+            f"The K1 Max supervised trial is restricted to physical slot {K1_MAX_TRIAL_SLOT}")
     mask = 1 << lane
     mapping = record["buffer_mapping"]
     require(set(mapping) == {"neutral", "tension", "compression"}

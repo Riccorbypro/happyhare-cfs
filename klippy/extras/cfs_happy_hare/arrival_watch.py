@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Passive Klippy edge history for Johnny's existing toolhead sensor."""
+"""Passive Klippy edge history for the existing K1 Max toolhead sensor."""
 
 from collections import deque
 

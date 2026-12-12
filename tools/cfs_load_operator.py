@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Run an attended Happy Hare slot 3 load step or round trip on Johnny."""
+"""Run an attended Happy Hare slot 3 load step or round trip on a K1 Max."""
 
 import argparse
 from hashlib import sha256
@@ -67,7 +67,7 @@ def _check_idle(state):
     if (state["webhooks"]["state"] != "ready" or state["print_stats"]["state"] != "standby"
             or state["pause_resume"]["is_paused"] is not False
             or state["virtual_sdcard"] != {"is_active": False, "file_path": None}):
-        raise RuntimeError("Johnny must be ready, idle and unpaused")
+        raise RuntimeError("The printer must be ready, idle and unpaused")
 
 
 def _preflight(sock, operation):

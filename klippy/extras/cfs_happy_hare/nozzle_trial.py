@@ -201,7 +201,7 @@ class NozzleDriver(Driver):
         self.mode(2)
 
 
-# Johnny's configured PC14-to-nozzle estimate, plus one small witness purge.
+# The K1 Max test configuration's PC14-to-nozzle estimate, plus one small witness purge.
 # Subtract every previously commanded millimetre of gear uptake.
 SENSOR_TO_NOZZLE = 72
 WITNESS_PRIME = 10

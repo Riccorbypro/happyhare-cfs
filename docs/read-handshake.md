@@ -1,6 +1,6 @@
-# Johnny’s read-only CFS handshake
+# Read-only CFS handshake on a K1 Max
 
-This procedure starts after explicit approval for installation and a read-only connection. It targets the original four-slot Creality CFS on Johnny at existing address 1. Keep the printer idle, heaters off, and the CFS stationary. Keep the box powered through cutover if possible so it can retain its assigned address. Reserve a separate approval for supervised motion.
+This procedure starts after explicit approval for installation and a read-only connection. The test system uses a K1 Max running a custom mainboard and standard Kalico firmware, with an original four-slot Creality CFS already assigned address 1. Keep the printer idle, heaters off, and the CFS stationary. Keep the box powered through cutover if possible so it can retain its assigned address. Reserve a separate approval for supervised motion.
 
 ## Prepare and transfer bus ownership
 

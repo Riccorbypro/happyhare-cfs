@@ -85,13 +85,39 @@ requires its own local permit and final operator observation.
    The adapter starts closed, the path starts unknown and normal motion
    stays locked. Run a native gate check.
 
-**Johnny deployment check.** The first gate read on Johnny with `8b1601a`
-succeeded and KlipperScreen showed the Happy Hare MMU menu. This check
+**K1 Max deployment check.** The test printer was a K1 Max running a
+custom mainboard and standard Kalico firmware. The first gate read with
+`8b1601a` succeeded and KlipperScreen showed the Happy Hare MMU menu. This check
 took place after AFC service removal and before the dedicated CFS button
 was removed. All four inlets were occupied. Only slot 3 was present at
 the hub. The buffer was neutral and PC14 detected filament. The path
 remained **Unknown** with normal motion locked. That reading cannot
 qualify a load or unload.
+
+## Happy Hare macro shortcuts
+
+The installer includes seven shortcuts in [mmu.cfg](../config/mmu.cfg).
+Each calls the same Klippy command as the native MMU panel. On an older
+installation, back up the config, update the driver, and copy only the
+missing `[gcode_macro MMU__...]` sections into `mmu/cfs/mmu.cfg`. Keep
+local sections and includes. Check for duplicate names before restarting
+Klippy with the printer idle. The full upstream `mmu_misc.cfg` also defines
+commands owned by this driver and would cause conflicts.
+
+| Shortcut | Action |
+| --- | --- |
+| `MMU__STATUS` | Show cached Happy Hare state without opening the port. |
+| `MMU__CHECK_GATE` | Read once. Optionally supply one selector such as `TOOL=2`, `GATE=0`, `TOOLS=0,2` or `GATES=1,3`. |
+| `MMU__SELECT_TOOL TOOL=0` | Preview the mapped spool, or select an enabled tool on a verified empty path. |
+| `MMU__HOME` | Check the virtual selector, optionally with `TOOL=0`. XYZ stays still. An empty path requires separate confirmation. |
+| `MMU__RECOVER` | Read the shared path and offer verification when the switches permit it. |
+| `MMU__LOAD` | **Moves and heats.** Load and purge the selected tool through `MMU_LOAD`. |
+| `MMU__UNLOAD` | **Moves and heats.** Run the guarded cut and rewind through `MMU_UNLOAD`. |
+
+Use `MMU_HELP` to list the bindings or `MMU_HELP CMD=MMU_CHECK_GATE`
+for one command. `MMU_ENCODER` reports the cached wheel position and
+sample age. Refresh with Check Gate if it expires. A single position
+cannot tell you whether a motor has stopped.
 
 ## What to try
 
@@ -106,6 +132,8 @@ qualify a load or unload.
    that gate shows **T2** with the default map. A custom map uses the first
    assigned tool. Use `MMU_SELECT TOOL=3` to choose a particular alias.
    A selection moves nothing. **Unknown** still means the path is unverified.
+   In native mode you can preview any mapped gate while the path is unknown.
+   Only an enabled gate can become a load target after verification.
    Read-only mode highlights the gate without selecting a tool.
 3. Open the gate map editor, edit the material, name, color or temperature
    and save. The profile temperature is a label. Editing it cannot set a
@@ -120,6 +148,8 @@ qualify a load or unload.
 | Reset gate map | `MMU_GATE_MAP RESET=1` | Replace saved profiles with the configured Happy Hare defaults |
 | Edit tool map | [Fluidd's three-line save](https://github.com/fluidd-core/fluidd/blob/v1.38.2/src/components/widgets/mmu/MmuEditTtgMapDialog.vue#L584-L601) | Save four tool assignments and group labels together. Clears the old highlight. |
 | Reset tool map | `MMU_TTG_MAP RESET=1` | Restore the configured tool map. Group labels stay unchanged. |
+| Set one assignment | `MMU_TTG_MAP TOOL=0 GATE=1` or `MMU_REMAP_TTG TOOL=0 GATE=1` | Save one assignment while idle without changing inlet status, gate groups or motion permissions. Unload first if a tool is loaded. |
+| Show manual mapping | `MMU_SLICER_TOOL_MAP DETAIL=1` | List the manual assignments. Automatic slicer mapping stays off. |
 | Print statistics | `MMU_STATS SHOWCOUNTS=1` | Session counters only. KlipperScreen's `MMU_STATS RESET=1` clears them when idle. |
 | Recover | `MMU_RECOVER` | Refresh sensors and report the path. No motor, state override, unlock or resume. |
 | Touchscreen pause | `MMU_PAUSE FORCE_IN_PRINT=1` | Lock the path through native pause without parking, restoring position or syncing a gear. A queued software command cannot replace a physical stop. |
@@ -131,6 +161,12 @@ qualify a load or unload.
 | [FlowGuard](flowguard.md) | `MMU_FLOWGUARD` or `MMU_SYNC_FEEDBACK` | Report the last stock refill observation and any latched fault. The native gauge is active during a supervised native purge or monitored SD print. |
 
 ### Touchscreen differences
+
+KlipperScreen can send `MMU_CHECK_GATE GATE=-1 QUIET=1` when nothing
+is selected. This refreshes every inlet without selecting a tool.
+**Home** checks the virtual selector. It cannot home the printer or clear
+a fault. **Reset** gives instructions for resetting one map or statistics
+at a time and leaves the current state intact.
 
 New installs include the shared hub reference. When upgrading an older
 installation, update the driver and add the following section once to
@@ -145,8 +181,12 @@ gate_homing_endstop: mmu_shared_exit
 Restart Klippy when the printer is idle. This tells KlipperScreen where
 to draw the shared hub. It does not home anything. In native mode the
 virtual selector reports ready through `mmu.is_homed` once the path has
-been independently verified and the controller is available. The printer's
-XYZ homing checks remain separate.
+been independently verified, XYZ is homed and the controller is available.
+You can use **Recover → Verify empty** before homing. The panel then
+shows **Unloaded** and keeps motion locked until XYZ is homed.
+After a native fault, wait for a quiet drive, idle printer and zero
+heater targets. **Check Gate** can show current readings without clearing
+the pause or certifying the path. See [recovery and its limits](native-commands.md#at-startup-and-after-restart).
 
 Use **MMU → More** to select and check a gate while the path is unknown. The
 [spool tray](https://github.com/moggieuk/KlipperScreen-Happy-Hare-Edition/blob/77e076c8a2bd669199a678887a2f6ec5368b8abf/panels/mmu_main.py#L2728-L2785)
@@ -308,8 +348,12 @@ Run another gate check when idle to refresh.
 
 An explicit gate check adds one address-1 BOX_STATE read after the
 identity and gate checks. A normal idle reply must have a valid CRC,
-status zero and four data bytes. Events including status `0x30`, faults
-and unexpected modes fail the check. Existing mode replies also update
+status zero and four data bytes. With an empty hub, one
+[completed insertion event](https://github.com/gitstonelabs/creality-cfs-klipper/blob/16309d8547215e8137b00e5037ea8ec61d6b2a6b/docs/protocol.md#L414)
+(`0x30` with exactly one phase 3 for an occupied inlet) requires a new
+idle reply and a recheck of both sensor banks. The event never supplies
+a temperature or idle reading. Other events, repeats, faults and
+unexpected modes fail the check. Existing mode replies also update
 the display during grip, purge and monitored SD printing without sending
 extra requests. Discovery, recovery and rewind preflight are unchanged.
 There is no background polling. Remove the option and restart to disable.

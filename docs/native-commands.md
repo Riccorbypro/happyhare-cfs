@@ -89,9 +89,9 @@ an empty path, confirm that the nozzle is clear of incompatible
 residue for the intended first load. If uncertain, leave motion locked.
 Neither PC14 nor the hub sensors can verify the inside of the nozzle.
 
-With a physically empty shared tube, stationary drive, safe homed XYZ,
-head in front of the service area, unobstructed cutter and bucket, and
-heater targets off, use **MMU → Recover**. When the readings are clear,
+With a physically empty shared tube, stationary drive and heater targets
+off, use **MMU → Recover**. This read works before homing XYZ.
+When the readings are clear,
 choose **Verify empty**. The console equivalent is `MMU_RECOVER LOADED=0`.
 That command represents the operator's empty-path check and independently
 verifies the pinned box, IDLE mode, empty hub, stable clear arrival switch,
@@ -99,6 +99,19 @@ released cutter, bypass, buffer and stationary wheel. It sends no motion
 or heat. A screen declaration of a tool, gate or loaded state cannot
 override the physical checks. A failed operation needs inspection and a
 restart before a new empty-path verification.
+
+With XYZ unhomed, a successful verification shows **Unloaded** with
+motion locked. The check has no movement adapter. Clear the plate, nozzle,
+cutter and bucket, then home the printer before any Load or tool change.
+The driver checks XYZ and the service route again before motion. A new
+toolhead switch transition invalidates the verified path.
+
+After a native fault, first confirm that the drive has stopped. **Check
+Gate** and **Check All Gates** can refresh sensors during a locked pause
+when the printer queue is idle, the heater targets are off, the adapter is
+free and no print or trial is active. The check preserves the fault and
+cannot change the path or enable recovery. A failed serial link still
+requires inspection and restart.
 
 ### Rewinding a known strand after restart
 
@@ -263,7 +276,9 @@ E. It never automatically returns XY to the previous position.
 
 ## Verification scope
 
-A supervised slot 3 test completed a hot cut, gear release and rewind.
+The test printer was a K1 Max running a custom mainboard and standard
+Kalico firmware. A supervised slot 3 test completed a hot cut, gear release
+and rewind.
 The normal reload reached the toolhead switch and received the stage 6
 reply. The encoder was still easing back at the settling deadline, so
 the driver paused before grip and purge. A later supervised load from

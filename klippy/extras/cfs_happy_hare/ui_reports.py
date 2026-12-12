@@ -4,6 +4,35 @@
 from .protocol import CfsError
 
 
+COMMAND_HELP = {
+    "MMU_HELP": "List the CFS command set and current motion lock",
+    "MMU_STATUS": "Show selection, path and controller status",
+    "MMU_LOAD": "Load and purge from a verified empty path with an enabled gate",
+    "MMU_UNLOAD": "Cut and rewind a verified loaded strand",
+    "MMU_CHANGE_TOOL": "Change a mapped tool through the guarded CFS sequence (also T0 to T3)",
+    "MMU_RECOVER": "Check the shared path. Confirm empty only after inspecting the path.",
+}
+PARAMETERS = {
+    "MMU_HELP": "[CMD=MMU_name] [PARAMS=1] [ALL=1]",
+    "MMU_STATUS": "[DETAIL=1] [SHOWCONFIG=1]",
+    "MMU_HOME": "[UNIT=ALL] [TOOL=0..3] [SKIP_HOMED=1]",
+    "MMU_CHECK_GATE": "[GATE=n | TOOL=n | GATES=0,1 | TOOLS=0,1 | ALL=1] [QUIET=1]",
+    "MMU_CHECK_GATES": "[QUIET=1]",
+    "MMU_SELECT": "GATE=n | TOOL=n [QUIET=1]",
+    "MMU_ENCODER": "[UNIT=0] [QUIET=1]",
+    "MMU_SENSORS": "[UNIT=0] [SENSOR=name]",
+    "MMU_GATE_MAP": "[DETAILS=1 | RESET=1]",
+    "MMU_TTG_MAP": "[DETAIL=1 | TOOL=n GATE=n | RESET=1]",
+    "MMU_SLICER_TOOL_MAP": "[DETAIL=1]",
+    "MMU_REMAP_TTG": "[DETAIL=1 | TOOL=n GATE=n | RESET=1]",
+    "MMU_STATS": "[SHOWCOUNTS=1 | RESET=1]",
+    "MMU_FLOWGUARD": "[ENABLE=0 | ENABLE=1]",
+    "MMU_LOAD": "[TOOL=n]",
+    "MMU_CHANGE_TOOL": "TOOL=n | GATE=n",
+    "MMU_RECOVER": "[TOOL=n GATE=n]",
+}
+
+
 def _state(value):
     return "unknown" if value is None else "triggered" if value else "open"
 

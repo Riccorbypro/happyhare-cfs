@@ -176,7 +176,7 @@ class ReadFirstCfs:
         if self.transport.read_until(self.clock.now() + duration) is not None:
             raise LinkError("Unexpected serial bytes in CFS quiet window")
 
-    def _query(self, request, validate):
+    def _query(self, request, validate, *, insert_events=()):
         deadline = self.clock.now() + REPLY_TIMEOUT
         wire = bytearray()
         try:
@@ -197,6 +197,10 @@ class ReadFirstCfs:
                     continue
                 if crc8(wire[2:-1]) != wire[-1]:
                     raise LinkError("Invalid CFS reply CRC")
+                if (request.function == wire[4] == 0x0a and wire[3] == 0x30
+                        and bytes(wire[5:-1]) in insert_events):
+                    self._require_quiet(REPLY_QUIET)
+                    return None
                 if wire[4] != request.function or wire[3] != 0:
                     raise LinkError(f"Unexpected CFS reply function 0x{wire[4]:02x} or status 0x{wire[3]:02x}")
                 data = bytes(wire[5:-1])

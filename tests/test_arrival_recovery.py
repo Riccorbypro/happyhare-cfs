@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Synthetic slot 3 history using Johnny's recorded post-6 encoder samples."""
+"""Synthetic slot 3 history using recorded K1 Max post-6 encoder samples."""
 
 import json
 import struct

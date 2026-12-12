@@ -73,7 +73,7 @@ local. These templates start with motion locked and the port closed.
 
 | File | Purpose |
 | --- | --- |
-| [mmu.cfg](../config/mmu.cfg) | Entry point with the unit, Fluidd cancel wrapper and three relative includes |
+| [mmu.cfg](../config/mmu.cfg) | Entry point with the unit, Fluidd cancel wrapper, [Happy Hare shortcuts](fluidd.md#happy-hare-macro-shortcuts) and three relative includes |
 | [mmu_hardware_cfs.cfg](../config/mmu_hardware_cfs.cfg) | Confirmed serial path, identity and switch pins |
 | [mmu_macro_vars.cfg](../config/mmu_macro_vars.cfg) | Cutter and purge coordinates, safe Y and Z, optional XYZ service limits |
 | [mmu_parameters_cfs.cfg](../config/mmu_parameters_cfs.cfg) | Tool mapping, gate profiles and optional native motion and FlowGuard settings |

@@ -34,12 +34,12 @@ from . import ui_reports
 OVERRIDES = ("PAUSE", "RESUME", "CLEAR_PAUSE", "CANCEL_PRINT", "M24", "SDCARD_PRINT_FILE")
 CANCEL_ALIAS = "_CFS_CANCEL_PRINT"
 CANCEL_HELP = "Cancel through Happy Hare without parking or restoring position"
-READ_COMMANDS = ("CFS_READ", "MMU_STATUS", "MMU_CHANGE_TOOL", "T0", "T1", "T2", "T3")
+READ_COMMANDS = ("CFS_READ", "MMU_STATUS", "MMU_HELP", "MMU_CHANGE_TOOL", "T0", "T1", "T2", "T3")
 SLOT3_COMMAND = "CFS_SUPERVISED_TRIAL"
 REWIND_CHECK = "CFS_REWIND_CHECK"
 LOCKED_COMMANDS = (
     {cls.CMD for cls in COMMAND_REGISTRY.values() if getattr(cls, "CMD", None)}
-    | {"__MMU_BOOTUP"}
+    | {"__MMU_BOOTUP", "MMU_FORM_TIP", "MMU_CALIBRATE_GATES"}
 ) - set(READ_COMMANDS) - set(OVERRIDES) - set(FILAMENT_COMMANDS) - set(GATE_COMMANDS)
 
 
@@ -238,13 +238,14 @@ class CfsReadOnlyController:
         for tool in range(self.num_gates):
             self.gcode.register_command(f"T{tool}", self.change_tool)
         for name in FILAMENT_COMMANDS:
-            self.gcode.register_command(name, self.translate_filament, desc="External Happy Hare CFS operation")
+            self.gcode.register_command(name, self.translate_filament, desc=ui_reports.COMMAND_HELP[name])
         for name in sorted(LOCKED_COMMANDS):
             self.gcode.register_command(name, self.reject_motion, desc=MOTION_LOCKED)
         for name, desc in GATE_COMMANDS.items():
             self.gcode.register_command(name, self.panel.command if self.panel else self.reject_motion,
                                         desc=desc if self.panel else MOTION_LOCKED)
         self.gcode.register_command("MMU_STATUS", self.report_status, desc="Report Happy Hare CFS state")
+        self.gcode.register_command("MMU_HELP", self.command_help, desc=ui_reports.COMMAND_HELP["MMU_HELP"])
         self.gcode.register_command("CFS_READ", self.read, desc="One-shot address-1 CFS identity and status read")
         if self.native:
             self.gcode.register_output_handler(self._fluidd_output)
@@ -338,6 +339,8 @@ class CfsReadOnlyController:
                 return commands.run(gcmd)
             except (OSError, ImportError) as error:
                 raise gcmd.error(str(error)) from error
+        if self.command_help(gcmd):
+            return
         if (self._fluidd is not None and gcmd.get_command() in ("MMU_LOAD", "MMU_UNLOAD")
                 and self._slot3_trial.state == "running"):
             return self.fluidd_button(gcmd)
@@ -464,7 +467,16 @@ class CfsReadOnlyController:
         self.psm.set_read_only_print_state("cancelled")
 
     def reject_motion(self, gcmd):
+        if self.panel and gcmd.get_command() == "MMU_RESET":
+            raise gcmd.error("Global reset unavailable. Use RESET=1 on MMU_GATE_MAP, MMU_TTG_MAP, "
+                             "MMU_ENDLESS_SPOOL or MMU_STATS separately. Path and locks unchanged.")
         if self.native:
+            if gcmd.get_command() in ("MMU_LED", "MMU_TEST_CONFIG"):
+                raise gcmd.error("CFS does not support LED effects or runtime test settings. "
+                                 "Use MMU_GATE_MAP to edit filament colours.")
+            if gcmd.get_command() in ("MMU_MOTORS_OFF", "MMU_SYNC_GEAR_MOTOR", "MMU_CALIBRATE_GATES",
+                                      "MMU_FORM_TIP", "MMU_SELECT_BYPASS"):
+                raise gcmd.error("Unavailable on the stock CFS virtual selector. Use MMU_HELP for supported commands.")
             if gcmd.get_command() in ("MMU_PRELOAD", "MMU_EJECT"):
                 raise gcmd.error("CFS slot preload and ejection are unavailable. Use MMU_CHECK_GATES to read the inlets.")
             if gcmd.get_command() in ("MMU_UNLOCK", "RESUME"):
@@ -590,10 +602,45 @@ class CfsReadOnlyController:
 
     def locked(self):
         if self.native:
-            return self.print_job is not None or self.selection.path == Path.UNKNOWN
+            return self.print_job is not None or self.selection.path == Path.UNKNOWN or not self.native.xyz_homed()
         return self._motion is None or self._motion.motion_locked
 
+    def command_help(self, gcmd):
+        name = gcmd.get_command()
+        keys = set(gcmd.get_command_parameters())
+        if name != "MMU_HELP" and "HELP" not in keys:
+            return False
+        if re.split(r"[;#]", gcmd.get_commandline(), maxsplit=1)[0].count("=") != len(keys):
+            raise gcmd.error("Specify each help option only once")
+        commands = dict(ui_reports.COMMAND_HELP)
+        if self.panel:
+            commands.update(GATE_COMMANDS)
+        if name == "MMU_HELP":
+            if keys - {"CMD", "ALL", "PARAMS"}:
+                raise gcmd.error("Use MMU_HELP [CMD=MMU_name] [ALL=1] [PARAMS=1]")
+            detail = gcmd.get_int("PARAMS", 0, minval=0, maxval=1)
+            show_all = gcmd.get_int("ALL", 0, minval=0, maxval=1)
+            name = gcmd.get("CMD", "").upper()
+            if "CMD" in keys and not name:
+                raise gcmd.error("Provide an MMU command name")
+        else:
+            if keys != {"HELP"} or gcmd.get("HELP") != "1":
+                raise gcmd.error("Use HELP=1 on its own")
+            detail = True
+        if name and name not in commands:
+            raise gcmd.error("Unsupported CFS command. Use MMU_HELP for available commands.")
+        names = [name] if name else sorted(commands)
+        lines = [("CFS motion locked" if self.locked() else "Native CFS commands ready")
+                 + ". Tool numbers and gates start at 0."]
+        for key in names:
+            args = ui_reports.PARAMETERS.get(key, "") if name or detail or show_all else ""
+            lines.append(f"{key} {args}  {commands[key]}")
+        gcmd.respond_info("\n".join(lines))
+        return True
+
     def report_status(self, gcmd):
+        if self.command_help(gcmd):
+            return
         keys = set(gcmd.get_command_parameters())
         if (keys - {"DETAIL", "SHOWCONFIG"}
                 or re.split(r"[;#]", gcmd.get_commandline(), maxsplit=1)[0].count("=") != len(keys)):

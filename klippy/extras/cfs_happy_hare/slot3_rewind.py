@@ -14,7 +14,7 @@ SLOT3 = 0x04
 QUIET_SECONDS = 1.0
 POLL_SECONDS = 0.1
 MAX_SAMPLE_GAP = 0.35
-# Johnny's largest observed change between first reply and the later stopped
+# The largest change observed on the K1 Max between first reply and the later stopped
 # samples was 0.00232 mm. Compare the entire span, never just adjacent pairs.
 STOPPED_SPAN_MM = 0.003
 

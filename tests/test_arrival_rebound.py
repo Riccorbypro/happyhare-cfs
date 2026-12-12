@@ -14,7 +14,7 @@ from klippy.extras.cfs_happy_hare.protocol import CfsError, ReplyTimeout
 from sim import SimClock
 
 
-# Johnny's PC14-relative wheel replies through the final recorded sample.
+# K1 Max PC14-relative wheel replies through the final recorded sample.
 RECORDED = (
     (.105263, -267.1751099), (.215605, -267.3399353), (.324270, -267.3281250),
     (.431652, -267.3233948), (.543608, -267.3210144), (.650735, -267.3186646),

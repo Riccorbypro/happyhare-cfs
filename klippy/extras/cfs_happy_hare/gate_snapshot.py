@@ -10,6 +10,7 @@ from .rewind_check import BUFFER, INLET, WHEEL, _RewindCheckSerial
 
 
 BOX_STATE = Frame(ADDRESS, REQUEST, Command.BOX_STATE)
+INSERT_COMPLETE = tuple(bytes(3 if n == gate else 0 for n in range(4)) for gate in range(4))
 
 
 class _GateAirSerial(_RewindCheckSerial):
@@ -100,9 +101,20 @@ def read_gates(cfs, *, internal_air=False, rfid_gate=None):
                 cfs.transport = serial_type(cfs.path, cfs.clock, cfs.opener)
             snapshot = _read_snapshot(cfs, rfid_gate)
             if internal_air:
-                # _query validates address, CRC, function and success status.
-                # In particular, 0x30 reports events, not temperature/humidity.
-                snapshot["box_state"] = cfs._query(BOX_STATE, lambda data: len(data) == 4 and data[3] == 0)
+                # One completed insertion can occupy the event channel. Never
+                # use its slot bytes as climate or IDLE. Require a fresh reply.
+                events = () if snapshot["hub_mask"] else tuple(
+                    event for gate, event in enumerate(INSERT_COMPLETE) if snapshot["inlet_mask"] & slot_mask(gate))
+
+                def idle(data):
+                    return len(data) == 4 and data[3] == 0
+
+                box = cfs._query(BOX_STATE, idle, insert_events=events)
+                if box is None:
+                    box = cfs._query(BOX_STATE, idle)
+                    for frame, mask in ((INLET, snapshot["inlet_mask"]), (CONNECTIONS, 0)):
+                        cfs._query(frame, lambda data: data == bytes([mask]))
+                snapshot["box_state"] = box
         finally:
             cfs.close()
         if cfs.state == "stopped":

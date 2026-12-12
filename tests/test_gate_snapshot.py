@@ -169,6 +169,29 @@ class GateSnapshotTests(unittest.TestCase):
                 read_gates(cfs, internal_air=True)
             self.assertNotIn(AIR_READ, port.writes)
 
+    def test_insert_notification_requires_independent_idle_and_unchanged_banks(self):
+        inserted = Frame(1, 0x30, 10, bytes([0, 0, 3, 0])).encode()
+        for fault in ("none", "repeat", "other_slot", "occupied", "bad_crc", "changed", "multiple", "timeout"):
+            with self.subTest(fault=fault):
+                cfs, port = self.fixture(inlet=11 if fault == "other_slot" else 15, hub=4 if fault == "occupied" else 0)
+                port.requests = REQUESTS + (AIR_READ, AIR_READ, INLET, TX[2])
+                event = inserted
+                if fault == "bad_crc":
+                    event = inserted[:-1]+bytes([inserted[-1] ^ 1])
+                if fault == "multiple":
+                    event = Frame(1, 0x30, 10, bytes([3, 0, 3, 0])).encode()
+                idle = {"repeat": inserted, "timeout": None}.get(fault, AIR_REPLY)
+                hub = Frame(1, 0, 8, b"\x04").encode() if fault == "changed" else port.replies[-1]
+                port.replies.extend((event, idle, port.replies[-2], hub))
+                if fault == "none":
+                    self.assertEqual(read_gates(cfs, internal_air=True)["box_state"], bytes([26, 28, 0, 0]))
+                    self.assertEqual(port.writes, list(port.requests))
+                else:
+                    with self.assertRaises(CfsError):
+                        read_gates(cfs, internal_air=True)
+                    self.assertEqual(cfs.state, "failed")
+                self.assertEqual(port.closed, 1)
+
     def test_air_read_rejects_events_faults_corruption_and_wrong_mode(self):
         normal = bytes([26, 28, 0, 0])
         for reply in (None, AIR_REPLY + AIR_REPLY, AIR_REPLY[:-1]+b"\0",

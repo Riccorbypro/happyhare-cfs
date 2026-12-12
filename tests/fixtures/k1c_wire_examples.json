@@ -1,5 +1,5 @@
 {
-  "profile": "Published K1C / original-CFS framing examples, not a capture from Johnny",
+  "profile": "Published K1C / original-CFS framing examples from upstream sources",
   "source": "https://github.com/tomaspakosta/k1c-cfs-klipper/blob/127ed025d8e53ba3fbeeab8c7f4a1e0b3c60466e/tests/test_protocol.py",
   "provenance": "First three examples attributed upstream to ityshchenko/klipper-cfs interceptty captures. Last four from the upstream K1C testing. GPL-3.0-only.",
   "frames": [

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Independent, single-use permits for Johnny's supervised slot 3 load."""
+"""Independent, single-use permits for a supervised K1 Max slot 3 load."""
 
 from collections import deque
 from dataclasses import dataclass
@@ -161,7 +161,7 @@ class AttendedLoad:
     def _print_idle(self):
         return self._status("print_stats")["state"] == "standby"
 
-    def _guard(self):
+    def _guard(self, *, require_xyz=True):
         host = self.host
         bypass = host.cfs_inputs.get("bypass_runout_pin")
         if (host._motion is not None or host.pause_resume.is_paused
@@ -172,7 +172,7 @@ class AttendedLoad:
                 or self._status("heater_bed")["target"] != 0
                 or self._status("extruder")["target"] != (self.heat_target if self.heating else 0)
                 or (not self.cutting and host.cfs_inputs["cutter_pin"].level is not False)
-                or not set("xyz").issubset(self._status("toolhead")["homed_axes"])):
+                or (require_xyz and not set("xyz").issubset(self._status("toolhead")["homed_axes"]))):
             raise CfsError("Lost idle, homing, cutter, bypass, heat or tool map conditions")
         if self.parked is not None and tuple(self.head.get_position()[:3]) != self.parked:
             raise CfsError("Bucket position changed")

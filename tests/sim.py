@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Deterministic Johnny-profile simulation. All identity and motion values are synthetic."""
+"""Deterministic K1 Max simulation. All identity and motion values are synthetic."""
 
 from collections import deque
 from dataclasses import dataclass, field

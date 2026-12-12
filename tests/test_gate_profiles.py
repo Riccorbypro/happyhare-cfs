@@ -27,6 +27,18 @@ class GateMapTests(unittest.TestCase):
         self.assertEqual(parse_map(text), {2: PROFILE, 0: dict(PROFILE, color="1122ab")})
         self.assertEqual(parse_map("  { 1 : " + ROW + " }  "), {1: PROFILE})
 
+    def test_fluidd_edited_temperature_can_be_quoted(self):
+        for temp in (100, 260, 290):
+            with self.subTest(temp=temp):
+                edited = ROW.replace("260", f"'{temp}'")
+                rows = parse_map("{0: " + ROW + ",2: " + edited + "}")
+                self.assertEqual(rows, {0: PROFILE, 2: dict(PROFILE, temp=temp)})
+                self.assertIs(type(rows[2]["temp"]), int)
+        for value in ("", "-1", "0", "99", "099", "291", "350", "0260", "+260", "260.0",
+                      " 260", "260 ", "2e2", "2_6", "\uff12\uff16\uff10", "260;G28"):
+            with self.subTest(value=value), self.assertRaises(CfsError):
+                parse_map("{2: " + ROW.replace("260", f"'{value}'") + "}")
+
     def test_all_sensor_codes_and_unknown_placeholders(self):
         empty = dict(PROFILE, spool_id=0, material="", color="", name="", temp=-1, speed_override=10)
         rows = {gate: dict(empty, status=gate-1, name="Unknown", material="Unknown") for gate in range(4)}
@@ -46,8 +58,8 @@ class GateMapTests(unittest.TestCase):
 
     def test_numeric_type_and_range_checks(self):
         for key, bad_values in {
-            "status": (-2, 3, True), "temp": (-2, 351, False, 260.5, "260"),
-            "speed_override": (9, 201, 100.0), "spool_id": (-2, 2**53, 3.5, True),
+            "status": (-2, 3, True, "1"), "temp": (-2, 351, False, 260.5, "351"),
+            "speed_override": (9, 201, 100.0, "100"), "spool_id": (-2, 2**53, 3.5, True, "260"),
             "color": ("12345", "1234567", "00GG8822", "#123456", " FFFFFF", 123456),
             "material": (None, "X"*65), "name": ("A"*129, 3),
         }.items():
@@ -100,7 +112,8 @@ class ProfileStorageTests(unittest.TestCase):
         save_profiles(self.target, self.rows)
         before = self.target.read_bytes()
         for bad in (None, [], {True: PROFILE}, {"1": PROFILE}, {4: PROFILE}, {0: dict(PROFILE, status=1)},
-                    {0: dict(PROFILE, spool_id=True)}, {1: dict(PROFILE, name="X;M112")}):
+                    {0: dict(PROFILE, spool_id=True)}, {1: dict(PROFILE, name="X;M112")},
+                    {2: dict(PROFILE, temp="260")}):
             with self.subTest(bad=bad), self.assertRaises(CfsError):
                 save_profiles(self.target, bad)
         self.assertEqual(self.target.read_bytes(), before)
@@ -112,6 +125,7 @@ class ProfileStorageTests(unittest.TestCase):
                     original.replace(b'"gates":', b'"gates":{}, "gates":'),
                     original.replace(b'"temp":', b'"temp":-1, "temp":'),
                     original.replace(b'"temp":', b'"status": 0, "temp":'),
+                    original.replace(b'"temp": 260', b'"temp": "260"'),
                     original.replace(b'"temp": 260', b'"temp": false')):
             self.target.write_bytes(raw)
             with self.subTest(prefix=raw[:32]):

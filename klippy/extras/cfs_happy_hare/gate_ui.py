@@ -15,13 +15,16 @@ from . import ui_reports
 
 
 COMMANDS = {
+    "MMU_HOME": "Check the virtual CFS selector without moving XYZ or filament",
+    "MMU_ENCODER": "Report the cached CFS wheel reading without resetting it",
     "MMU_SENSORS": "Report cached CFS switches and local input levels without opening the adapter",
     "MMU_CHECK_GATE": "Read the pinned CFS inlet, hub, buffer and wheel sensors without moving",
     "MMU_CHECK_GATES": "Refresh all four CFS gates without moving",
     "MMU_NFC": "Show last RFID result or read one CFS cache with GATE=0..3 without spinning",
     "MMU_SELECT": "Select a CFS gate in the MMU panel without moving filament",
     "MMU_GATE_MAP": "Show or edit CFS gate profiles without changing sensor status or heater targets",
-    "MMU_SLICER_TOOL_MAP": "Begin a manual Fluidd tool map update",
+    "MMU_SLICER_TOOL_MAP": "Show the manual assignments or begin a Fluidd tool map update",
+    "MMU_REMAP_TTG": "Show or change a manual tool assignment",
     "MMU_TTG_MAP": "Show, save or reset the manual CFS tool map",
     "MMU_ENDLESS_SPOOL": "Save gate groups with the Fluidd map, without automatic substitution",
     "MMU_STATS": "Report MMU checks and supervised command counts since startup",
@@ -29,7 +32,7 @@ COMMANDS = {
     "MMU_FLOWGUARD": "Show or enable CFS bang-bang monitoring for native purge and print",
     "MMU_SYNC_FEEDBACK": "Show stock CFS dual-switch feedback without moving the drive",
 }
-MAP_COMMANDS = ("MMU_SLICER_TOOL_MAP", "MMU_TTG_MAP", "MMU_ENDLESS_SPOOL")
+MAP_COMMANDS = ("MMU_SLICER_TOOL_MAP", "MMU_TTG_MAP", "MMU_ENDLESS_SPOOL", "MMU_REMAP_TTG")
 SNAPSHOT_SECONDS = 120.
 FIELDS = {"name": "gate_filament_name", "material": "gate_material", "color": "gate_color",
           "temp": "gate_temperature", "spool_id": "gate_spool_id", "speed_override": "gate_speed_override"}
@@ -115,6 +118,8 @@ class GatePanel:
         if not loaded and (self.map_path is None or (path != FilamentPath.UNKNOWN and not empty)):
             raise CfsError("CFS tool mapping needs a config directory and no loaded path")
         cmd = gcmd.get_command()
+        if cmd == "MMU_REMAP_TTG":
+            cmd = "MMU_TTG_MAP"
         if re.split(r"[;#]", gcmd.get_commandline(), maxsplit=1)[0].count("=") != len(keys):
             raise CfsError("Specify each mapping option only once")
         if pending is None and not loaded and cmd == "MMU_ENDLESS_SPOOL" and "ENABLE" in keys:
@@ -146,6 +151,11 @@ class GatePanel:
                 return
         elif loaded:
             raise CfsError("While loaded, submit the complete unchanged Fluidd tool map and gate groups")
+        elif pending is None and cmd == "MMU_TTG_MAP" and keys - {"QUIET"} == {"TOOL", "GATE"}:
+            gcmd.get_int("QUIET", 0, minval=0, maxval=1)
+            tool = gcmd.get_int("TOOL", minval=0, maxval=3)
+            mapping, groups = list(self.host.ttg_map), self.groups
+            mapping[tool] = gcmd.get_int("GATE", minval=0, maxval=3)
         elif (pending is None and cmd == "MMU_TTG_MAP" and
               re.fullmatch(r"MMU_TTG_MAP MAP=[0-3](,[0-3]){3} QUIET=1", gcmd.get_commandline())):
             mapping, groups = self._four(gcmd.get("MAP")), self.groups
@@ -166,6 +176,8 @@ class GatePanel:
             gcmd.respond_info("Manual map saved. Supervised slot 3 requires the 0,1,2,3 map.")
         elif mapping is None and cmd == "MMU_TTG_MAP":
             gcmd.respond_info("Restored configured tool assignments. Gate groups unchanged.")
+        elif cmd == "MMU_TTG_MAP" and "TOOL" in keys and gcmd.get("QUIET", "0") == "0":
+            gcmd.respond_info(ui_reports.mapping(self.host, False))
 
     def _discard_edit(self, eventtime=None):
         self.pending = None
@@ -186,11 +198,21 @@ class GatePanel:
         return (trial.state == "unavailable" or
                 (trial.state == "complete" and self.host._fluidd is not None and not trial.busy))
 
-    def _require_idle(self, *, check=False):
+    def _require_idle(self, *, check=False, diagnostic=False):
         host = self.host
         host._require_slot3_host_idle()
         eligible = self._can_read() if check else host._slot3_trial.state == "unavailable"
-        if (host.pause_resume.is_paused or not eligible
+        if host.pause_resume.is_paused:
+            if not (diagnostic and host.native and host.native.failed and not host.flowguard.active):
+                raise CfsError("CFS paused. Only idle native gate diagnostics are available")
+            now = host.reactor.monotonic()
+            printed, estimated, empty = host.printer.lookup_object("toolhead").check_busy(now)
+            if (not empty or not printed < estimated
+                    or host.printer.lookup_object("idle_timeout").get_status(now)["state"] not in ("Idle", "Ready")
+                    or any(host.printer.lookup_object(obj).get_status(now)["target"] != 0
+                           for obj in ("extruder", "heater_bed"))):
+                raise CfsError("Paused gate checks need a stationary printer with heaters off")
+        if (not eligible
                 or host.cfs.state not in ("unread", "matched")
                 or host.hardware.motion_transport is not None):
             raise CfsError("CFS gate controls require an idle, locked controller without a trial")
@@ -203,13 +225,15 @@ class GatePanel:
         try:
             command = gcmd.get_command()
             keys = set(gcmd.get_command_parameters())
+            if self.host.command_help(gcmd):
+                return
             if command == "MMU_NFC" and keys <= {"DETAILS"}:
                 gcmd.get_int("DETAILS", 0, minval=0, maxval=1)
                 current = self.status(self.host.reactor.monotonic())["cfs_gates"]
                 gcmd.respond_info(self._rfid_report(current.get("rfid")))
                 return
-            if (command == "MMU_SENSORS" or command == "MMU_GATE_MAP" and keys <= {"DETAILS"}
-                    or command == "MMU_TTG_MAP" and keys <= {"DETAIL"}
+            if (command in ("MMU_SENSORS", "MMU_ENCODER") or command == "MMU_GATE_MAP" and keys <= {"DETAILS"}
+                    or command in ("MMU_TTG_MAP", "MMU_REMAP_TTG", "MMU_SLICER_TOOL_MAP") and keys <= {"DETAIL"}
                     or command == "MMU_ENDLESS_SPOOL" and not keys):
                 self._report(gcmd, command, keys)
                 return
@@ -250,7 +274,8 @@ class GatePanel:
                 return
             if command in MAP_COMMANDS:
                 self._block_loaded_map()
-            self._require_idle(check=command in ("MMU_CHECK_GATE", "MMU_CHECK_GATES", "MMU_RECOVER"))
+            diagnostic = command in ("MMU_CHECK_GATE", "MMU_CHECK_GATES")
+            self._require_idle(check=diagnostic or command == "MMU_RECOVER", diagnostic=diagnostic)
             if (self.host.native and self.host.native.empty_prompt
                     and command not in ("MMU_CHECK_GATE", "MMU_CHECK_GATES")):
                 raise CfsError("Close the empty-path prompt before changing the MMU selection or map")
@@ -262,6 +287,8 @@ class GatePanel:
                 self._check(gcmd, rfid_gate=gcmd.get_int("GATE", minval=0, maxval=3))
             elif command == "MMU_RECOVER":
                 self._recover(gcmd, keys)
+            elif command == "MMU_HOME":
+                self._home(gcmd, keys)
             elif command == "MMU_GATE_MAP":
                 self._edit(gcmd, keys)
             elif command == "MMU_SELECT":
@@ -279,21 +306,67 @@ class GatePanel:
                 if self.host.native:
                     self.host.native.select(gate, tool)
                 self.target = gate
-                if not quiet:
+                if self.host.native and gate not in self.host.native.gates:
+                    gcmd.respond_info(f"CFS slot {gate+1} selected for display only. Motion disabled for this gate.")
+                elif not quiet:
                     gcmd.respond_info(f"CFS slot {self.target+1} selected in the panel. Filament path unchanged.")
-            elif command == "MMU_CHECK_GATE" or (command == "MMU_CHECK_GATES" and not keys):
-                checked_gate = None
-                if keys:
-                    gcmd.get_int("QUIET", 0, minval=0, maxval=1)
-                    if keys - {"QUIET"} == {"GATE"}:
-                        checked_gate = gcmd.get_int("GATE", minval=0, maxval=3)
-                    elif keys - {"QUIET"} != {"ALL"} or gcmd.get("ALL") != "1":
-                        raise CfsError("Choose one gate or check all gates")
-                self._check(gcmd, checked_gate)
+            elif diagnostic:
+                self._check_targets(gcmd, keys)
             else:
                 raise CfsError("Use MMU_CHECK_GATE or MMU_CHECK_GATES without arguments")
         except (CfsError, OSError, ImportError) as error:
             raise gcmd.error(str(error)) from error
+
+    def _home(self, gcmd, keys):
+        host = self.host
+        if (keys - {"UNIT", "SKIP_HOMED", "TOOL"}
+                or re.split(r"[;#]", gcmd.get_commandline(), maxsplit=1)[0].count("=") != len(keys)
+                or gcmd.get("UNIT", "0").lower() not in ("0", "all", host.mmu_machine.units[0].name.lower())):
+            raise CfsError("Use MMU_HOME [UNIT=ALL] [SKIP_HOMED=1] [TOOL=0..3]")
+        tool = gcmd.get_int("TOOL", None, minval=0, maxval=3)
+        if gcmd.get_int("SKIP_HOMED", 0, minval=0, maxval=1) and host.native and not host.locked():
+            gcmd.respond_info("Virtual selector already homed. Selection unchanged.")
+            return
+        if tool is not None and (not host.native or host.selection.path == FilamentPath.LOADED):
+            raise CfsError("Cannot select a tool while loaded or without a native selector")
+        self._check(gcmd)
+        if tool is not None:
+            gate = host.ttg_map[tool]
+            host.native.select(gate, tool)
+            self.target = gate
+        gcmd.respond_info("Virtual selector checked. No XYZ homing or filament motion.")
+        if host.selection.path == FilamentPath.UNKNOWN:
+            gcmd.respond_info("Path unknown. Motion stays locked until independent path verification.")
+            if host.native:
+                host.native.offer_empty(self.snapshot)
+
+    def _check_targets(self, gcmd, keys):
+        if re.split(r"[;#]", gcmd.get_commandline(), maxsplit=1)[0].count("=") != len(keys):
+            raise CfsError("Specify each gate check option only once")
+        quiet = gcmd.get_int("QUIET", 0, minval=0, maxval=1)
+        selectors = keys - {"QUIET"}
+        if not selectors or (selectors == {"ALL"} and gcmd.get("ALL") == "1"):
+            return self._check(gcmd)
+        if len(selectors) != 1 or gcmd.get_command() != "MMU_CHECK_GATE":
+            raise CfsError("Choose one of GATE, GATES, TOOL, TOOLS or ALL=1")
+        key = selectors.pop()
+        value = gcmd.get(key)
+        # KlipperScreen sends the unknown sentinel until the first selection.
+        if (key == "GATE" and value == "-1" and quiet and self.target == TOOL_GATE_UNKNOWN
+                and self.host.selection.gate is None):
+            return self._check(gcmd)
+        if (key not in ("GATE", "GATES", "TOOL", "TOOLS")
+                or not re.fullmatch(r"[0-3](,[0-3]){0,3}" if key.endswith("S") else r"[0-3]", value)):
+            raise CfsError("Use CFS gates or tools numbered 0 to 3")
+        numbers = [int(i) for i in value.split(",")]
+        if len(set(numbers)) != len(numbers):
+            raise CfsError("Specify each gate or tool only once")
+        gates = sorted({self.host.ttg_map[i] if key.startswith("TOOL") else i for i in numbers})
+        # All inlet and hub bits come from one snapshot, including tool aliases.
+        self._check(gcmd, gates[0] if len(gates) == 1 else None)
+        if not quiet and key != "GATE":
+            levels = self.snapshot["inlet_present"]
+            gcmd.respond_info(", ".join(f"Gate {g} inlet {'present' if levels[g] else 'clear'}" for g in gates))
 
     def _report(self, gcmd, command, keys):
         if re.split(r"[;#]", gcmd.get_commandline(), maxsplit=1)[0].count("=") != len(keys):
@@ -304,8 +377,21 @@ class GatePanel:
         elif command == "MMU_GATE_MAP":
             details = gcmd.get_int("DETAILS", 0, minval=0, maxval=1)
             result = ui_reports.gates(self.host, self.status(now), details)
-        elif command == "MMU_TTG_MAP":
+        elif command == "MMU_ENCODER":
+            if (keys - {"UNIT", "QUIET"}
+                    or gcmd.get("UNIT", "0").lower() not in ("0", "all", self.host.mmu_machine.units[0].name.lower())):
+                raise CfsError("Use MMU_ENCODER [UNIT=0] [QUIET=1]. CFS encoder resets are unavailable.")
+            quiet = gcmd.get_int("QUIET", 0, minval=0, maxval=1)
+            sample = self.status(now)["cfs_gates"]
+            result = "No fresh encoder reading. Use MMU_CHECK_GATES."
+            if sample:
+                result = f"CFS wheel {sample['wheel']:.6f} mm, sampled {int(now-sample['captured_at'])} s ago."
+                if not quiet:
+                    result += " A single reading cannot establish a motor stop."
+        elif command in ("MMU_TTG_MAP", "MMU_SLICER_TOOL_MAP", "MMU_REMAP_TTG"):
             result = ui_reports.mapping(self.host, gcmd.get_int("DETAIL", 0, minval=0, maxval=1))
+            if command == "MMU_SLICER_TOOL_MAP":
+                result = "Manual assignments. Slicer automapping disabled.\n" + result
         else:
             result = f"Automatic gate switching disabled. Gate groups {self.host.gate_maps.endless_spool_groups}"
         gcmd.respond_info(result)
@@ -348,6 +434,8 @@ class GatePanel:
     def route(self):
         host = self.host
         parts = ["Path " + host.selection.path.name.lower()]
+        if host.native and host.selection.path == FilamentPath.EMPTY and not host.native.xyz_homed():
+            parts.append("Home XYZ before loading")
         slot = self._loaded_slot()
         if slot is not None:
             parts.append(f"Loaded CFS slot {slot}")
@@ -404,13 +492,14 @@ class GatePanel:
 
     def _check(self, gcmd, checked_gate=None, *, rfid_gate=None):
         self.snapshot = None
-        air = self.host.air if gcmd.get_command() in ("MMU_CHECK_GATE", "MMU_CHECK_GATES") else None
+        diagnostic = gcmd.get_command() in ("MMU_CHECK_GATE", "MMU_CHECK_GATES")
+        air = self.host.air if diagnostic else None
         if air:
             air.clear()
         try:
             reading = read_gates(self.host.hardware, internal_air=bool(air), rfid_gate=rfid_gate)
-            self._require_idle(check=True)
-            if self.host.native:
+            self._require_idle(check=True, diagnostic=diagnostic)
+            if self.host.native and not self.host.native.failed:
                 self.host.native.check_snapshot(reading)
             elif self.host._fluidd:
                 self.host._fluidd.check_snapshot(reading)
@@ -424,6 +513,8 @@ class GatePanel:
         if checked_gate is not None:
             reading["checked_gate"] = checked_gate
         self.publish(reading)
+        if self.host.pause_resume.is_paused:
+            gcmd.respond_info("Gate diagnostics only. Pause and motion lock remain in effect.")
         gcmd.respond_info(self.route())
         gcmd.respond_info(self.describe(self.host.reactor.monotonic()))
 

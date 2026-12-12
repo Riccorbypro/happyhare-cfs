@@ -375,7 +375,7 @@ def _print_job_runout(owner):
     name = key.split(maxsplit=1)[1]
     sensor = owner._status(key)
     if name != "toolhead_sensor" or sensor["enabled"] is not True:
-        raise CfsError("Expected the enabled Johnny toolhead sensor")
+        raise CfsError("The configured toolhead sensor must be enabled")
     prior = int(sensor["smart"])
     try:
         owner.host.gcode.run_script_from_command("SET_FILAMENT_SENSOR SENSOR=toolhead_sensor SMART=1")

@@ -118,9 +118,9 @@ class NativeCommands:
             raise CfsError("The CFS path changed outside Happy Hare. Inspect the path before restarting")
 
     def select(self, gate, tool):
-        if gate not in self.gates:
-            raise CfsError("This gate is not enabled for native CFS operation")
         saved = self.host.selection
+        if self.failed or self.current:
+            raise CfsError("CFS operation active or locked after interruption")
         if saved.path == Path.LOADED:
             raise CfsError("Use MMU_CHANGE_TOOL to change a loaded tool")
         if tool is None:
@@ -128,8 +128,15 @@ class NativeCommands:
         if tool is None:
             raise CfsError("No Happy Hare tool maps to this gate")
         if saved.path == Path.EMPTY:
+            if gate not in self.gates:
+                raise CfsError("This gate is not enabled for native CFS operation")
             self.host.commit(Selection(Path.EMPTY, tool, gate), keep_snapshot=True)
         self.host.panel.target_tool = tool
+
+    def _recovery_target(self):
+        # A preview of a disabled gate must never become a load target.
+        tool = self.host.panel.target_tool
+        return tool if tool is not None and self.host.ttg_map[tool] in self.gates else None
 
     def offer_empty(self, reading, tool=None):
         host = self.host
@@ -139,7 +146,7 @@ class NativeCommands:
         # Fluidd's Recover dialog can name a different tool (even an alias
         # of the same gate). Keep that choice local to this prompt until
         # the independent empty-path verification actually succeeds.
-        self.empty_tool = host.panel.target_tool if tool is None else tool
+        self.empty_tool = self._recovery_target() if tool is None else tool
         if self.empty_tool is not None and host.ttg_map[self.empty_tool] not in self.gates:
             raise CfsError("Select a tool mapped to an enabled native CFS gate")
         title = "Verify the empty Happy Hare path"
@@ -154,13 +161,19 @@ class NativeCommands:
             host.gcode.respond_info("action:prompt_" + part)
 
     def confirm_empty(self):
-        tool = self.host.panel.target_tool
+        tool = self._recovery_target()
         if self.empty_prompt:
             tool = self.empty_tool
             self.empty_prompt = False
             self.host.gcode.respond_info("action:prompt_end")
         self._run("recover", tool)
-        self.host.gcode.respond_info("CFS path verified empty. Native manual commands are available.")
+        next_step = ("Native manual commands are available." if self.xyz_homed()
+                     else "Motion locked. Home XYZ before loading.")
+        self.host.gcode.respond_info("CFS path verified empty. " + next_step)
+
+    def xyz_homed(self):
+        head = self.host.printer.lookup_object("toolhead")
+        return set("xyz").issubset(head.get_status(self.host.reactor.monotonic())["homed_axes"])
 
     def load(self, tool, *, purge, restore):
         if self.host.selection.path != Path.EMPTY:
@@ -393,7 +406,7 @@ class _NativeMove(AttendedLoad):
         )
 
     def _guard(self):
-        super()._guard()
+        super()._guard(require_xyz=not self.empty_check)
         host = self.host
         sd = host.printer.lookup_object("virtual_sdcard", None)
         if self.clear_checkpoint is not None and self.checkpoint is None and self.cycle["stage"] != "feed":
@@ -531,12 +544,21 @@ class _NativeMove(AttendedLoad):
                 or (not self.neutral and wheel-self.cycle["original_anchor"] > WARMUP_SPAN_MM)):
             raise CfsError("Wheel changed after the occupied slot 3 check")
 
+    @property
+    def empty_check(self):
+        # A startup rewind is a different recovery and always requires XYZ.
+        return (self.operation == "recover" and not self.occupied and not self.rewind
+                and not self.loading and not self.cutting and not self.heating and self.parked is None)
+
     def execute(self):
-        adapter = KlippyToolhead(self.head, self.clock, self.host.hardware.layout, self.host.hardware.inputs,
-                                 permit_motion=self._active, xy_speed=60., z_speed=10.)
+        adapter = None
+        if not self.empty_check:
+            adapter = KlippyToolhead(self.head, self.clock, self.host.hardware.layout, self.host.hardware.inputs,
+                                     permit_motion=self._active, xy_speed=60., z_speed=10.)
         cycle = SupervisedCycle(self, adapter, self.deadline, on_sample=self.show_gates)
         self.snapshot = cycle.snapshot
-        cycle.check_geometry()
+        if adapter is not None:
+            cycle.check_geometry()
         reading = read_gates(self.host.hardware)
         self._active()
         self.expected_inlets = reading["inlet_mask"]

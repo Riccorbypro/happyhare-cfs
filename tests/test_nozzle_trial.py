@@ -89,7 +89,7 @@ class RefillTests(unittest.TestCase):
         self.assertEqual([burst["e"] for burst in self.report["refills"]], [0, 27, 55, 82])
 
     def test_replay_measured_refill_with_rebound(self):
-        # Rounded, relative encoder readings on Johnny. The extruder is held
+        # Rounded, relative encoder readings on the K1 Max. The extruder is held
         # during observation. Preceding draw is simulated for this next burst.
         points = [5.84068, 12.08120, 24.01728, 26.03621, 26.01018, 26.00229,
                   25.99677, 25.99362, 25.99046, 25.98810, 25.98573, 25.98415]

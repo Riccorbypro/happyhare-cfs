@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Synthetic failure and pinned checks at Johnny's three- and seven-step stops."""
+"""Synthetic failure and pinned checks at the K1 Max three- and seven-step stops."""
 
 from copy import deepcopy
 import json

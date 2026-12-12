@@ -114,6 +114,7 @@ class MotionPort:
 
 class FixturePrinter:
     config_error = configfile.error
+    command_error = gcode.CommandError
 
     def __init__(self, *, pinned=False, extra_config="", unit_options="", ttg_map=(2, 0, 3, 1),
                  cancel_macro="before"):
@@ -165,6 +166,10 @@ class FixturePrinter:
         self.machine = self.objects["mmu_machine"] = mmu_machine.load_config(config)
         if cancel_macro == "after":
             load_cancel()
+        if "gcode_macro" not in self.objects:
+            self.objects["gcode_macro"] = gcode_macro.load_config(config)
+        for section in config.get_prefix_sections("gcode_macro MMU__"):
+            self.objects[section.get_name()] = gcode_macro.load_config_prefix(section)
         self.mmu = self.lookup_object("mmu")
         self.endpoint = Endpoint(self.clock)
         self.mmu.cfs.opener = self.endpoint.open
@@ -561,7 +566,7 @@ class FluiddGateTests(unittest.TestCase):
         saved = path.read_bytes()
         other = save.replace("0,2,2,1", "0,1,2,3").replace("AUTOMAP=0", "AUTOMAP=1")
         for line in (other.replace("1,1,0,0", "1,4,0,0"), other + " ENABLE=1", other.replace("0,1,2,3", "-1,0"),
-                     other.splitlines()[2], "MMU_ENDLESS_SPOOL ENABLE=1", "MMU_TTG_MAP TOOL=0 GATE=2",
+                     other.splitlines()[2], "MMU_ENDLESS_SPOOL ENABLE=1", "MMU_TTG_MAP TOOL=0 GATE=2 AVAILABLE=1",
                      "MMU_TTG_MAP RESET=1 EXTRA=1", "SDCARD_PRINT_FILE FILENAME=test.gcode"):
             with self.subTest(line=line), self.assertRaises(gcode.CommandError):
                 dispatch(line)
@@ -625,6 +630,40 @@ class FluiddGateTests(unittest.TestCase):
         self.p.run("MMU_ENDLESS_SPOOL RESET=1 QUIET=1")
         self.assertEqual(self.status()["ttg_map"], [2, 0, 3, 1])
         self.assertEqual(self.status()["endless_spool_groups"], list(range(4)))
+
+    def test_binding_single_tool_remap_preserves_groups_and_sensor_authority(self):
+        self.p.run("MMU_ENDLESS_SPOOL GROUPS=0,0,2,2 QUIET=1 ENABLE=0")
+        self.p.run("MMU_TTG_MAP TOOL=0 GATE=1")
+        self.p.run("MMU_REMAP_TTG GATE=2 TOOL=1 QUIET=1")
+        self.start()
+        self.assertEqual(self.status()["ttg_map"], [1, 2, 3, 1])
+        self.assertEqual(self.status()["endless_spool_groups"], [0, 0, 2, 2])
+        for line in ("MMU_REMAP_TTG TOOL=1 GATE=4", "MMU_TTG_MAP TOOL=2 TOOL=0 GATE=1",
+                     "MMU_REMAP_TTG TOOL=0 GATE=1 AVAILABLE=0"):
+            with self.assertRaises(gcode.CommandError):
+                self.p.run(line)
+        self.assertEqual(self.status()["ttg_map"], [1, 2, 3, 1])
+        self.assertEqual(self.status()["gate_status"], [-1]*4)
+        self.assertEqual(self.p.endpoint.opened, 0)
+        self.p.run("MMU_REMAP_TTG RESET=1")
+        self.assertEqual(self.status()["ttg_map"], [2, 0, 3, 1])
+
+    def test_binding_fluidd_temperature_and_screen_check_unknown_gate(self):
+        self.p.run(self.edit.replace("'temp':260", "'temp':'260'"))
+        self.assertEqual(self.status()["gate_temperature"][2], 260)
+        saved = self.profiles.read_bytes()
+        with self.assertRaises(gcode.CommandError):
+            self.p.run(self.edit.replace("'temp':260", "'temp':'261.5'"))
+        port = self.port(hub=0)
+        self.p.run("MMU_CHECK_GATE GATE=-1 QUIET=1")
+        self.assertEqual((self.status()["gate"], self.status()["cfs_sensor_gate"]), (-1, -1))
+        self.assertEqual(port.writes, list(GATE_REQUESTS))
+        self.p.run("MMU__SELECT_TOOL TOOL=0")
+        for bad in ("MMU_CHECK_GATE GATE=-1 QUIET=1", "MMU_RESET", "MMU_RESET CONFIRM=1"):
+            with self.assertRaises(gcode.CommandError):
+                self.p.run(bad)
+        self.assertEqual(self.profiles.read_bytes(), saved)
+        self.assertEqual(port.opened, 1)
 
     def test_fluidd_and_touchscreen_recovery_is_read_only(self):
         for bad in ("MMU_RECOVER TOOL=0 GATE=1", "MMU_RECOVER TOOL=0 GATE=2 LOADED=1",
@@ -694,8 +733,9 @@ class FluiddGateTests(unittest.TestCase):
         port = self.port()
         trial = self.p.mmu._slot3_trial
         commands = ("MMU_CHECK_GATE", "MMU_CHECK_GATES", "MMU_SELECT GATE=2", self.edit, "MMU_RECOVER",
-                    "MMU_TTG_MAP RESET=1", "MMU_STATS RESET=1")
-        guarded = (LOAD, UNLOAD, "T2", "MMU_CHANGE_TOOL TOOL=2", "MMU_TTG_MAP TOOL=2 GATE=1",
+                    "MMU_TTG_MAP RESET=1", "MMU_STATS RESET=1", "MMU_TTG_MAP TOOL=2 GATE=1",
+                    "MMU_REMAP_TTG TOOL=2 GATE=1", "MMU_HOME", "MMU__CHECK_GATE", "MMU__SELECT_TOOL TOOL=2")
+        guarded = (LOAD, UNLOAD, "T2", "MMU_CHANGE_TOOL TOOL=2",
                    "MMU_PRELOAD", "MMU_SYNC_GEAR_MOTOR", "MMU_RECOVER LOADED=1")
         for line in (*guarded, "CFS_SUPERVISED_TRIAL OP=ARRIVAL PERMIT=none"):
             with self.subTest(line=line), self.assertRaises(gcode.CommandError):
@@ -897,6 +937,87 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
         self.assertFalse(self.status()["cfs_serial_open"])
         self.assertFalse(self.box.print_enabled)
         self.assertEqual(self.status()["next_tool"], -1)
+
+    def test_binding_query_commands_and_age_never_open_adapter(self):
+        for line in ("MMU_HELP", "MMU_HELP PARAMS=1", "MMU_HELP ALL=1", "MMU_HELP CMD=mmu_load",
+                     "MMU_CHECK_GATE HELP=1", "MMU_LOAD HELP=1", "MMU_UNLOAD HELP=1",
+                     "MMU_SELECT HELP=1", "MMU_HOME HELP=1", "MMU_RECOVER HELP=1", "MMU_STATUS HELP=1",
+                     "MMU_SLICER_TOOL_MAP DETAIL=1", "MMU_REMAP_TTG", "MMU__STATUS", "MMU_ENCODER"):
+            self.run_code(line)
+        messages = "\n".join(self.p.output)
+        for required in ("MMU_LOAD [TOOL=n]", "MMU_CHECK_GATE [GATE=n", "Manual assignments",
+                         "T3 -> gate 2", "No fresh encoder reading"):
+            self.assertIn(required, messages)
+        self.rejected("MMU_HELP CMD=MMU_EJECT", "MMU_LOAD HELP=1 TOOL=0", "MMU_ENCODER POS=0",
+                      "MMU_ENCODER UNIT=1", "MMU_ENCODER VALUE=0", "MMU_REMAP_TTG RESET=1",
+                      "MMU_SELECT HELP=1 HELP=1", "MMU_HOME UNIT=bad", "MMU_HOME FORCE=1",
+                      "MMU_FORM_TIP", "MMU_CALIBRATE_GATES", "MMU_TEST_CONFIG QUIET=1", "MMU_LED ENABLE=1")
+        self.assertEqual(self.port.frames, [])
+        self.run_code("MMU__CHECK_GATE TOOLS=0,3")
+        self.assertEqual(self.status()["cfs_sensor_gate"], 2)
+        frames = list(self.port.frames)
+        self.run_code("MMU_ENCODER UNIT=ALL QUIET=1")
+        self.assertIn("CFS wheel", self.p.output[-1])
+        self.p.clock.pause(self.p.clock.now()+121.)
+        self.run_code("MMU_ENCODER")
+        self.assertIn("No fresh encoder reading", self.p.output[-1])
+        self.assertEqual(self.port.frames, frames)
+
+    def test_binding_macro_argument_rejection_precedes_all_actions(self):
+        with self.assertRaisesRegex(gcode.CommandError, "MMU__LOAD takes no arguments"):
+            self.run_code("MMU__LOAD FORCE=1")
+        for line in ("MMU__CHECK_GATE GATE=0 TOOL=2", "MMU__CHECK_GATE TOOL=0 TOOL=1",
+                     "MMU__CHECK_GATE GATES=1,1", "MMU__CHECK_GATE TOOLS=0,4", "MMU__CHECK_GATE GATE=-1",
+                     "MMU__HOME TOOL=4", "MMU__SELECT_TOOL", "MMU__SELECT_TOOL TOOL=2.2",
+                     "MMU__RECOVER LOADED=0", "MMU__STATUS RESET=1", "MMU__LOAD SKIP_PURGE=1",
+                     "MMU__UNLOAD SKIP_TIP=1", "MMU_CHECK_GATE GATE=-2 QUIET=1",
+                     "MMU_CHECK_GATE GATE=-1", "MMU_CHECK_GATE GATE=0 TOOL=1", "MMU_CHECK_GATE GATES=0,0",
+                     "MMU_CHECK_GATE TOOLS=0,,2", "MMU_CHECK_GATE TD1=1", "MMU_CHECK_GATE GATE=1 GATE=2"):
+            self.rejected(line)
+        self.assertEqual((self.port.frames, self.moves, self.heat), ([], [], []))
+        for line, target in (("MMU__CHECK_GATE GATES=0,2", -1), ("MMU__CHECK_GATE TOOL=1", 0),
+                             ("MMU__CHECK_GATE GATE=2", 2), ("MMU_CHECK_GATE TOOLS=0,1", -1)):
+            before = len(self.port.opened)
+            self.run_code(line)
+            self.assertEqual(len(self.port.opened), before+1)
+            self.assertEqual(self.status()["cfs_sensor_gate"], target)
+        self.assertEqual((self.writes, self.moves, self.heat), ([], [], []))
+
+    def test_binding_display_only_gate_and_occupied_virtual_home(self):
+        self.setup_printer(gates="2", mapping=(0, 1, 2, 3))
+        self.box.connected_mask = 1
+        self.run_code("MMU__HOME TOOL=0")
+        self.run_code("MMU__RECOVER")
+        self.assertFalse(self.p.mmu.native.empty_prompt)
+        self.assertEqual((self.status()["tool"], self.status()["gate"]), (0, 0))
+        self.assertEqual((self.status()["filament"], self.status()["cfs_confirmed_gate"]), ("Unknown", -1))
+        self.assertTrue(self.status()["motion_locked"])
+        self.rejected("MMU__LOAD", "MMU__UNLOAD", "T0", "MMU_CHANGE_TOOL GATE=0")
+        self.box.connected_mask = 0
+        self.run_code("MMU_HOME UNIT=cfs SKIP_HOMED=1")
+        self.assertTrue(self.p.mmu.native.empty_prompt)
+        self.assertIsNone(self.p.mmu.native.empty_tool)
+        self.empty()
+        self.assertEqual((self.status()["tool"], self.status()["gate"]), (-1, -1))
+        self.rejected("MMU__SELECT_TOOL TOOL=0", "MMU_LOAD TOOL=0", "MMU__LOAD", "T0")
+        self.assertEqual((self.writes, self.moves, self.heat), ([], [], []))
+
+    def test_binding_macro_cycle_uses_normal_native_guards(self):
+        self.run_code("MMU__SELECT_TOOL TOOL=3")
+        self.run_code("MMU__HOME")
+        self.assertTrue(self.p.mmu.native.empty_prompt)
+        self.rejected("MMU__LOAD")
+        self.empty()
+        reads = len(self.port.opened)
+        self.run_code("MMU_HOME UNIT=ALL SKIP_HOMED=1")
+        self.assertEqual(len(self.port.opened), reads)
+        self.run_code("MMU__LOAD")
+        self.assertEqual((self.status()["filament"], self.status()["tool"]), ("Loaded", 3))
+        self.rejected("MMU__HOME TOOL=1", "MMU__LOAD", "MMU_TTG_MAP TOOL=3 GATE=0", "MMU_REMAP_TTG RESET=1")
+        self.run_code("MMU__UNLOAD")
+        self.assertEqual(self.status()["filament"], "Unloaded")
+        self.assertEqual((self.status()["cfs_counts"]["loads"], self.status()["cfs_counts"]["unloads"]), (1, 1))
+        self.clean()
 
     def test_native_complete_cycle_and_cross_gate_dispatch(self):
         self.assertEqual((self.status()["filament"], self.port.frames), ("Unknown", []))
@@ -1246,6 +1367,81 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
         self.assertFalse(self.p.mmu.native.empty_prompt)
         self.empty()
         self.assertEqual((self.status()["tool"], self.status()["gate"]), (1, 0))
+
+    def test_native_empty_recovery_without_homing_does_not_enable_moves(self):
+        for axes in ("", "xy"):
+            with self.subTest(axes=axes):
+                self.setup_printer()
+                self.geometry["homed_axes"] = axes
+                self.run_code("MMU_SELECT GATE=2")
+                self.run_code("MMU_RECOVER")
+                self.empty()
+                self.assertIn("Home XYZ", self.p.output[-1])
+                self.assertTrue(self.status()["motion_locked"])
+                self.assertFalse(self.status()["is_homed"])
+                self.assertEqual(self.status()["gate"], 2)
+                self.assertTrue(all(f.encode() in (*GATE_REQUESTS, AIR_READ) for f in self.port.frames))
+                frames = list(self.port.frames)
+                self.rejected("MMU_LOAD", "T0", "MMU_CHANGE_TOOL TOOL=1", "MMU_UNLOAD")
+                self.assertEqual(self.port.frames, frames)
+                self.assertEqual((self.moves, self.writes, self.heat), ([], [], []))
+                self.geometry["homed_axes"] = "xyz"
+                self.assertFalse(self.status()["motion_locked"])
+                self.run_code("MMU_LOAD")
+                self.assertEqual(self.status()["filament"], "Loaded")
+                self.clean()
+
+    def test_native_empty_recovery_still_requires_clear_path(self):
+        for fault in ("occupied", "edge", "cutter", "hub", "compression", "bed", "busy"):
+            with self.subTest(fault=fault):
+                self.setup_printer()
+                self.geometry["homed_axes"] = ""
+                self.box.connected_mask = 4 if fault == "hub" else 0
+                self.box.buffer_state = int(fault == "compression")
+                if fault == "cutter":
+                    self.p.mmu.cfs_inputs["cutter_pin"].observe(self.p.clock.now(), True)
+                if fault == "occupied":
+                    self.pc14(True)
+                if fault == "bed":
+                    self.p.objects["heater_bed"].get_status(0.)["target"] = 60
+                self.busy = fault == "busy"
+                if fault == "edge":
+                    self.empty()
+                    self.pc14(True)
+                    self.pc14(False)
+                else:
+                    self.rejected("MMU_RECOVER LOADED=0")
+                self.assertEqual(self.status()["filament"], "Unknown")
+                self.assertTrue(self.status()["motion_locked"])
+                self.assertEqual((self.writes, self.heat, self.moves), ([], [], []))
+                self.clean()
+
+    def test_native_paused_gate_checks_leave_fault_and_motion_locked(self):
+        self.run_code("PAUSE")
+        self.box.connected_mask = 4
+        self.pc14(True)
+        self.run_code("MMU_CHECK_GATE GATE=2")
+        self.assertEqual(self.status()["cfs_gates"]["hub_gate"], 2)
+        self.assertIsNone(self.p.mmu.native.recovery_edge)
+        self.pc14(False)
+        self.box.connected_mask = 0
+        self.run_code("MMU_CHECK_GATES")
+        s = self.status()
+        self.assertEqual(s["cfs_gates"]["hub_gate"], -1)
+        self.assertTrue(s["motion_locked"] and s["cfs_faulted"] and s["is_paused"])
+        self.assertEqual(s["filament"], "Unknown")
+        self.assertEqual([f.encode() for f in self.port.frames], list(GATE_REQUESTS)*2)
+        self.rejected("MMU_RECOVER", "MMU_UNLOCK", "MMU_SELECT GATE=2", "MMU_RECOVER LOADED=0",
+                      "MMU_UNLOAD", "MMU_LOAD", "RESUME", "MMU_NFC GATE=0", "MMU_STATS RESET=1")
+        self.busy = True
+        self.rejected("MMU_CHECK_GATE")
+        self.busy = False
+        self.hot["target"] = 260.
+        self.rejected("MMU_CHECK_GATES")
+        self.hot["target"] = 0.
+        self.assertEqual([f.encode() for f in self.port.frames], list(GATE_REQUESTS)*2)
+        self.assertEqual((self.moves, self.heat, self.writes), ([], [], []))
+        self.clean()
 
     def test_native_ui_recover_and_gate_selection(self):
         self.run_code("MMU_SELECT TOOL=3")
@@ -2552,7 +2748,7 @@ class PinnedLifecycleTests(unittest.TestCase):
                             # limit by keeping all 21 simulated steps below it.
                             box.wheel_position -= {"grip_jump": .004, "no_grip": .00070}.get(fault, .00079)
                             if fault == "late_jump" and pos[3] == 12:
-                                # Synthetic step excursion at Johnny's stop
+                                # Synthetic step excursion at the K1 Max stop
                                 # distance. The live peak was not recorded.
                                 box.wheel_position -= .0024
                         if fault == "grip_drift":
@@ -2965,7 +3161,7 @@ class PinnedLifecycleTests(unittest.TestCase):
 
                 if not paired:
                     p.mmu._rewind_operator.wait = wait
-                # Exercise Johnny's existing switch owner. Manual moves must
+                # Exercise the existing K1 Max switch owner. Manual moves must
                 # not look like a print runout, including on the failure path.
                 def set_sensor(gcmd):
                     self.assertEqual(gcmd.get("SENSOR"), "toolhead_sensor")
@@ -4133,7 +4329,7 @@ class PinnedLifecycleTests(unittest.TestCase):
         self.assertIsNone(p.mmu.hardware.toolhead_adapter.filament.level)
         self.assertEqual(p.mmu.cfs.state, "stopped")
 
-    def test_locked_backend_reuses_johnnys_existing_sensor_owners(self):
+    def test_locked_backend_reuses_existing_sensor_owners(self):
         options = ("hardware_backend: klippy\nk1_purge_bucket: True\nsafe_z: 40\nsafe_y: 285\n"
                    "toolhead_runout_pin: !ToolHead:PC14\ncutter_pin: ToolHead:PC13\n"
                    "toolhead_sensor: toolhead_sensor\ncutter_button: Cutter\n"
@@ -4244,7 +4440,7 @@ purge_position: 188, 303.5
         self.assertTrue(p.pause.is_paused)
         self.assertEqual(p.endpoint.opened, 0)
 
-    def test_johnny_slot3_load_unload_rehearsal(self):
+    def test_k1_max_slot3_load_unload_rehearsal(self):
         for finish_replies in (True, False):
             with self.subTest(finish_replies=finish_replies):
                 p = FixturePrinter(pinned=True, ttg_map=(0, 1, 2, 3))
@@ -4522,7 +4718,8 @@ max_accel: 300
                     "service_min: 0, 0, 40\nservice_max: 306, 306, 300\n")
                 files["mmu_parameters_cfs.cfg"] += "native_gates: 2\n"
             script = ('MMU_SLICER_TOOL_MAP SKIP_AUTOMAP=0\nMMU_TTG_MAP MAP="0,2,2,3" QUIET=1\n'
-                      'MMU_ENDLESS_SPOOL GROUPS="0,0,1,1" QUIET=1\nMMU_SELECT GATE=2\nMMU_STATS SHOWCOUNTS=1\n')
+                      'MMU_ENDLESS_SPOOL GROUPS="0,0,1,1" QUIET=1\nMMU__SELECT_TOOL TOOL=2\n'
+                      'MMU_HELP CMD=MMU_CHECK_GATE\nMMU__STATUS\nMMU_ENCODER\nMMU_STATS SHOWCOUNTS=1\n')
         with TemporaryDirectory(prefix="cfs-full-klippy-") as temporary:
             root = Path(temporary)
             config, commands = root / "printer.cfg", root / "commands.gcode"
@@ -4548,6 +4745,8 @@ max_accel: 300
             self.assertIn("link=unread; print_state=cancelled", log)
             if panel:
                 self.assertNotIn("action:prompt_begin", log)
+                self.assertIn("MMU_CHECK_GATE [GATE=n", log)
+                self.assertIn("No fresh encoder reading", log)
                 self.assertIn("map_saves=1", log)
                 self.assertIn("tool_to_gate_map=[0, 2, 2, 3]", log)
                 self.assertEqual(json.loads((root / "cfs-tool-map.json").read_text())["groups"], [0, 0, 1, 1])

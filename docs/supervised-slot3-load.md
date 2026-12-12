@@ -1,4 +1,6 @@
-# Johnny slot 3 supervised arrival trial
+# Supervised slot 3 arrival trial on a K1 Max
+
+The test printer was a K1 Max running a custom mainboard and standard Kalico firmware.
 
 ## Happy Hare attended load on 12 December 2026
 
@@ -12,8 +14,8 @@ The operator confirmed a clear build plate, nozzle, freely resting buffer, seate
 PTFE and the orange slot 3 PETG. With the operator at the printer stop and CFS
 cutoff, native homing ended at X153 Y153 Z3. The first permit lowered the bed to
 Z40 and waited, moved across to X188 while still at Y153, then advanced along Y
-to 303.5. The operator confirmed clean entry. These positions are Johnny's
-configuration. Other printers need their own checked route. The approach follows
+to 303.5. The operator confirmed clean entry. These positions are specific to the
+test printer. Other printers need their own checked route. The approach follows
 the local AFC_CFS_PARK macro with a higher minimum Z. After the capture check
 the head followed AFC_CFS_LEAVE_PURGE straight to Y285 with X and Z held.
 It waited for travel completion and one second for hopper return. The operator
@@ -53,7 +55,7 @@ required compression and an in-band measured temperature. The first neutral
 reading ended the sequence, subject to five further neutral checks over at
 least half a second. The hard extrusion budget was five steps.
 
-On Johnny the second step released compression. The last pre-step temperature
+On the K1 Max, the second step released compression. The last pre-step temperature
 was 261.69 °C and the CFS wheel span was 0.00079 mm. The heater target returned
 to zero before departure. A separate pinned check confirmed PC14 present,
 only slot 3 in the hub, neutral buffer, unchanged inlet mask and a wheel at
@@ -101,7 +103,7 @@ Keep both stops within reach. Stop for sustained driving, abnormal noise,
 snags, another spool moving or interference. If the link fails while PRINT
 may be active, cut CFS power. The host cannot guarantee IDLE on a lost link.
 
-Johnny's inactive AFC hardware profile gives a 72 mm sensor-to-nozzle estimate.
+The test printer's inactive AFC hardware profile gives a 72 mm sensor-to-nozzle estimate.
 The trial subtracts the already commanded grip distance and adds a 10 mm
 observation purge. Steps are at most 2 mm at 2 mm/s with PC14, route, mode,
 temperature, wheel and buffer checks. The 25 mm difference threshold between
@@ -115,7 +117,7 @@ Neither commanded E nor the encoder alone verifies nozzle output.
 python3 tools/cfs_load_operator.py --klippy-socket "$HOME/printer_data/comms/klippy.sock" nozzle --at-cutoff --from-grip grip.json --output nozzle.json
 ```
 
-### First nozzle trial on Johnny
+### First nozzle trial on the K1 Max
 
 The saved grip evidence and fresh pinned reads agreed after restarting Klippy
 and rehoming. PC14 remained present, the hub mask was 0x04, the buffer was
@@ -171,7 +173,7 @@ The operator must stay at the cutoff for the entire test.
 python3 tools/cfs_load_operator.py --klippy-socket "$HOME/printer_data/comms/klippy.sock" continue --at-cutoff --from-stopped-test nozzle.json --output continuation.json
 ```
 
-### First stock refill on Johnny
+### First stock refill on the K1 Max
 
 The encoder changed by 0.00394 mm between the earlier exit and the end of
 homing. The operator's earlier exit record was retained. A fresh post-egress
@@ -198,7 +200,7 @@ capture, 26 mm advance and one refill already counted. Its private
 holds the time under `recorded`, operator stop confirmation under `quiet`,
 the pinned path observation under `reading` and two independent IDLE readings
 under `modes`. Reconcile the record with fresh observations after restarting
-and homing. A cold home on Johnny changed compression to neutral with no
+and homing. A cold home on the K1 Max changed compression to neutral with no
 measurable wheel change. PC14 remained present. At the clear bucket approach
 the buffer still read neutral. The original compression-only preflight
 stopped before heating or issuing PRINT.
@@ -238,7 +240,7 @@ Unknown pending independent checks.
 
 ### Neutral-start result
 
-After the updated preflight, Johnny read the same wheel position before and
+After the updated preflight, the K1 Max read the same wheel position before and
 after homing and on two IDLE reads (−25.618225 mm). The earlier compressed
 reference was −25.620590 mm. The hub remained 0x04 and PC14 remained present
 in the available observations. At X188 Y303.5 Z40 the test advanced 26 mm
@@ -288,7 +290,7 @@ remain 150 mm of E and six refills including those already spent. At most
 python3 tools/cfs_load_operator.py --klippy-socket "$HOME/printer_data/comms/klippy.sock" prime --at-cutoff --from-refill prime.json --output larger-draw.json
 ```
 
-### Completed attended prime on Johnny
+### Completed attended prime on the K1 Max
 
 The larger draw finished at 150 mm cumulative E. At the start, two reads
 confirmed mode 0, slot 3, tension and wheel −25.635576 mm. The position was
@@ -338,7 +340,7 @@ not simulate nozzle flow, the operator's view or independent shaft speed.
 
 One powered transfer of physical slot 3 to the fresh `!ToolHead:PC14` arrival edge, using stock feed stages `0 → 4 → 5 → 6`. Stop after the stage-6 reply and post-feed observations. Do not capture with the toolhead extruder, select print mode, heat, home, cut, purge, rewind, or change lanes. Preserve the Happy Hare path as unknown. This is an arrival and filament-travel observation. The buffer grip test and independent hub-stop verification remain separate.
 
-Johnny’s installed Happy Hare controller must remain read-only, with AFC disabled and no other CFS bus owner. The preparation record grants no motion. The operator must confirm readiness and explicitly approve the powered trial. The arrival-only path is tested offline. A supervised executor with local PC14 edge recording is pending. The installed controller exposes a sampled PC14 level and read-only CFS commands. A level snapshot cannot detect an intervening dropout or independently confirm the freshness of a later edge.
+The test printer’s installed Happy Hare controller must remain read-only, with AFC disabled and no other CFS bus owner. The preparation record grants no motion. The operator must confirm readiness and explicitly approve the powered trial. The arrival-only path is tested offline. A supervised executor with local PC14 edge recording is pending. The installed controller exposes a sampled PC14 level and read-only CFS commands. A level snapshot cannot detect an intervening dropout or independently confirm the freshness of a later edge.
 
 ## Before starting
 
@@ -366,15 +368,15 @@ The [stock capture audit](stock-cfs-113-motion-audit.md#stock-captures-and-the-f
 
 Offline tests exercised the arrival-only path with the physical lane fixed to slot 3 and the Happy Hare tool map pointed at a different lane. They confirmed the last feed command was stage 6 and that the method dispatched no toolhead actions, print-mode selection or rewind. The successful observation and the loaded-path rejection both finished locked with path unknown. All 62 offline tests passed, including the pinned command tests.
 
-At 21:43 SAST the operator confirmed the spool, PTFE and guards and was at the CFS cutoff. The read-only preflight still matched the 21:36 snapshot. The passive PC14 edge journal passed offline checks, including a replay through the pinned Kalico switch callback that preserved a brief dropout and rejected suppressed events. All 65 offline tests passed. The journal is not installed on Johnny. The live executor and its motor-idle evidence are still pending. No stage-0 or other motion command was sent.
+At 21:43 SAST the operator confirmed the spool, PTFE and guards and was at the CFS cutoff. The read-only preflight still matched the 21:36 snapshot. The passive PC14 edge journal passed offline checks, including a replay through the pinned Kalico switch callback that preserved a brief dropout and rejected suppressed events. All 65 offline tests passed. The journal is not installed on the test printer. The live executor and its motor-idle evidence are still pending. No stage-0 or other motion command was sent.
 
 ## Live qualification
 
 The isolated executor passed the Linux PTY and pySerial test with fragmented replies and a simulated PC14 edge. Its transport admits only the fixed address-1 reads, stock setup and slot 3 stages `0`, `4`, `5`, `6`. It rejects out-of-phase status traffic, other lanes, stage 7, repeated movement stages and a stage 6 at least 250 ms after the most recent stage-5 request. It also refuses to start if the wheel moves between its two preflight samples. A missing reply closes the session without a retry. All 70 offline tests passed.
 
-Johnny's passive `cfs_pc14_watch` was enabled with a Klippy restart. It consumes the existing sensor events and registers no motion command. The one-shot launcher was staged separately. Its default is a readiness check that does not open the serial port. A real run needs separate operator approval and a verified independent CFS hub-idle signal. The launcher expects that signal as `gcode_button cfs_hub_idle_witness` whose asserted state means idle. No signal pin or polarity has been guessed or configured. The live launcher reported `ready=false` because the signal was unavailable. AFC stayed disabled, the normal motion lock remained set, and there were no motion commands.
+The K1 Max's passive `cfs_pc14_watch` was enabled with a Klippy restart. It consumes the existing sensor events and registers no motion command. The one-shot launcher was staged separately. Its default is a readiness check that does not open the serial port. A real run needs separate operator approval and a verified independent CFS hub-idle signal. The launcher expects that signal as `gcode_button cfs_hub_idle_witness` whose asserted state means idle. No signal pin or polarity has been guessed or configured. The live launcher reported `ready=false` because the signal was unavailable. AFC stayed disabled, the normal motion lock remained set, and there were no motion commands.
 
-The manual toolhead-only check recorded `present → clear → present → clear` from the live PC14 callback, with the two present periods lasting 6.182 s and 8.248 s. The final PC14 level was clear and agreed with the stock sensor object. The cutter was released, the identity stayed matched, and the serial port was free. The passive recorder is qualified on Johnny. The powered run remains blocked on independent hub-idle evidence.
+The manual toolhead-only check recorded `present → clear → present → clear` from the live PC14 callback, with the two present periods lasting 6.182 s and 8.248 s. The final PC14 level was clear and agreed with the stock sensor object. The cutter was released, the identity stayed matched, and the serial port was free. The passive recorder is qualified on the test printer. The powered run remains blocked on independent hub-idle evidence.
 
 ## Original encoder-only arrival profile
 
@@ -392,17 +394,17 @@ The executor released the adapter without a retry or further motion. A host-only
 
 ## Offline settling check for a later approved test
 
-The [capture review](stock-cfs-113-motion-audit.md#does-filament-travel-after-stage-6) found no time series immediately after a stage-6 reply. The earlier Johnny trial failed on the first unequal sample and discarded the trace. The local executor now keeps that evidence and checks for bounded settling. It has been exercised offline. Johnny's physical limits still need to be established before a later approved run.
+The [capture review](stock-cfs-113-motion-audit.md#does-filament-travel-after-stage-6) found no time series immediately after a stage-6 reply. The earlier K1 Max trial failed on the first unequal sample and discarded the trace. The local executor now keeps that evidence and checks for bounded settling. It has been exercised offline. The test printer's physical limits still need to be established before a later approved run.
 
 1. The JSON trace records the stage-5 replies, fresh PC14 edge, stage-6 write and reply on a common monotonic timeline. The first transaction after a valid stage-6 reply is a read-only wheel GET (`0x0e 01`). Subsequent samples are spaced about 100 ms apart, with slot 3 hub and buffer reads and PC14 edge-journal checks between them. The stage-6 exchange and first wheel GET must both fit within 350 ms of the last stage-5 reply. A wheel payload in place of the empty stage-6 reply fails closed. The trace preserves timestamps, raw wheel payloads and signed decoded positions on success and failure. Use the logged timestamps to separate the unsampled handoff from movement measured after the reply. A fixed external video can help fill the gap where filament is visible.
-2. Set `--stationary-band-mm` from a separately authorized stationary baseline on Johnny. The same band bounds preflight variation. The executor accepts settling when the peak-to-peak range across a full second of fresh samples stays inside the band, with no sample gap over 350 ms, no PC14 dropout and only slot 3 present at the hub. The full window catches slow creep that can pass a per-sample tolerance. The report gives the start of that window relative to PC14, the settled span, the maximum observed forward excursion from the last wheel sample received at or before the edge, and the largest measured reversal from a prior forward extreme. Neither a quiet wheel nor the report establishes hub shaft idle.
-3. Set `--max-arrival-seconds` and `--max-travel-mm` from Johnny's physical path. The time cap starts at the PC14 event. The travel cap applies to the observed peak-to-peak span beginning with the last stage-5 reply received at or before that edge. Account for measurement error, displacement between samples, and cutoff detection, reaction and coast before choosing that cap. The public traces, buffer state and firmware buffer timeout supply no safe overrun limits. There are no default limits for a powered encoder-only run. Loss of timely valid telemetry or sensor evidence, or reaching either cap, ends the attempt and requests the local cutoff. The host cannot interrupt the firmware with the encoder reads. A run interrupted by cutoff is inconclusive about natural settling. Leave the filament in place and keep motion locked.
+2. Set `--stationary-band-mm` from a separately authorized stationary baseline on the test printer. The same band bounds preflight variation. The executor accepts settling when the peak-to-peak range across a full second of fresh samples stays inside the band, with no sample gap over 350 ms, no PC14 dropout and only slot 3 present at the hub. The full window catches slow creep that can pass a per-sample tolerance. The report gives the start of that window relative to PC14, the settled span, the maximum observed forward excursion from the last wheel sample received at or before the edge, and the largest measured reversal from a prior forward extreme. Neither a quiet wheel nor the report establishes hub shaft idle.
+3. Set `--max-arrival-seconds` and `--max-travel-mm` from the test printer's physical path. The time cap starts at the PC14 event. The travel cap applies to the observed peak-to-peak span beginning with the last stage-5 reply received at or before that edge. Account for measurement error, displacement between samples, and cutoff detection, reaction and coast before choosing that cap. The public traces, buffer state and firmware buffer timeout supply no safe overrun limits. There are no default limits for a powered encoder-only run. Loss of timely valid telemetry or sensor evidence, or reaching either cap, ends the attempt and requests the local cutoff. The host cannot interrupt the firmware with the encoder reads. A run interrupted by cutoff is inconclusive about natural settling. Leave the filament in place and keep motion locked.
 
 The executor still requires `--encoder-only --execute-with-operator` and a separate approval to run the powered trial. Its read-only preflight can be used without limits to check for an exactly steady wheel, but reports `ready=false` for the encoder-only profile until all three limits are supplied. No retry, extra feed stage or toolhead action is part of the measurement.
 
 The deterministic serial suite covers bounded motion and jitter followed by a quiet window, gradual creep, reversal, renewed feed, delayed or missing stage-6 replies, malformed data, a brief PC14 dropout and a conflicting hub bit. All 78 offline tests passed with the pinned command fixtures. The five pinned Kalico lifecycle tests also passed, including a full Klippy process using a dummy MCU. A disposable Linux PTY and mock Klippy socket exercised the actual launcher on read-only preflight, bounded settling, creep and a missing stage-6 reply. Both failed launcher cases requested the cutoff, kept their traces and released the adapter. All limits and sensor inputs in these tests were synthetic. No hardware validation, deployment or live run was performed for this change.
 
-## Johnny static qualification on 11 December 2026
+## K1 Max static qualification on 11 December 2026
 
 Klippy reported the printer in standby with heater targets and stepper enables off, the cutter released, and the PC14 watcher and stock filament sensor agreeing that filament was present. The installed Happy Hare controller reported `motion_locked=true` and `cfs_serial_open=false`, the adapter had zero holders, and no AFC objects or running AFC driver were present. The local AFC proxy access rule was loaded as an exited oneshot without a process. Its state does not indicate bus ownership. These host checks used Klippy and systemd only.
 
@@ -424,7 +426,7 @@ The passive host check afterward found PC14 still clear, AFC absent from Klippy,
 
 During the separately approved recovery, the address-1 identity read timed out again. One discovery reply matched the pinned CFS, so the tool sent the stock UID-specific address-1 assignment once and observed three identical matching acknowledgements. A subsequent address-1 read matched both the pinned UID and full version/serial. The tool closed the adapter before the separate encoder measurement. The recovery sent only address and identity requests. [Captured stock-compatible recovery exchange](https://github.com/ityshchenko/klipper-cfs/blob/ac7bc4cdb2e95a95e72c53f1d76e4768997c446c/dumps/capture-2026-12-10-feed-spools-2-4/cap_feed_spools234.txt#L21-L35)
 
-At 23:31 SAST, the read-only sampler reconciled pinned identity and collected 61 fresh wheel GET replies over 7.579 seconds. The longest inter-sample gap was 184.7 ms. Every sample had raw payload `00000000`, decoded as `0.0 mm`, for a peak-to-peak span of `0.0 mm`. **Use `--stationary-band-mm 0.0` for Johnny's slot 3 trial.** This initial band requires identical readings across the full stationary window. It reflects the measured stationary baseline and carries no tolerance for an encoder count change. Shaft idle remains unverified.
+At 23:31 SAST, the read-only sampler reconciled pinned identity and collected 61 fresh wheel GET replies over 7.579 seconds. The longest inter-sample gap was 184.7 ms. Every sample had raw payload `00000000`, decoded as `0.0 mm`, for a peak-to-peak span of `0.0 mm`. **Use `--stationary-band-mm 0.0` for the test printer's slot 3 trial.** This initial band requires identical readings across the full stationary window. It reflects the measured stationary baseline and carries no tolerance for an encoder count change. Shaft idle remains unverified.
 
 PC14 stayed clear, the inlet mask was `0x0f`, the hub mask stayed `0x04`, and the buffer stayed neutral (`0x00`). The `0x04` hub bit means slot 3 remains in the shared path. Clear the hub and restore the PTFE connection before attempting the executor's empty-path preflight. The arrival time and travel caps remain unset. AFC stayed disabled, the normal motion lock held, and both operations released the adapter. Feed requires separate approval.
 
@@ -434,18 +436,18 @@ With CFS power off and slot 3's tip already clear of the toolhead, withdraw only
 
 With the toolhead cool, drive disabled, PTFE detached and the extruder lever in its normal feed position, a separate straight scrap can establish a static clearance estimate. Mark the scrap at one fixed inlet edge when PC14 first reports present. Mark it again at the first definite resistance under light pressure, then withdraw the scrap. Record the difference, the measurement uncertainty and the clear PC14 level afterward. If the resistance coincides with or precedes the edge, record no demonstrated spare travel. This measures the local inlet-to-resistance geometry. It does not measure allowable buffer compression or what a powered feeder can do before the cutoff acts.
 
-The fastest interval averages between decoded stage-5 replies were 158.9 wheel units/s in the stock K1 Max cube trace and 153.6 wheel units/s for the community slot 3 run. The community slot 3 stage-6 reply took 98 ms, and the factory slot 3 reply took 124 ms. These are timing and travel observations from other machines. They provide neither Johnny's maximum feed speed nor travel after a cutoff. To set the arrival time and travel limits, reserve measurement uncertainty, displacement before the software can detect overrun, and displacement from the cutoff cue through final rest. Compare all travel in the same physical units against the measured available clearance. A positive remainder is needed before assigning either limit. The one-second encoder observation window is a measurement requirement and gives no physical protection during a stalled exchange. [Factory capture](https://github.com/ityshchenko/klipper-cfs/blob/ac7bc4cdb2e95a95e72c53f1d76e4768997c446c/dumps/capture-2026-12-08-cube-orca-t-sequence/cap_cube_orca.txt) · [Community capture](https://github.com/ityshchenko/klipper-cfs/blob/ac7bc4cdb2e95a95e72c53f1d76e4768997c446c/dumps/capture-2026-12-10-feed-spools-2-4/cap_feed_spools234.txt#L620-L640)
+The fastest interval averages between decoded stage-5 replies were 158.9 wheel units/s in the stock K1 Max cube trace and 153.6 wheel units/s for the community slot 3 run. The community slot 3 stage-6 reply took 98 ms, and the factory slot 3 reply took 124 ms. These are timing and travel observations from other machines. They provide neither the test printer's maximum feed speed nor travel after a cutoff. To set the arrival time and travel limits, reserve measurement uncertainty, displacement before the software can detect overrun, and displacement from the cutoff cue through final rest. Compare all travel in the same physical units against the measured available clearance. A positive remainder is needed before assigning either limit. The one-second encoder observation window is a measurement requirement and gives no physical protection during a stalled exchange. [Factory capture](https://github.com/ityshchenko/klipper-cfs/blob/ac7bc4cdb2e95a95e72c53f1d76e4768997c446c/dumps/capture-2026-12-08-cube-orca-t-sequence/cap_cube_orca.txt) · [Community capture](https://github.com/ityshchenko/klipper-cfs/blob/ac7bc4cdb2e95a95e72c53f1d76e4768997c446c/dumps/capture-2026-12-10-feed-spools-2-4/cap_feed_spools234.txt#L620-L640)
 
 The operator found that slot 3 would not withdraw by hand through the hub drive and reported no perceptible spare travel into the toolhead. PC14 was clear afterward and its journal showed no new edge, so this did not yield a measured PC14-to-resistance distance. The last CFS hub reading remains `0x04` from before the manual check. Neither arrival limit was assigned. Leave the strand and detached PTFE supported and the CFS off. A powered rewind would be a separate slot 3 recovery operation. It requires its own approval and checks before motion. AFC stayed disabled, normal motion was locked and the adapter was released. This hand check sent no CFS commands.
 
 ## Supervised slot 3 rewind preparation with a no-forward-feed requirement
 
-**Status: blocked.** A host allowlist can prevent forward-feed requests. The stock `113` rewind also needs firmware-side direction evidence before it can meet this recovery's no-forward-feed requirement. Johnny reports the `113` version prefix. The findings below are from the corresponding public reference image and the archived K1 Max capture, with no motion sent to Johnny. [Reference image](https://github.com/DaRacci/K1_Series_Klipper/blob/aa37c0b2ed4312794589ffd5fdd6bdd4a4cc492a/fw/cfs/cfs0_050_G32-cfs0_000_113.bin)
+**Status: blocked.** A host allowlist can prevent forward-feed requests. The stock `113` rewind also needs firmware-side direction evidence before it can meet this recovery's no-forward-feed requirement. The test printer's CFS reports the `113` version prefix. The findings below are from the corresponding public reference image and the archived K1 Max capture, with no motion sent to the test printer. [Reference image](https://github.com/DaRacci/K1_Series_Klipper/blob/aa37c0b2ed4312794589ffd5fdd6bdd4a4cc492a/fw/cfs/cfs0_050_G32-cfs0_000_113.bin)
 
 | Candidate | Evidence and decision |
 | --- | --- |
 | Slot 3 retract START | The `0x11` stage-0 handler selects the lane's reverse drive and reverse hub drive, waits on a debounced buffer condition with a nominal five-second loop limit, and commands the hub brake. The stop condition does not test for hub clearance. A reply gives no shaft-stop evidence. |
-| Slot 3 retract FINISH | The handler checks the selected hub detector, drives the hub and feeder in reverse until the hub sensor clears or a fault occurs, then runs the lane rewind. Normal successful rewind calls the stop/release helper at `0x0800461c`. That helper (`0x0800bc1a`) zeroes the feeder output, then can drive it momentarily in the direction opposite the last direction, including the feed direction after reverse. Some faults in the hub pullback (`0x080046a2`, `0x080047b4`) also call the all-feeder version of that helper. The reference shows the drive direction. It does not establish that the strand will stay still during release on Johnny. |
+| Slot 3 retract FINISH | The handler checks the selected hub detector, drives the hub and feeder in reverse until the hub sensor clears or a fault occurs, then runs the lane rewind. Normal successful rewind calls the stop/release helper at `0x0800461c`. That helper (`0x0800bc1a`) zeroes the feeder output, then can drive it momentarily in the direction opposite the last direction, including the feed direction after reverse. Some faults in the hub pullback (`0x080046a2`, `0x080047b4`) also call the all-feeder version of that helper. The reference shows the drive direction. It does not establish that the strand will stay still during release on the test printer. |
 | Direct shared-hub reverse | The idle-mode handler commands reverse on the shared hub. It has no lane-specific travel endpoint and no independent deadline in the handler. The matching brake request can be rejected outside idle and the reply gives no shaft-stop evidence. It does not coordinate the slot 3 take-up spool. It is not qualified as a safe substitute. |
 
 The community slot 3 capture reached hub mask `0x00` after the complete stock rewind. START and FINISH replied after 0.946 s and 24.900 s, respectively. The capture includes box-mode changes and has no wheel samples during either retract stage. It establishes a successful hub clearance in that capture. It leaves the direction during release and the stopping distance unmeasured. [Slot 3 wire capture](https://github.com/ityshchenko/klipper-cfs/blob/ac7bc4cdb2e95a95e72c53f1d76e4768997c446c/dumps/capture-2026-12-10-feed-spools-2-4/cap_feed_spools234.txt#L650-L688)
@@ -466,7 +468,7 @@ The `113` reference accepts direct shared-hub reverse (`0x07`, argument `02`) an
 2. **Bound one pulse independently of serial.** Use measured maximum reverse filament speed and measured run-on after a power cut. Arm a CFS-only, latching cutoff before the reverse command. It must remove drive power within the chosen deadline when the host, serial link or operator cue fails. Verify loss of CFS drive power through all supply paths for the installed wiring. Require `maximum speed × maximum powered interval + power-cut coast + measurement uncertainty ≤ allowable reverse travel`. The powered interval includes cutoff latency and timer tolerance. Keep the hand cutoff as backup. Validate the cutoff and margin first in a setup with verified take-up and safe travel. A serial timeout or a guessed host sleep is no substitute for that deadline.
 3. **Brake early and observe both endpoints.** In a later approved one-shot trial, use the first fresh hub mask `0x00` or the software travel or time cap, whichever arrives first, to request brake. Leave margin for the next sensor sample, host and serial latency, and measured brake run-on. Loss of telemetry, a forward wheel change, a new lane bit or a jam ends the attempt at the independent cutoff. A fresh `0x00` with PC14 still clear verifies hub clearance. Signed wheel motion followed by a quiet window establishes filament stillness to its resolution. To verify that the actual hub stops, record its shaft or drive roller directly, or use its tachometer count. The witness must show movement during reverse and remain quiet for a dwell long enough for its resolution after braking. A cutoff event establishes the independently observed power interruption. It does not demonstrate normal braking.
 
-Johnny has no verified take-up allowance for a hub-only run, no measured reverse run-on or timed independent cutoff, and no available observation of the shared hub shaft. The reference PCB has a separate tachometer output, but the stock RS-485 path does not expose it. A short guided pulse is therefore still unqualified as both a hub-clearance operation and a verified hub-stop test. This assessment ran offline. [Hub tachometer and separate odometer](https://github.com/fake-name/cfs-reverse-engineering/blob/main/PCBs.md#bldc-motor-driver)
+The test printer has no verified take-up allowance for a hub-only run, no measured reverse run-on or timed independent cutoff, and no available observation of the shared hub shaft. The reference PCB has a separate tachometer output, but the stock RS-485 path does not expose it. A short guided pulse is therefore still unqualified as both a hub-clearance operation and a verified hub-stop test. This assessment ran offline. [Hub tachometer and separate odometer](https://github.com/fake-name/cfs-reverse-engineering/blob/main/PCBs.md#bldc-motor-driver)
 
 ### Encoder-only pulse checkout
 
@@ -474,8 +476,8 @@ This narrower observation would ask whether one bounded reverse pulse moves slot
 
 With CFS power off, look through the normal spool lid if accessible. Identify any free span at the spool-side inlet and where returned filament could go before contacting a guide or roller. Keep the strand untouched. Visible free space outside the inlet can help reject a candidate with nowhere for returned material to go. It gives no verified travel allowance inside the drive. With hands clear and guards restored, check that the cutoff and the detached tip can be observed together, using a fixed phone if needed. A ruler beside the tube indicates the tip's visible retreat before it disappears. This qualifies the available view. It does not measure the safe travel limit. Leave the cutoff off throughout the checks.
 
-The encoder and a hand at the cutoff can detect and respond to faults. They cannot guarantee a maximum powered interval or coast distance if a brake request fails. The unknown slot 3 take-up, cutoff latency and run-on still prevent setting a pulse length for Johnny. A favorable visual check does not authorize motion. Seek separate approval only once the pulse has a verified travel budget and cutoff bound independent of the serial session.
+The encoder and a hand at the cutoff can detect and respond to faults. They cannot guarantee a maximum powered interval or coast distance if a brake request fails. The unknown slot 3 take-up, cutoff latency and run-on still prevent setting a pulse length for the test printer. A favorable visual check does not authorize motion. Seek separate approval only once the pulse has a verified travel budget and cutoff bound independent of the serial session.
 
 The operator confirmed that the exposed filament is visible at the detached PTFE end and expects the spool to roll back during retract. Stock retract drives the lane take-up separately. The direct hub-only candidate leaves that motor uncommanded, so passive take-up has not been demonstrated. The visual check establishes a place to observe initial filament motion. It supplies no measured reverse travel allowance or pulse duration.
 
-The [offline one-shot observer](../tools/cfs_slot3_reverse.py) exercises the reverse and brake sequence with an injected transport and cutoff. It brakes on the first observed hub clearance, travel threshold or software time budget. Missing telemetry or a reply, forward movement, a wrong hub bit or a hard travel breach requests the cutoff and ends the attempt without retry. A successful fixture run reports verified wheel stillness and the end hub bit separately from spool take-up and inlet occupancy. The operator or a fixed reference must observe take-up directly. `hub=0x00` plus a detected slot 3 inlet establishes that the tip cleared the shared hub while the lane remains occupied. It leaves the tip's exact location upstream of the hub unknown. The observer has no live command or serial-device entry point and no limits have been assigned for Johnny.
+The [offline one-shot observer](../tools/cfs_slot3_reverse.py) exercises the reverse and brake sequence with an injected transport and cutoff. It brakes on the first observed hub clearance, travel threshold or software time budget. Missing telemetry or a reply, forward movement, a wrong hub bit or a hard travel breach requests the cutoff and ends the attempt without retry. A successful fixture run reports verified wheel stillness and the end hub bit separately from spool take-up and inlet occupancy. The operator or a fixed reference must observe take-up directly. `hub=0x00` plus a detected slot 3 inlet establishes that the tip cleared the shared hub while the lane remains occupied. It leaves the tip's exact location upstream of the hub unknown. The observer has no live command or serial-device entry point and no limits have been assigned for the test printer.

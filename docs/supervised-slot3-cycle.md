@@ -1,4 +1,6 @@
-# Johnny supervised Happy Hare slot 3 cycle
+# Supervised Happy Hare slot 3 cycle on a K1 Max
+
+The test printer was a K1 Max running a custom mainboard and standard Kalico firmware.
 
 **First paired-command result on 12 December 2026.** The cut, geared
 rewind and arrival ran under one permit. The first live command pair
@@ -6,7 +8,7 @@ stopped after stage 6, before grip and purge. See the [measurements and
 recovery conditions](#first-live-command-pair).
 
 **Earlier result on 12 December 2026.** Slot 3 completed a cut, rewind, reload
-and purge in two supervised runs. The [earlier nozzle prime](supervised-slot3-load.md#completed-attended-prime-on-johnny)
+and purge in two supervised runs. The [earlier nozzle prime](supervised-slot3-load.md#completed-attended-prime-on-the-k1-max)
 established the loaded starting state. The [completed cycle](#completed-geared-rewind-reload-and-purge)
 left filament in the gears and nozzle. Treat it as loaded even though
 Happy Hare reports Unknown. The cold rewind below applies only before
@@ -24,7 +26,7 @@ MMU_UNLOAD RESTORE=0
 MMU_LOAD TOOL=2 RESTORE=0
 ```
 
-This profile is specific to Johnny's orange PETG, slot 3 (T2, gate 2),
+This profile is specific to the test printer's orange PETG, slot 3 (T2, gate 2),
 PC14, PC13 and the previously checked K1 Max route. It starts from the
 filament left in the nozzle by the completed cycle. It cannot start
 empty, switch slots or run a print. The heater target is 260 °C during
@@ -174,7 +176,7 @@ recovery, and leaves an uninterrupted cycle to be demonstrated.
 
 ### Neutral buffer after cold homing
 
-During preparation for recovery on Johnny, compression released to neutral
+During preparation for recovery on the K1 Max, compression released to neutral
 while homing. PC14 remained occupied and the wheel stayed within 0.001 mm
 of the previous check. The operator reported no handling. That change
 alone cannot demonstrate gear grip.
@@ -216,7 +218,7 @@ grip and purge. A restarted Klippy reports only newly commanded E.
 
 ### Distinguishing a draw from a stopped wheel
 
-The longer temperature check passed on Johnny. During the next four
+The longer temperature check passed on the K1 Max. During the next four
 1 mm steps, the encoder changed by 0.003143 mm in the feed direction.
 The cumulative stationary check stopped the draw at 7 mm total. No
 PRINT or refill was requested. Three independent quiet windows over
@@ -247,7 +249,7 @@ cannot qualify grip or nozzle delivery.
 
 ### Live neutral draw result
 
-On Johnny the neutral draw issued 12 additional 1 mm extruder steps
+On the test printer, the neutral draw issued 12 additional 1 mm extruder steps
 over the bucket at X188 Y303.5 Z40. At **19 mm cumulative commanded E**,
 the single-step wheel check stopped the test. The last recorded
 pre-step temperature was 259.72 °C at a 260 °C target. The operator
@@ -272,7 +274,7 @@ added after the live test and cannot reconstruct the missing sample.
 
 ### Recorder installation and cold checks
 
-Johnny now runs the recorder. After the restart, Klippy exposed an
+The K1 Max now runs the recorder. After the restart, Klippy exposed an
 empty `mmu.cfs_load.grip_samples` list. An isolated simulation using
 the installed module reproduced a stop at 19 mm and retained the
 synthetic failing sample. No powered grip or purge was run to test
@@ -298,7 +300,7 @@ before another powered load test.
 
 ## Attended geared unload, reload and purge
 
-This is a separate slot 3 test on Johnny, using the operator-confirmed
+This is a separate slot 3 test on the K1 Max, using the operator-confirmed
 nozzle prime as the starting evidence. The generic CYCLE operation starts
 empty, loads and then unloads. ROUNDTRIP starts loaded. Its local helper
 requires the private successful prime record, a fresh controller, a homed
@@ -325,7 +327,7 @@ the PC14-only recovery to remove filament from the gears.
    if the pull lasts over seven seconds or the mechanism misbehaves.
 4. After the operator confirms, recheck the route and heat for the short
    release. The [AFC K1 default](https://github.com/mikeinredding/AFC-Klipper-Add-On/blob/06349fffbd4e56151900b5939fa9196bb7b5f656/extras/AFC_CFS.py#L1260-L1274)
-   also found in Johnny's inactive driver specifies a 12 mm release at
+   also found in the test printer's inactive driver specifies a 12 mm release at
    300 mm/min (5 mm/s) [between START and FINISH](https://github.com/mikeinredding/AFC-Klipper-Add-On/blob/06349fffbd4e56151900b5939fa9196bb7b5f656/extras/AFC_CFS.py#L2433-L2494).
    The host turns the heater off before issuing FINISH. Require
    a successful FINISH, one fresh PC14 clear edge, cleared hub, unchanged
@@ -389,7 +391,7 @@ rechecked the quiet drive, tension, wheel position and occupied route.
 The separate AFTER_PULL run continued from the recorded pull. The cutter
 and START ran only once across the two runs.
 
-| Phase | Observed on Johnny |
+| Phase | Observed on the K1 Max |
 | --- | --- |
 | Release and rewind | With a 260 °C target, the extruder released 12 mm at 5 mm/s. FINISH replied in 9.50 s. The encoder measured 1,028.95 mm in reverse, PC14 cleared and the hub mask became `0x00`. The operator observed clean take-up and a natural stop. |
 | Reload | After the empty-path check, slot 3 advanced 1,041.21 mm on the encoder. A fresh PC14 edge triggered stage 6 in the 0 → 4 → 5 → 6 sequence. The buffer reached compression. The wheel spanned 0.00237 mm over 1.072 s. The operator confirmed the stop. |
@@ -407,7 +409,7 @@ and printing still need separate validation.
 
 ## Attended slot 3 rewind
 
-**Verified on Johnny on 12 December 2026.** Happy Hare issued one retract START and one FINISH through the stock CFS. An interrupted observation separated the stages. After the wheel comparison was corrected, a separate read-only reconciliation recorded `Unloaded`, tool 2 and gate 2. The supervised command has no active permit. The ordinary motion lock is still in force. No heat, printer motion, cutting or forward feed was part of this test.
+**Verified on the K1 Max, 12 December 2026.** Happy Hare issued one retract START and one FINISH through the stock CFS. An interrupted observation separated the stages. After the wheel comparison was corrected, a separate read-only reconciliation recorded `Unloaded`, tool 2 and gate 2. The supervised command has no active permit. The ordinary motion lock is still in force. No heat, printer motion, cutting or forward feed was part of this test.
 
 This recovery is specific to a cold, ungripped strand that reached PC14 on physical slot 3. Keep AFC disabled, the PTFE seated, the spool clear to rewind and the operator within reach of independent CFS power. Keep hands clear of the mechanism and leave the buffer alone. Observe spool take-up and listen to the drive. Cut power immediately for binding, grinding, loose loops, another lane moving, or continued drive beyond the briefed stage time. The firmware controls motion between replies. The 7 s START and 30 s FINISH limits are host response deadlines and operator cutoff cues. The software cannot remove power or enforce a travel ceiling during a blocked serial exchange. A manual power cut ends the test.
 
@@ -422,7 +424,7 @@ The starting point is the [AFC standalone reel routine](https://github.com/mikei
 
 ### First live START
 
-On 12 December 2026 Johnny's preflight read hub `0x04`, inlet `0x0f`, buffer `0x00` and PC14 present. The operator described compression changing to tension. START replied with status zero in 0.747 seconds, the wheel moved from 0.014984 to 24.101667 mm, and the buffer reported tension (`0x02`). The operator heard the drive stop on its own. During the pause PC14 cleared for 0.943 seconds and returned present. The operator reported accidentally moving the buffer lever. The controller withheld FINISH, released the port and paused with path unknown. Two independent stationary checks later returned 23.912394 mm with zero span, tension, PC14 present and unchanged masks.
+On 12 December 2026 the K1 Max preflight read hub `0x04`, inlet `0x0f`, buffer `0x00` and PC14 present. The operator described compression changing to tension. START replied with status zero in 0.747 seconds, the wheel moved from 0.014984 to 24.101667 mm, and the buffer reported tension (`0x02`). The operator heard the drive stop on its own. During the pause PC14 cleared for 0.943 seconds and returned present. The operator reported accidentally moving the buffer lever. The controller withheld FINISH, released the port and paused with path unknown. Two independent stationary checks later returned 23.912394 mm with zero span, tension, PC14 present and unchanged masks.
 
 ### Live FINISH and encoder settling
 
@@ -432,7 +434,7 @@ The old check rejected the exact comparison to the first post-reply float, leavi
 
 To reconcile a completed rewind after this specific wheel fault, save the failed trial's `mmu` object under `status.mmu` with a Unix timestamp `recorded` in a private JSON file before restart. Preserve the original in-process observations. Once restarted, the local helper can run `verify --finish-record <file> --observed-clean-stop` with the same socket option. This requires an observed clean stop with power still on. It accepts evidence up to 30 minutes old and performs two separate pinned, read-only sweeps. The tool map must agree and PC14 must stay clear. Both hub masks must be empty, inlets unchanged and the wheel within the recorded span limit. Success records `reconciled` and `Unloaded` with normal motion locked. The check cannot initiate a retract. A subsequent restart always returns to unknown.
 
-The final read-only verification ran on Johnny after installing the correction. Both pinned windows reported wheel 1042.513672 mm with zero span, hub `0x00`, inlets `0x0f`, PC14 clear and buffer `0x02`. The total span including the FINISH reading was 0.002319336 mm. A tension reading after hub clearance also appears in the [K1 Max capture](https://github.com/ityshchenko/klipper-cfs/blob/ac7bc4cdb2e95a95e72c53f1d76e4768997c446c/dumps/capture-2026-12-10-feed-spools-2-4/cap_feed_spools234.txt#L668-L687). Do not infer strand tension or gear grip from that value with the hub empty. The next load still has a neutral-buffer precondition. A second powered rewind was unnecessary.
+The final read-only verification ran on the test printer after installing the correction. Both pinned windows reported wheel 1042.513672 mm with zero span, hub `0x00`, inlets `0x0f`, PC14 clear and buffer `0x02`. The total span including the FINISH reading was 0.002319336 mm. A tension reading after hub clearance also appears in the [K1 Max capture](https://github.com/ityshchenko/klipper-cfs/blob/ac7bc4cdb2e95a95e72c53f1d76e4768997c446c/dumps/capture-2026-12-10-feed-spools-2-4/cap_feed_spools234.txt#L668-L687). Do not infer strand tension or gear grip from that value with the hub empty. The next load still has a neutral-buffer precondition. A second powered rewind was unnecessary.
 
 Klippy was ready, unpaused and idle with zero heater targets and serial released. AFC was absent and the local credential was removed. The installed overlay matched all 147 manifest entries, and the configuration checksum was unchanged. The test logs and restore plan are stored privately on the test printer. The bundle excludes the printer's private identity and operator credentials.
 
@@ -442,7 +444,7 @@ At this earlier cold-rewind milestone the Windows suite passed 86 tests. The dis
 
 The 12 December 2026 host check found Klippy ready, AFC absent, the CFS adapter released, and Happy Hare motion locked. The live tool map `[0, 1, 2, 3]` selects physical slot 3 as `TOOL=2`, gate `2`, CFS mask `0x04`. Both PC14 readers reported present. The cutter reported released, XYZ was unhomed and both heater targets were zero. The current hub state was not sampled. The last recorded sensor read found slot 3 occupying the hub. No CFS frames or G-code were sent during this check.
 
-Slot 3 contains orange Fillamentum PETG. Use the operator's specified **260 °C** loading target when the powered cycle is separately approved. Keep heater targets at zero during setup. Johnny's Klippy config permits that target, but `min_extrude_temp` is 10 °C and `can_extrude` already reported true at 31.24 °C. The live test must gate extruder capture and release on the measured temperature reaching and stabilizing at the test target. [Klipper heater status](https://www.klipper3d.org/Status_Reference.html#heater)
+Slot 3 contains orange Fillamentum PETG. Use the operator's specified **260 °C** loading target when the powered cycle is separately approved. Keep heater targets at zero during setup. The test printer's Klippy config permits that target, but `min_extrude_temp` is 10 °C and `can_extrude` already reported true at 31.24 °C. The live test must gate extruder capture and release on the measured temperature reaching and stabilizing at the test target. [Klipper heater status](https://www.klipper3d.org/Status_Reference.html#heater)
 
 ## Single-use permit
 
@@ -451,7 +453,7 @@ The overlay provides `CFS_SUPERVISED_TRIAL` on the pinned Klippy backend. A qual
 - `CFS_SUPERVISED_TRIAL OP=UNLOAD PERMIT=<issued permit>` is the unload-first recovery. It reconciles identity and requires slot 3 at the inlet, exactly `0x04` at the hub, continuing PC14 presence, and independent evidence that the slot 3 strand reaches the extruder and the cut-based recovery is appropriate. It sends no feed-stage requests. The stock FINISH endpoint parks the strand on the slot side of a clear hub. A stop with the tip inside the hub has no qualified endpoint.
 - `CFS_SUPERVISED_TRIAL OP=CYCLE PERMIT=<issued permit>` is a separate trial from a verified empty shared path. It requests one slot 3 load with purge skipped, then one unload. Neither operation renews the permit. No reload follows recovery unload.
 
-Johnny's overlay was updated on 12 December 2026. After restarting, Klippy reported ready with `CFS_SUPERVISED_TRIAL` registered, `cfs_slot3_trial: unavailable`, and `motion_locked: true`. AFC was absent, the serial adapter was released, PC14 reported present, the cutter reported released, and both heater targets were zero. The configuration checksum matched the pre-install checksum. The update sent no CFS or motion commands.
+The K1 Max overlay was updated on 12 December 2026. After restarting, Klippy reported ready with `CFS_SUPERVISED_TRIAL` registered, `cfs_slot3_trial: unavailable`, and `motion_locked: true`. AFC was absent, the serial adapter was released, PC14 reported present, the cutter reported released, and both heater targets were zero. The configuration checksum matched the pre-install checksum. The update sent no CFS or motion commands.
 
 The permit requires a live provider for exclusive transport, operating supervision and calibrated evidence before an offer can be made. The offline provider simulates those inputs. A physical cutoff is independent of the permit's software deadline, which prevents follow-up writes after expiry.
 
@@ -465,7 +467,7 @@ Software qualification still needs a fresh pinned read proving hub mask `0x04`, 
 
 ### PC14-only recovery check on 12 December 2026
 
-The operator confirmed that the orange slot 3 strand reached PC14 without being drawn into the extruder gears, the PTFE was seated, the spool was clear to rewind, and the CFS cutoff was reachable. Johnny's pinned address-1 identity request timed out before the version or hub bank was requested. A single captured read-only discovery request then matched the pinned UID at the unaddressed reply address. No address assignment followed, so there is no fresh hub mask. PC14 remained present, the adapter was released, AFC was absent, and the installed motion lock and unarmed permit held. [Captured address-loss and recovery exchange](https://github.com/ityshchenko/klipper-cfs/blob/ac7bc4cdb2e95a95e72c53f1d76e4768997c446c/dumps/capture-2026-12-10-feed-spools-2-4/cap_feed_spools234.txt#L19-L35)
+The operator confirmed that the orange slot 3 strand reached PC14 without being drawn into the extruder gears, the PTFE was seated, the spool was clear to rewind, and the CFS cutoff was reachable. The pinned address-1 identity request timed out before the version or hub bank was requested. A single captured read-only discovery request then matched the pinned UID at the unaddressed reply address. No address assignment followed, so there is no fresh hub mask. PC14 remained present, the adapter was released, AFC was absent, and the installed motion lock and unarmed permit held. [Captured address-loss and recovery exchange](https://github.com/ityshchenko/klipper-cfs/blob/ac7bc4cdb2e95a95e72c53f1d76e4768997c446c/dumps/capture-2026-12-10-feed-spools-2-4/cap_feed_spools234.txt#L19-L35)
 
 For this starting position, qualify a CFS-only rewind without a cut, heat, or toolhead extrusion. The installed `OP=UNLOAD` assumes a strand in the extruder and runs the guarded cut and extruder-release sequence. Keep that permit unavailable for this recovery. The reference sensor-feed rewind cleared the hub, so its endpoint is beyond the shared detector on the slot side. The capture establishes wire ordering and the cleared detector. It does not establish direction throughout firmware release or shaft stop. Restore the addressed link under separate approval, confirm only slot 3 occupies the hub, then qualify the CFS-only stopping and travel behavior before any powered attempt. [Slot 3 rewind capture](https://github.com/ityshchenko/klipper-cfs/blob/ac7bc4cdb2e95a95e72c53f1d76e4768997c446c/dumps/capture-2026-12-10-feed-spools-2-4/cap_feed_spools234.txt#L668-L687) · [Stock release and motor-stop audit](supervised-slot3-load.md#supervised-slot-3-rewind-preparation-with-a-no-forward-feed-requirement)
 
@@ -477,11 +479,11 @@ The offline overlay adds `CFS_SUPERVISED_TRIAL OP=REWIND PERMIT=<issued permit>`
 
 START must end with independent drive-idle evidence and the slot 3 route still selected before FINISH can run. Success requires a fresh PC14 clearing, hub `0x00`, unchanged inlet mask, confirmed shared-path clearance, measured reverse wheel travel and a stationary wheel window under continued independent drive-idle confirmation. The permit is consumed once. A failed or interrupted attempt trips the armed cutoff, closes the adapter and leaves the Happy Hare path unknown.
 
-The fixture replays the recorded slot 3 START and FINISH reply delays of 0.946 and 24.899 seconds. Those are two observations from another K1 Max. The fixture's encoder positions, cutoff and drive-idle reports are synthetic. FINISH has no live wheel samples in the capture, and the firmware's release can command a brief change of drive direction. Johnny still needs independent hub and feeder stop evidence and a verified cutoff and travel envelope that covers firmware run-on during that blind interval. The stock endpoint parks the filament beyond the hub detector on slot 3's side. [Slot 3 rewind capture](https://github.com/ityshchenko/klipper-cfs/blob/ac7bc4cdb2e95a95e72c53f1d76e4768997c446c/dumps/capture-2026-12-10-feed-spools-2-4/cap_feed_spools234.txt#L668-L687) · [Stock release and motor-stop audit](supervised-slot3-load.md#supervised-slot-3-rewind-preparation-with-a-no-forward-feed-requirement)
+The fixture replays the recorded slot 3 START and FINISH reply delays of 0.946 and 24.899 seconds. Those are two observations from another K1 Max. The fixture's encoder positions, cutoff and drive-idle reports are synthetic. FINISH has no live wheel samples in the capture, and the firmware's release can command a brief change of drive direction. The test printer still needs independent hub and feeder stop evidence and a verified cutoff and travel envelope that covers firmware run-on during that blind interval. The stock endpoint parks the filament beyond the hub detector on slot 3's side. [Slot 3 rewind capture](https://github.com/ityshchenko/klipper-cfs/blob/ac7bc4cdb2e95a95e72c53f1d76e4768997c446c/dumps/capture-2026-12-10-feed-spools-2-4/cap_feed_spools234.txt#L668-L687) · [Stock release and motor-stop audit](supervised-slot3-load.md#supervised-slot-3-rewind-preparation-with-a-no-forward-feed-requirement)
 
 ### Live unload preflight
 
-The operator authorized motion and reported the CFS connected and powered. The live read matched the full pinned identity, hub `0x04`, inlet `0x0f`, and neutral buffer `0x00`. PC14 was present both before and after the read. Eight wheel samples over one second had zero span. Johnny still had the earlier permit overlay installed and exposed no independent drive-idle or cutoff witness. The attempt stopped before issuing START. AFC stayed disabled, normal motion stayed locked, and the serial adapter was released.
+The operator authorized motion and reported the CFS connected and powered. The live read matched the full pinned identity, hub `0x04`, inlet `0x0f`, and neutral buffer `0x00`. PC14 was present both before and after the read. Eight wheel samples over one second had zero span. The test printer still had the earlier permit overlay installed and exposed no independent drive-idle or cutoff witness. The attempt stopped before issuing START. AFC stayed disabled, normal motion stayed locked, and the serial adapter was released.
 
 The rewind overlay was subsequently installed with the permit unarmed. Klippy returned ready, the printer configuration checksum matched, and the live command advertised `REWIND`. The command rejected an unissued permit, and `MMU_UNLOAD` independently rejected normal motion. PC14 stayed present, AFC was absent, and the adapter remained released. The operator confirmed access to the CFS-only hand cutoff and no view or signal for the shared hub drive. No START or FINISH request was sent.
 
@@ -503,19 +505,19 @@ python tools/cfs_rewind_operator.py --klippy-socket "$HOME/printer_data/comms/kl
     confirm --stage START --challenge "$PROMPT_CHALLENGE" --answer STOPPED
 ```
 
-The local API can acknowledge an existing prompt. Permit creation still needs a calibrated supervisor that supplies a physical cutoff and qualified time and travel bounds. The [AFC cfs-support reference](https://github.com/mikeinredding/AFC-Klipper-Add-On/blob/06349fffbd4e56151900b5939fa9196bb7b5f656/extras/AFC_CFS.py#L2430-L2495) uses an extruder release between START and FINISH for filament held in the toolhead gears. Johnny's occupied path ends at PC14, so the first test keeps the extruder and cutter inactive.
+The local API can acknowledge an existing prompt. Permit creation still needs a calibrated supervisor that supplies a physical cutoff and qualified time and travel bounds. The [AFC cfs-support reference](https://github.com/mikeinredding/AFC-Klipper-Add-On/blob/06349fffbd4e56151900b5939fa9196bb7b5f656/extras/AFC_CFS.py#L2430-L2495) uses an extruder release between START and FINISH for filament held in the toolhead gears. The test printer's occupied path ends at PC14, so the first test keeps the extruder and cutter inactive.
 
-Johnny now has the preflight and operator endpoints installed. The registered `CFS_REWIND_CHECK` matched the pinned device and reported PC14 present, inlet `0x0f`, hub `0x04`, buffer neutral and zero encoder span. Klippy returned with the serial adapter released, AFC absent, no pending operator prompt and normal motion locked. The permit remained unavailable.
+The K1 Max now has the preflight and operator endpoints installed. The registered `CFS_REWIND_CHECK` matched the pinned device and reported PC14 present, inlet `0x0f`, hub `0x04`, buffer neutral and zero encoder span. Klippy returned with the serial adapter released, AFC absent, no pending operator prompt and normal motion locked. The permit remained unavailable.
 
 ## Offline cycle and success criteria
 
 | Boundary | Required evidence |
 | --- | --- |
-| Start | Reconcile the CFS identity and confirm exclusive ownership. Use the recovery or cycle starting path above. For the cycle, also require the buffer neutral. Confirm the PTFE path is seated. The operator is at the cutoff. Confirm the configured route and XYZ homing before any XY move. Johnny's clearance is Z ≥ 40 mm for rear service travel, routing lateral crossings in front of the cutter and purge hardware at Y 285. |
+| Start | Reconcile the CFS identity and confirm exclusive ownership. Use the recovery or cycle starting path above. For the cycle, also require the buffer neutral. Confirm the PTFE path is seated. The operator is at the cutoff. Confirm the configured route and XYZ homing before any XY move. The test printer's clearance is Z ≥ 40 mm for rear service travel, routing lateral crossings in front of the cutter and purge hardware at Y 285. |
 | Load | Run the Happy Hare slot 3 load with purge skipped. Confirm a fresh PC14 arrival, bounded stage-6 settling and the hub-to-extruder handoff before capture. Confirm actual 260 °C loading readiness and fresh grip evidence. Successful load commits tool 2 and gate 2. |
 | Unload | Begin after the occupied recovery path is verified or after the trial's confirmed load. Verify a released cutter, a fresh full-depth trigger and stable release after withdrawal before retract START. Verify the extruder release handoff, then send FINISH once. Require PC14 clear, hub mask `0x00`, confirmed motor idle and cutter released before committing `Unloaded`. |
 | Finish | Revoke the single-use permit, release the adapter and clear the test heater target. Check that AFC remains disabled and normal CFS motion is locked. Missing evidence or an interrupted stage ends the attempt with no automatic retry, restore move or replacement command. |
 
-The two registered commands for the **offline fixture** are `MMU_LOAD TOOL=2 SKIP_PURGE=1 RESTORE=1` and `MMU_UNLOAD RESTORE=1`. Restore is included so the first operation releases its saved position before the second operation parks again. The fixture supplies synthetic grip, motor idle and handoff evidence. On Johnny the PC13 alias reports a level alone. A live cut requires fresh edge history. The encoder measures filament displacement, while independent evidence is required for the hub drive to be idle. The earlier arrival trial had movement after stage 6 and did not establish a safe overrun allowance. [Arrival trial and observations](supervised-slot3-load.md)
+The two registered commands for the **offline fixture** are `MMU_LOAD TOOL=2 SKIP_PURGE=1 RESTORE=1` and `MMU_UNLOAD RESTORE=1`. Restore is included so the first operation releases its saved position before the second operation parks again. The fixture supplies synthetic grip, motor idle and handoff evidence. On the test printer, the PC13 alias reports a level alone. A live cut requires fresh edge history. The encoder measures filament displacement, while independent evidence is required for the hub drive to be idle. The earlier arrival trial had movement after stage 6 and did not establish a safe overrun allowance. [Arrival trial and observations](supervised-slot3-load.md)
 
 PC14 presence rules out a new load and gives only the toolhead end of the occupied path. Unload-first still needs confirmed slot provenance, a qualified cutter edge recorder, and independent hub idle and retract handoff evidence. The later cycle also needs the stage-6 travel and settling bounds. This setup leaves the installed lock in place.

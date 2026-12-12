@@ -9,7 +9,7 @@ import time
 
 from .arrival_trial import _READS, _TrialSerial, _steady_wheel
 from .driver import Command, Feed, Retract, WireProfile
-from .load_operator import PETG_TARGET, PROFILE, _LoadDriver
+from .load_operator import PROFILE, _LoadDriver
 from .nozzle_trial import NozzleDriver, NozzleSerial, _IDLE, _STATE, _wire
 from .protocol import CfsError, LinkError, Session, slot_mask
 from .read_first import ADDRESS, INITIAL_QUIET, REPLY_TIMEOUT, SerialIO
@@ -138,16 +138,16 @@ def _hot(owner, deadline):
     owner._active()
     try:
         owner.heating = True
-        heater.set_temp(PETG_TARGET)
+        heater.set_temp(owner.heat_target)
         stable = None
         end = min(deadline, owner.clock.now() + 150.)
         while True:
             owner._active()
             now = owner.clock.now()
             temp, target = heater.get_temp(now)
-            if not 0 < temp <= 270. or target != PETG_TARGET or now >= end:
-                raise CfsError("Unable to stabilize for PETG unloading")
-            if abs(temp - PETG_TARGET) > 2.:
+            if not 0 < temp <= owner.heat_ceiling or target != owner.heat_target or now >= end:
+                raise CfsError(f"Unable to stabilize for {owner.material} unloading")
+            if abs(temp - owner.heat_target) > 2.:
                 stable = None
             elif stable is None:
                 stable = now
@@ -168,8 +168,8 @@ def _stroke(owner, adapter, deadline):
     if cutter.level is not False or tuple(owner.head.get_position()[:2]) != layout.cut_start_position:
         raise CfsError("Cutter not released at its approach")
     temp, target = owner.head.get_extruder().get_heater().get_temp(clock.now())
-    if not isfinite(temp) or abs(temp - PETG_TARGET) > 5. or target != PETG_TARGET:
-        raise CfsError("PETG temperature changed before the cutter stroke")
+    if not isfinite(temp) or abs(temp - owner.heat_target) > 5. or target != owner.heat_target:
+        raise CfsError(f"{owner.material} temperature changed before the cutter stroke")
     owner.cycle["released_before_cut"] = True
     edge = cutter.checkpoint() if hasattr(cutter, "checkpoint") else None
     owner.cutting = True
@@ -323,8 +323,8 @@ def _unload(owner, adapter, deadline, link, driver, *, check_boundary=None):
     with _hot(owner, deadline) as heater:
         _unchanged(owner, driver, pulled, slot_mask(owner.gate), (2,))
         temp, target = heater.get_temp(clock.now())
-        if not isfinite(temp) or abs(temp - PETG_TARGET) > 5. or target != PETG_TARGET:
-            raise CfsError("PETG release temperature changed")
+        if not isfinite(temp) or abs(temp - owner.heat_target) > 5. or target != owner.heat_target:
+            raise CfsError(f"{owner.material} release temperature changed")
         owner._active()
         clear_baseline = owner.checkpoint
         owner.checkpoint = None

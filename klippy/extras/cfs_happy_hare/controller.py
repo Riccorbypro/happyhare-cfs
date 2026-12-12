@@ -16,7 +16,7 @@ from .fluidd_cycle import CONFIRM, FluiddOperation
 from .happy_hare import ExternalFilamentCommands, ExternalToolChange, FILAMENT_COMMANDS
 from .klippy_backend import KlippyHardwareBackend
 from .load_operator import AttendedLoad
-from .native import NativeCommands
+from .native import NativeCommands, read_native_profiles
 from .protocol import CfsError
 from .read_first import MOTION_LOCKED, ReactorClock, ReadFirstCfs, valid_uid, valid_version
 from .rewind_check import check_rewind_start
@@ -82,6 +82,7 @@ class CfsReadOnlyUnit:
             self.native_gates = tuple(map(int, gates.split(",")))
             if len(set(self.native_gates)) != len(self.native_gates):
                 raise config.error("Duplicate gate in native_gates")
+        self.native_profiles = read_native_profiles(config, self.native_gates)
         self.legacy_inputs = {}
         # Keep established Klippy pin owners, including existing status monitors.
         sections = {section.get_name().casefold(): section for section in config.get_prefix_sections("")}
@@ -165,7 +166,7 @@ class CfsReadOnlyController:
         except CfsError as error:
             raise config.error(f"Cannot load CFS gate profiles or mapping: {error}") from error
         if unit.native_gates:
-            self.native = NativeCommands(self, unit.native_gates)
+            self.native = NativeCommands(self, unit.native_gates, unit.native_profiles)
             self._filament_commands = ExternalFilamentCommands(self.native)
         self.external_cfs_toolchange = ExternalToolChange(self.native or self.cfs)
         COMMAND_REGISTRY["MmuChangeToolCommand"](self)

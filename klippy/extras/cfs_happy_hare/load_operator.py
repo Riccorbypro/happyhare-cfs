@@ -76,6 +76,11 @@ class _Arrival(_EncoderArrivalUnit):
 class AttendedLoad:
     """The slot 3 permits and the shared, single-gate load stages."""
 
+    # The historical permits and their recovery records are PETG only.
+    # Native manual commands override these values for the active gate.
+    material = "PETG"
+    heat_target = PETG_TARGET
+    heat_ceiling = 270.
     tool = 2
     gate = 2
     expected_inlets = 15
@@ -122,7 +127,7 @@ class AttendedLoad:
                 or tuple(host.ttg_map) != self.expected_map or not host.hardware.layout.k1_purge_bucket
                 or self._status("print_stats")["state"] != "standby"
                 or self._status("heater_bed")["target"] != 0
-                or self._status("extruder")["target"] != (PETG_TARGET if self.heating else 0)
+                or self._status("extruder")["target"] != (self.heat_target if self.heating else 0)
                 or (not self.cutting and host.cfs_inputs["cutter_pin"].level is not False)
                 or not set("xyz").issubset(self._status("toolhead")["homed_axes"])):
             raise CfsError("Lost idle, homing, cutter, bypass, heat or tool map conditions")
@@ -468,7 +473,7 @@ class AttendedLoad:
         self._active()
         try:
             self.heating = True
-            heater.set_temp(PETG_TARGET)
+            heater.set_temp(self.heat_target)
             stable = None
             reserve = 120. if nozzle is not None else (45. if neutral_grip else 15.)
             heating_deadline = min(self.clock.now() + 150., deadline - reserve)
@@ -479,9 +484,9 @@ class AttendedLoad:
                     raise CfsError("Buffer changed during heating")
                 now = self.clock.now()
                 temp, target = heater.get_temp(now)
-                if not isfinite(temp) or temp <= 0. or temp > 270. or target != PETG_TARGET:
+                if not isfinite(temp) or temp <= 0. or temp > self.heat_ceiling or target != self.heat_target:
                     raise CfsError("Unexpected hotend temperature or target")
-                if abs(temp - PETG_TARGET) > 2.:
+                if abs(temp - self.heat_target) > 2.:
                     stable = None
                 elif stable is None:
                     stable = now
@@ -491,7 +496,7 @@ class AttendedLoad:
                 elif now - stable >= (15. if neutral_grip else 3.):
                     break
                 if now >= heating_deadline:
-                    raise CfsError("PETG temperature did not stabilize")
+                    raise CfsError(f"{self.material} temperature did not stabilize")
                 self.clock.sleep(.25)
 
             if nozzle is not None:
@@ -502,8 +507,8 @@ class AttendedLoad:
                 if self._observe(driver) != 1:
                     raise CfsError("Lost compression before a capture step")
                 temp, target = heater.get_temp(self.clock.now())
-                if not isfinite(temp) or abs(temp - PETG_TARGET) > 2. or target != PETG_TARGET:
-                    raise CfsError("The PETG temperature left its capture band")
+                if not isfinite(temp) or abs(temp - self.heat_target) > 2. or target != self.heat_target:
+                    raise CfsError(f"The {self.material} temperature left its capture band")
                 adapter.execute(Action.CAPTURE_FIRST, Extrusion(1., 1.), deadline)
                 self.grip = dict(extruded_mm=i, temperature=temp, neutral=False)
                 self.clock.sleep(.15)

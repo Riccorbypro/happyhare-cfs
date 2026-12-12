@@ -46,6 +46,12 @@ class ExternalFilamentCommands:
                        restore=bool(gcmd.get_int("RESTORE", getattr(self.unit, "default_restore", 1), minval=0, maxval=1)))
 
     def unload(self, gcmd):
+        if set(gcmd.get_command_parameters()) == {"RECOVERY_GATE", "CONFIRM"}:
+            recover = getattr(self.unit, "rewind_gripped", None)
+            if recover is None or gcmd.get("CONFIRM") != "GRIPPED_AT_CUTOFF":
+                raise gcmd.error("Occupied recovery requires a confirmed grip and a supervised cutoff")
+            recover(gcmd.get_int("RECOVERY_GATE", minval=0, maxval=3))
+            return
         self._require_options(gcmd, {"RESTORE", "EXTRUDER_ONLY", "SKIP_TIP"})
         if (gcmd.get_int("EXTRUDER_ONLY", 0, minval=0, maxval=1)
                 or gcmd.get_int("SKIP_TIP", 0, minval=0, maxval=1)):

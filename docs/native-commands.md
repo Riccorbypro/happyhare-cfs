@@ -25,21 +25,56 @@ mode off on a machine used for prints or receiving automated G-code.
    button must have empty press and release scripts. Direct pins can record
    edges themselves. Keep the printer's normal `[pause_resume]`, `[respond]`,
    `[virtual_sdcard]`, print statistics, bed heater and single extruder.
-4. Save the real gate profiles and tool mapping in the Happy Hare UI. This
-   implementation uses the tested K1 travel envelope and a **260 °C PETG**
-   profile. Editing a label never authorizes a gate. Every enabled gate needs
-   separate physical qualification for this material, path and rewind length.
-5. Only after qualification, set the following option in that same unit
-   section and restart Klippy. Omission keeps the original read-first behavior.
-   This example restricts motion to physical slot 3, which is gate 2.
+4. Check the real spools, the Happy Hare tool map and the temperature for
+   each material. Qualify each gate separately for the material, heater,
+   path, cutter and rewind length. UI labels cannot authorize a gate.
+5. Set the profiles in the same unit section. Enable only qualified gates
+   and restart Klippy. The example defines four profiles and enables only
+   physical slot 3, which is gate 2.
 
    ```ini
    native_gates: 2
+   native_profiles: 0=ASA-CF@270, 1=ABS@270, 2=PETG@260, 3=PLA@240
    ```
 
-   The parser accepts a comma-separated list of unique zero-based gate
-   numbers. Do not enable other slots based on a simulated result. In native
-   mode the old trial permits and local operator endpoints are unavailable.
+   `native_gates` accepts unique zero-based gate numbers separated by
+   commas. Omitting it keeps motion locked, even with profiles present.
+   In native mode the old trial permits and local operator endpoints are
+   unavailable. Historical slot 3 trials remain fixed at 260 °C PETG.
+
+## Material temperatures
+
+`native_profiles` associates each physical gate with a material and a
+temperature in °C. The four supported pairs are shown above. A profile
+can be assigned to any gate. Include each enabled gate exactly once.
+Tool aliases use the same physical gate profile. If you omit the setting,
+every gate used for native motion requires the existing Happy Hare
+**PETG, 260 °C** label.
+
+With explicit profiles, an unlabelled gate can use its configured pair.
+A conflicting material or positive temperature in a saved Happy Hare
+profile blocks the operation. Check both fields in Fluidd after changing
+spools. KlipperScreen preserves the old temperature when editing material.
+The heater target always comes from the configured pair. Editing UI
+labels never requests heat.
+
+The outgoing profile governs the cut and 12 mm gear release. The incoming
+profile governs grip and purge. The controller checks both profiles before
+cutting or feeding. Each heated stage requires a stable temperature within
+2 °C of target. Grip stays within 2 °C. Cutting, release and purge require
+temperatures within 5 °C. The full band must clear the extruder's minimum
+extrusion temperature and stay below its configured maximum. A 270 °C
+target requires `max_temp` above 275 °C. Keep the printer's hardware limits
+unchanged. Each heated stage returns the target to zero on exit.
+
+An unload can leave cut filament inside the nozzle. Happy Hare retains the
+last purged material in `mmu.cfs_nozzle_residual` across unload, selection
+and tool remapping. Equal or higher target temperatures may proceed after
+the usual checks. A lower target blocks a direct change **before the cut**
+and a separate load **before the feed**. For example, ABS to PLA remains
+blocked after unloading ABS. A compatible lower-temperature transition needs
+separate nozzle clearance and inspection. Restarting alone cannot clear
+material from the nozzle.
 
 ## At startup and after restart
 
@@ -47,6 +82,10 @@ The driver starts **Unknown**, with the serial port closed. It does not
 restore a loaded tool from a file. Inspect the shared path before homing.
 If filament is present, leave motion locked and resolve the occupied path
 separately. A tip at the arrival switch gives no evidence of gear grip.
+The previous nozzle material is unknown after restart. Before confirming
+an empty path, confirm that the nozzle is clear of incompatible
+residue for the intended first load. If uncertain, leave motion locked.
+Neither PC14 nor the hub sensors can verify the inside of the nozzle.
 
 With a physically empty shared tube, stationary drive, safe homed XYZ,
 head in front of the service area, unobstructed cutter and bucket, and
@@ -58,6 +97,32 @@ released cutter, bypass, buffer and stationary wheel. It sends no motion
 or heat. A screen declaration of a tool, gate or loaded state cannot
 override the physical checks. A failed operation needs inspection and a
 restart before a new empty-path verification.
+
+### Rewinding a known strand after restart
+
+If the source spool, material and physical grip in the gears have been
+independently confirmed, a supervised startup rewind can return to an
+empty tube. The arrival switch alone is insufficient. Use this only at
+both physical stops, with the tube seated, a clear route to the cutter
+and bucket, the spool free to rewind, the drive quiet, XYZ safely homed,
+both heater targets off and the nozzle at or below 50 °C.
+
+Run `MMU_CHECK_GATES`. Within 60 seconds the following example can
+**heat, cut, release and rewind** physical slot 3. It requires its gate
+to be enabled, uniquely mapped, present at the inlet and the only strand
+in the hub. The buffer must be neutral and the arrival switch must stay
+present. Verify the actual source before using this example.
+
+```gcode
+MMU_UNLOAD RECOVERY_GATE=2 CONFIRM=GRIPPED_AT_CUTOFF
+```
+
+The driver rechecks the pinned box, encoder, sensors and configured
+material. It cannot feed, purge, repeat the rewind or mark the source as
+loaded. After success it retains the source material as nozzle residue
+and leaves ordinary motion locked. Inspect take-up, the empty shared path
+and drive stop before using **Verify empty**. Never restart to repeat an
+interrupted cutter stroke, START or FINISH.
 
 ## Everyday controls
 
@@ -118,8 +183,9 @@ E. It never automatically returns XY to the previous position.
 ## Verification scope
 
 `tests/pinned_lifecycle.py` uses the actual patched Happy Hare dispatcher
-and pinned Kalico parser. Simulated hardware exercises a remapped gate,
-a tool alias, cross-gate cut and reload, invalid routes, disconnection,
+and pinned Kalico parser. Simulated hardware exercises all four material
+profiles, a remapped gate, a tool alias, cross-gate cut and reload, blocked
+cooler loads after unload, profile drift, heater limits, disconnection,
 interrupted feed, lost replies and logical E preservation. A separate
 full Klippy process uses a dummy MCU and no CFS port. The frame tests
 check all four masks. These tests supply synthetic switches, temperatures

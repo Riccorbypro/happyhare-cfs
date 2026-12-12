@@ -531,10 +531,16 @@ class NativeCommandTests(unittest.TestCase):
     layout = ("hardware_backend: klippy\nk1_purge_bucket: True\nsafe_z: 40\nsafe_y: 285\n"
               "toolhead_runout_pin: !ToolHead:PC14\ncutter_pin: ToolHead:PC13\n"
               "cut_start_position: 39, 290\ncut_position: 39, 302\npurge_position: 188, 303.5\n")
+    profiles = "0=ASA-CF@270, 1=ABS@270, 2=PETG@260, 3=PLA@240"
 
     def setUp(self):
-        self.p = p = FixturePrinter(pinned=True, ttg_map=(2, 0, 3, 2),
-                                    unit_options=self.layout + "native_gates: 0, 2\n")
+        self.setup_printer()
+
+    def setup_printer(self, *, profiles=None, gates="0, 2", mapping=(2, 0, 3, 2)):
+        options = self.layout + f"native_gates: {gates}\n"
+        if profiles is not None:
+            options += f"native_profiles: {profiles}\n"
+        self.p = p = FixturePrinter(pinned=True, ttg_map=mapping, unit_options=options)
         p.is_shutdown = lambda: False
         self.status = lambda: p.mmu.get_status(p.clock.now())
         self.run_code = p.run
@@ -550,7 +556,7 @@ class NativeCommandTests(unittest.TestCase):
         for name, status in (("idle_timeout", self.idle), ("heater_bed", {"target": 0}),
                              ("print_stats", {"state": "standby"}), ("extruder", self.hot)):
             p.objects[name] = SimpleNamespace(get_status=lambda now, v=status: v)
-        heater = SimpleNamespace(can_extrude=True, set_temp=self.temperature,
+        heater = SimpleNamespace(can_extrude=True, min_extrude_temp=170., max_temp=300., set_temp=self.temperature,
                                  get_temp=lambda now: (self.hot["temperature"], self.hot["target"]))
         p.objects["extruder"].get_heater = lambda: heater
         p.objects["toolhead"] = SimpleNamespace(
@@ -568,17 +574,29 @@ class NativeCommandTests(unittest.TestCase):
         for role in ("toolhead_runout_pin", "cutter_pin"):
             p.mmu.cfs_inputs[role].observe(p.clock.now(), False)
         self.pc14 = lambda level: p.mmu.cfs_inputs["toolhead_runout_pin"].observe(p.clock.now(), level)
-        p.mmu.gate_maps.gate_material = ["PETG"] * 4
-        p.mmu.gate_maps.gate_temperature = [260] * 4
+        self.expected_targets = (260,) * 4
+        if profiles is None:
+            p.mmu.gate_maps.gate_material = ["PETG"] * 4
+            p.mmu.gate_maps.gate_temperature = [260] * 4
+        else:
+            # No saved labels. Exercise the actual HH default material and temperature.
+            self.expected_targets = (270, 270, 260, 240)
+            box.inlet_mask = 15
         self.actions = set()
         self.writes = []
 
     def temperature(self, value):
         self.heat.append(value)
-        self.assertIn(value, (0., 260.))
         self.hot["target"] = value
         if value:
+            self.check_target()
             self.hot["temperature"] = value
+
+    def check_target(self):
+        # Independent physical gate from the simulated hub, including the
+        # outgoing gate during the cutter stroke and short gear release.
+        self.assertIn(self.box.connected_mask, (1, 2, 4, 8))
+        self.assertEqual(self.hot["target"], self.expected_targets[self.box.connected_mask.bit_length() - 1])
 
     def move(self, target, speed):
         state = self.status()
@@ -596,10 +614,12 @@ class NativeCommandTests(unittest.TestCase):
         if self.fault == "edge_on_z" and len(self.moves) == 1:
             self.pc14(True)
         if x == 39.:
+            if y == 302.:
+                self.check_target()
             self.p.mmu.cfs_inputs["cutter_pin"].observe(self.p.clock.now(), y == 302.)
         if e != before:
             self.assertEqual([x, y, z], [188., 303.5, 40.])
-            self.assertEqual(self.hot["target"], 260.)
+            self.check_target()
             if e < before:
                 self.assertEqual((self.box.buffer_state, e-before), (2, -12.))
             elif self.box.print_enabled:
@@ -636,6 +656,8 @@ class NativeCommandTests(unittest.TestCase):
             if data[1] == 0:
                 box.wheel_position += 12.
                 box.buffer_state = 2
+                if self.fault == "early_clear_start":
+                    self.pc14(False)
             else:
                 box.wheel_position += 1029.
                 self.pc14(False)
@@ -712,6 +734,121 @@ class NativeCommandTests(unittest.TestCase):
                 FixturePrinter(pinned=True, unit_options=self.layout + f"native_gates: {listing}\n")
         with self.assertRaises(configfile.error):
             FixturePrinter(pinned=True, unit_options="native_gates: 2\n")
+        for profiles in ("", "2=PETG@260", "0=ABS@270,2=PETG@260,2=PETG@260", self.profiles + ",",
+                         self.profiles.replace("3=", "4="), self.profiles.replace("@240", "@270"),
+                         self.profiles.replace("@270", "@271"), self.profiles.replace("@260", "@260.5"),
+                         self.profiles.replace("PETG", "unknown")):
+            with self.subTest(profiles=profiles), self.assertRaises(configfile.error):
+                FixturePrinter(pinned=True, unit_options=self.layout + "native_gates: 0, 2\n"
+                               + f"native_profiles: {profiles}\n")
+
+    def test_native_material_targets_follow_physical_gate_across_changes(self):
+        self.setup_printer(profiles=self.profiles, gates="0,1,2,3", mapping=(3, 2, 0, 1))
+        self.empty()
+        self.assertIsNone(self.status()["cfs_nozzle_residual"])
+        for tool, gate, material, target in ((0, 3, "PLA", 240), (1, 2, "PETG", 260),
+                                             (2, 0, "ASA-CF", 270), (3, 1, "ABS", 270)):
+            with self.subTest(tool=tool):
+                old = self.status()["cfs_nozzle_residual"]
+                self.heat.clear()
+                self.run_code(f"T{tool}")
+                self.assertEqual(self.status()["gate"], gate)
+                self.assertEqual(self.status()["cfs_nozzle_residual"], dict(material=material, temperature=target))
+                self.assertEqual(self.heat, ([old["temperature"], 0.] * 2 if old else []) + [target, 0.] * 2)
+                self.assertEqual(self.status()["cfs_load"]["grip"]["temperature"], target)
+                self.assertEqual(self.status()["cfs_load"]["nozzle"]["last_temperature"], target)
+                self.clean()
+        self.heat.clear()
+        self.run_code("MMU_UNLOAD")
+        self.assertEqual(self.heat, [270., 0.] * 2)
+        self.clean()
+
+    def test_native_blocks_lower_target_before_cut_and_after_separate_unload(self):
+        self.setup_printer(profiles=self.profiles, gates="0,1,2,3", mapping=(0, 1, 2, 3))
+        self.empty()
+        self.run_code("T1")
+        for loaded in (True, False):
+            with self.subTest(loaded=loaded):
+                if not loaded:
+                    self.run_code("MMU_UNLOAD")
+                    self.run_code("MMU_SELECT GATE=3")
+                before = len(self.port.frames), len(self.moves), len(self.heat)
+                self.rejected("T2", "MMU_CHANGE_TOOL GATE=3", "MMU_LOAD", "MMU_RECOVER LOADED=0")
+                self.assertEqual(before, (len(self.port.frames), len(self.moves), len(self.heat)))
+                self.assertEqual(self.status()["filament"], "Loaded" if loaded else "Unloaded")
+                self.assertEqual(self.status()["cfs_nozzle_residual"], dict(material="ABS", temperature=270))
+                self.clean()
+        self.run_code("MMU_SELECT GATE=0")
+        self.run_code("MMU_LOAD")
+        self.assertEqual(self.status()["cfs_nozzle_residual"]["material"], "ASA-CF")
+        self.clean()
+
+    def test_native_subset_labels_and_heater_limits_before_cut(self):
+        self.setup_printer(profiles=self.profiles)
+        self.loaded()
+        before = len(self.port.frames), len(self.moves), len(self.heat)
+        self.rejected("T2")  # Gate 3 is configured but not enabled.
+        maps = self.p.mmu.gate_maps
+        maps.gate_material[0], maps.gate_temperature[0] = "PLA", 270
+        self.rejected("T1")
+        maps.gate_material[0], maps.gate_temperature[0] = "ASA-CF", 240
+        self.rejected("T1")
+        maps.gate_material[0], maps.gate_temperature[0] = "ASA-CF", 270
+        maps.gate_material[2] = "ABS"
+        self.rejected("T1", "MMU_UNLOAD")
+        maps.gate_material[2], maps.gate_temperature[2] = "PETG", 260
+        heater = self.p.objects["extruder"].get_heater()
+        heater.max_temp = 275.
+        self.rejected("T1")
+        heater.max_temp, heater.min_extrude_temp = 300., 256.
+        self.rejected("T1", "MMU_UNLOAD")
+        self.assertEqual(before, (len(self.port.frames), len(self.moves), len(self.heat)))
+        heater.min_extrude_temp = 170.
+        self.run_code("T3")  # Alias for the loaded gate.
+        self.assertEqual(before[1:], (len(self.moves), len(self.heat)))
+        self.run_code("T1")
+        self.assertEqual(self.status()["gate"], 0)
+        self.clean()
+
+    def test_native_profile_drift_interrupts_source_heat_before_cut(self):
+        self.setup_printer(profiles=self.profiles)
+        self.loaded()
+        before = len(self.moves), len(self.writes)
+        self.heat.clear()
+
+        def drift(target):
+            self.temperature(target)
+            if target:
+                self.p.mmu.gate_maps.gate_temperature[0] = 240
+
+        self.p.objects["extruder"].get_heater().set_temp = drift
+        self.rejected("T1")
+        self.assertEqual(before, (len(self.moves), len(self.writes)))
+        self.assertEqual(self.heat, [260., 0.])
+        self.assertTrue(self.status()["cfs_faulted"])
+        self.clean()
+
+    def test_native_270_stabilizes_above_setpoint_and_checks_purge_band(self):
+        for drift in (5., 5.1):
+            with self.subTest(drift=drift):
+                self.setup_printer(profiles=self.profiles)
+                self.empty()
+                heater = self.p.objects["extruder"].get_heater()
+
+                def sample(now):
+                    return self.hot["temperature"] + (drift if self.box.print_enabled else 2.), self.hot["target"]
+
+                heater.get_temp = sample
+                if drift == 5.:
+                    self.run_code("T1")
+                    self.assertEqual(self.status()["cfs_load"]["grip"]["temperature"], 272.)
+                    self.assertEqual(self.status()["cfs_load"]["nozzle"]["last_temperature"], 275.)
+                else:
+                    self.rejected("T1")
+                    self.assertTrue(self.status()["cfs_faulted"])
+                    self.assertEqual(self.status()["cfs_load"]["nozzle"]["commanded_mm"], 0)
+                self.assertEqual(self.heat, [270., 0.] * 2)
+                self.clean()
 
     def test_native_wrong_profile_and_queue_before_cut(self):
         self.loaded()
@@ -839,6 +976,67 @@ class NativeCommandTests(unittest.TestCase):
         self.assertEqual(self.heat, [])
         self.assertTrue(self.status()["cfs_faulted"])
         self.clean()
+
+    def startup_grip(self):
+        self.setup_printer(profiles=self.profiles, gates="2", mapping=(0, 1, 2, 3))
+        self.box.connected_mask = 4
+        self.pc14(True)
+        self.recovery = "MMU_UNLOAD RECOVERY_GATE=2 CONFIRM=GRIPPED_AT_CUTOFF"
+        self.run_code("MMU_CHECK_GATES")
+        self.assertTrue(self.status()["motion_locked"])
+
+    def test_gripped_recovery_rewind_only(self):
+        self.startup_grip()
+        self.rejected("MMU_UNLOAD", "MMU_LOAD TOOL=2", "MMU_RECOVER LOADED=1",
+                      self.recovery + " RESTORE=1", self.recovery.replace("=2", "=1"),
+                      self.recovery.replace("GRIPPED_AT_CUTOFF", "OK"))
+        self.assertFalse(self.moves or self.heat or self.writes)
+        self.run_code(self.recovery)
+        self.assertEqual(self.writes, [(4, 0, 1), (17, 4, 0), (17, 4, 1)])
+        self.assertEqual(self.pos, [188., 285., 40., 54.5])
+        self.assertEqual(self.heat, [260, 0, 260, 0])
+        self.assertEqual(self.status()["filament"], "Unknown")
+        self.assertEqual(self.status()["cfs_nozzle_residual"], dict(material="PETG", temperature=260))
+        self.assertEqual(self.status()["cfs_gates"]["hub_mask"], 0)
+        self.rejected(self.recovery, "T2")
+        self.run_code("MMU_RECOVER LOADED=0")
+        self.assertEqual(self.status()["filament"], "Unloaded")
+        self.clean()
+
+    def test_gripped_recovery_rejects_changed_evidence(self):
+        for fault in ("expired", "bounce", "wheel", "new_inlet", "hot", "compression"):
+            with self.subTest(fault=fault):
+                self.startup_grip()
+                if fault == "expired":
+                    self.p.clock.time += 61.
+                elif fault == "bounce":
+                    self.pc14(False)
+                    self.pc14(True)
+                elif fault == "wheel":
+                    self.box.wheel_position -= .01
+                elif fault == "new_inlet":
+                    self.box.inlet_mask = 4
+                elif fault == "hot":
+                    self.hot["temperature"] = 90.
+                elif fault == "compression":
+                    self.box.buffer_state = 1
+                self.rejected(self.recovery)
+                self.assertFalse(self.moves or self.heat or self.writes)
+                self.clean()
+
+    def test_gripped_recovery_never_retries(self):
+        for fault in ("early_clear_start", "lost_finish"):
+            with self.subTest(fault=fault):
+                self.startup_grip()
+                self.fault = fault
+                self.rejected(self.recovery, self.recovery, "MMU_LOAD", "MMU_RECOVER LOADED=0")
+                self.assertTrue(self.status()["cfs_faulted"])
+                if fault == "early_clear_start":
+                    self.assertEqual(self.writes, [(4, 0, 1), (17, 4, 0)])
+                    self.assertEqual(self.pos[3], 66.5)
+                else:
+                    self.assertEqual(self.writes, [(4, 0, 1), (17, 4, 0), (17, 4, 1)])
+                self.clean()
 
     def test_native_api_pause_while_heating(self):
         self.empty()

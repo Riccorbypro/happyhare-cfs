@@ -3,6 +3,7 @@
 
 from contextlib import contextmanager
 from math import isfinite
+import re
 
 from .gate_snapshot import read_gates
 from .klippy_backend import KlippyToolhead
@@ -15,6 +16,26 @@ from .unit import Path, Selection
 
 
 UNKNOWN = Selection(Path.UNKNOWN)
+MATERIAL_TARGETS = {"ASA-CF": 270, "ABS": 270, "PETG": int(PETG_TARGET), "PLA": 240}
+
+
+def read_native_profiles(config, gates):
+    """Keep temperature authority separate from editable Happy Hare labels."""
+    value = config.get("native_profiles", None)
+    if value is None:
+        return None
+    profiles = {}
+    for item in value.split(","):
+        match = re.fullmatch(r"([0-3])\s*=\s*([A-Z-]+)\s*@\s*([0-9]{3})", item.strip().upper())
+        if not match or int(match[1]) in profiles:
+            raise config.error("Use one native_profiles entry per gate, for example 2=PETG@260")
+        gate, material, target = int(match[1]), match[2], int(match[3])
+        if MATERIAL_TARGETS.get(material) != target:
+            raise config.error("Expected ASA-CF@270, ABS@270, PETG@260 or PLA@240 in native_profiles")
+        profiles[gate] = material, target
+    if not set(gates).issubset(profiles):
+        raise config.error("Every enabled native gate needs a native_profiles entry")
+    return profiles
 
 
 class _EmptyInlet(CfsError):
@@ -30,13 +51,18 @@ class NativeCommands:
 
     default_restore = 0
 
-    def __init__(self, host, gates):
+    def __init__(self, host, gates, profiles=None):
         self.host, self.gates = host, gates
+        self.profiles = profiles
+        # A cut clears the tube but can leave the previous polymer in the nozzle.
+        # Only a successful grip and full purge replace this record.
+        self.residual = None
         self.current = self.last = self.anchor = None
         self.failed = False
         self.last_tool = -1
         self.changes = 0
         self.last_motion = None
+        self.recovery_edge = None
         self.empty_prompt = False
 
     def watch_pause_requests(self):
@@ -72,6 +98,8 @@ class NativeCommands:
 
     def check_snapshot(self, reading):
         if self.anchor is None:
+            sensor = self.host.cfs_inputs["toolhead_runout_pin"]
+            self.recovery_edge = sensor.checkpoint() if sensor.level is True else None
             return
         saved = self.host.selection
         loaded = saved.path == Path.LOADED
@@ -103,7 +131,8 @@ class NativeCommands:
             return
         host.panel.begin("Verify the empty Happy Hare path")
         self.empty_prompt = True
-        for part in ("text Confirm the shared tube is empty and the drive is quiet. Stay at both stops for moves.",
+        for part in ("text Confirm an empty shared tube, quiet drive and nozzle clear of incompatible residue. "
+                     "Stay at both stops for moves.",
                      "footer_button Cancel|RESPOND TYPE=command MSG=action:prompt_end|secondary",
                      "footer_button Verify empty|MMU_RECOVER LOADED=0|primary", "show"):
             host.gcode.respond_info("action:prompt_" + part)
@@ -125,10 +154,29 @@ class NativeCommands:
             raise CfsError("Unload requires a verified loaded CFS path")
         self._run("unload", None, True, restore)
 
+    def rewind_gripped(self, gate):
+        """An operator identified the strand in the gears after a restart.
+
+        Never infer nozzle delivery, re-use a partial grip record or enable
+        a forward move. Require a separate empty check after the rewind.
+        """
+        host = self.host
+        sensor = host.cfs_inputs["toolhead_runout_pin"]
+        reading = host.panel.snapshot
+        if (self.last or self.anchor or self.failed or self.current or self.empty_prompt
+                or gate not in self.gates or host.ttg_map.count(gate) != 1
+                or not reading or not 0 <= host.reactor.monotonic() - reading["captured_at"] <= 60.
+                or reading["hub_mask"] != slot_mask(gate) or not reading["inlet_mask"] & slot_mask(gate)
+                or reading["buffer"] != 0 or sensor.level is not True
+                or self.recovery_edge is None or sensor.edges_after(self.recovery_edge)):
+            raise CfsError("Occupied recovery needs a fresh neutral gate check and unchanged arrival switch")
+        self._run("rewind_gripped", None, source=gate)
+        host.gcode.respond_info("Rewind completed. Inspect take-up, drive stop and tube before Verify empty.")
+
     def change_tool(self, tool, *, purge, restore):
         self._run("change", tool, purge, restore)
 
-    def _run(self, operation, tool, purge=True, restore=False):
+    def _run(self, operation, tool, purge=True, restore=False, *, source=None):
         host = self.host
         if self.current or self.failed or not host.is_enabled:
             raise CfsError("CFS operation active or locked after interruption")
@@ -139,6 +187,10 @@ class NativeCommands:
         if operation == "recover":
             if old.path != Path.UNKNOWN or self.failed:
                 raise CfsError("Recovery cannot overwrite a known path or reset a fault")
+        elif operation == "rewind_gripped":
+            if old.path != Path.UNKNOWN or source is None or self.failed:
+                raise CfsError("Recovery cannot replace a known source or clear a fault")
+            old = Selection(Path.UNKNOWN, host.ttg_map.index(source), source)
         elif old.path == Path.UNKNOWN:
             raise CfsError("Inspect the empty shared path and use MMU_RECOVER LOADED=0 before motion")
         if tool is None and operation in ("load", "change"):
@@ -161,13 +213,18 @@ class NativeCommands:
             edge = move.checkpoint if result.path == Path.LOADED else move.clear_checkpoint
             if edge is None or move.filament.edges_after(edge) or move.filament.level is not (result.path == Path.LOADED):
                 raise CfsError("Toolhead presence changed before Happy Hare commit")
-            host.commit(result)
-            self.anchor = edge, wheel, move.head.get_position()[3]
+            if operation == "rewind_gripped":
+                self.residual = move.profiles[source]
+                host.commit(UNKNOWN)
+            else:
+                host.commit(result)
+                self.anchor = edge, wheel, move.head.get_position()[3]
             host.panel.publish(move.snapshot)
             move.cycle.update(stage="complete", final_wheel=wheel)
             if move.rewind:
                 host.panel.counts["unloads"] += 1
             if move.feed:
+                self.residual = move.profiles[result.gate]
                 host.panel.counts["loads"] += 1
             if old.path == Path.LOADED and result.tool != old.tool:
                 self.last_tool = old.tool
@@ -194,7 +251,9 @@ class NativeCommands:
                     operation=move.operation if move else None, filament_direction=direction,
                     next_tool=move.destination if move and move.destination is not None else -1,
                     last_tool=self.last_tool, num_toolchanges=self.changes,
-                    cfs_native_gates=list(self.gates), cfs_faulted=self.failed)
+                    cfs_native_gates=list(self.gates), cfs_faulted=self.failed,
+                    cfs_nozzle_residual=(dict(material=self.residual[0], temperature=self.residual[1])
+                                         if self.residual else None))
 
 
 class _NativeMove(AttendedLoad):
@@ -208,14 +267,52 @@ class _NativeMove(AttendedLoad):
         self.head = self.host.hardware.toolhead_adapter.toolhead
         self.filament = self.host.cfs_inputs["toolhead_runout_pin"]
         self.interrupted = False
-        self.loaded = old.path == Path.LOADED
+        self.recovery = operation == "rewind_gripped"
+        self.loaded = old.path == Path.LOADED or self.recovery
+        self.prior_reading = self.host.panel.snapshot if self.recovery else None
         self.rewind = self.loaded and old.gate != target
         self.feed = operation in ("load", "change") and (not self.loaded or old.gate != target)
         self.tool = old.tool if self.loaded else tool
         self.gate = old.gate if self.loaded else target
-        self.required = {g for g in (self.gate, target) if g is not None}
+        required = {g for g in (self.gate, target) if g is not None}
+        self.profiles = {g: self._profile(g) for g in required}
+        self.labels = {g: self._label(g) for g in required}
         self.deadline = self.clock.now() + 720.
         self.cycle.update(operation=operation, stage="checking", source_gate=old.gate, target_gate=target)
+
+    def _label(self, gate):
+        maps = self.host.gate_maps
+        return str(maps.gate_material[gate]).strip().upper(), maps.gate_temperature[gate]
+
+    def _profile(self, gate):
+        if gate not in self.native.gates:
+            raise CfsError(f"Gate {gate} is not enabled for native CFS operation")
+        material, target = self._label(gate)
+        if self.native.profiles is None:
+            if (material, target) != ("PETG", PETG_TARGET):
+                raise CfsError(f"Gate {gate} needs an enabled 260 C PETG profile")
+            return material, PETG_TARGET
+        profile = self.native.profiles.get(gate)
+        # HH fills blank gates with the global default extruder temperature.
+        # A saved row's positive temperature is always an explicit label.
+        if not material and gate not in self.host.panel.rows and target == int(self.host.p.default_extruder_temp):
+            target = 0
+        if (not profile or (material and material != profile[0])
+                or target not in (-1, 0, profile[1])):
+            raise CfsError(f"Gate {gate} conflicts with its configured native profile")
+        return profile
+
+    @property
+    def material(self):
+        return self.profiles[self.gate][0]
+
+    @property
+    def heat_target(self):
+        return self.profiles[self.gate][1]
+
+    @property
+    def heat_ceiling(self):
+        return self.heat_target + 5.
 
     def _status(self, name):
         obj = self.host.printer.lookup_object(name, None)
@@ -237,11 +334,9 @@ class _NativeMove(AttendedLoad):
                 or (sd is not None and (sd.current_file is not None or sd.is_active()))
                 or host.hardware.motion_transport is not None or host._slot3_trial.state != "unavailable"):
             raise CfsError("CFS requires exclusive control and no print, pause or competing operation")
-        maps = host.gate_maps
-        for gate in self.required:
-            if (gate not in self.native.gates or str(maps.gate_material[gate]).upper() != "PETG"
-                    or maps.gate_temperature[gate] != PETG_TARGET):
-                raise CfsError(f"Gate {gate} needs an enabled 260 C PETG profile")
+        for gate, profile in self.profiles.items():
+            if self._profile(gate) != profile or self._label(gate) != self.labels[gate]:
+                raise CfsError(f"Gate {gate} changed during native CFS operation")
 
     def _active(self, *, finishing_feed=False):
         # A soft UI request cannot stop an already active stage 4. Allow
@@ -262,13 +357,26 @@ class _NativeMove(AttendedLoad):
 
     def precheck(self):
         self._guard()
+        if self.recovery and (self.feed or not self.rewind or self._status("extruder")["temperature"] > 50.):
+            raise CfsError("Startup recovery requires a cool nozzle and a rewind-only operation")
+        if self.loaded and not self.recovery and self.native.residual != self.profiles[self.gate]:
+            raise CfsError("The loaded profile changed since the last purge")
+        if self.feed and self.native.residual and self.profiles[self.target][1] < self.native.residual[1]:
+            material, temp = self.native.residual
+            raise CfsError(f"Clear the {material} nozzle residue before loading below {temp:g} C")
+        if self.feed or self.rewind:
+            heater = self.head.get_extruder().get_heater()
+            for gate, (_, target) in self.profiles.items():
+                if not (heater.min_extrude_temp <= target - 5. and target + 5. < heater.max_temp):
+                    raise CfsError(f"Gate {gate} temperature band exceeds the configured heater limits")
         self.station = self.stationary()
         state = self._status("idle_timeout")["state"]
         # Kalico cannot change back to Ready between two lines of a
         # mutex-held script. Only our own finished movement can explain it.
         chained = state == "Printing" and self.station == self.native.last_motion
         if ((state not in ("Ready", "Idle") and not chained)
-                or not 0 < self._status("extruder")["temperature"] <= 270.
+                or not 0 < self._status("extruder")["temperature"] <= (
+                    self.heat_ceiling if self.feed or self.rewind else 270.)
                 or self.filament.level is not self.loaded):
             raise CfsError("Check the printer, nozzle temperature and toolhead filament state")
         edge = self.filament.checkpoint()
@@ -318,6 +426,10 @@ class _NativeMove(AttendedLoad):
             raise CfsError("Missing source filament before CFS movement")
         anchor = self.native.anchor
         self.starting_wheel = reading["wheel"] if anchor is None else anchor[1]
+        if self.recovery:
+            if self.expected_inlets != self.prior_reading["inlet_mask"]:
+                raise CfsError("Inlets changed after the occupied-path check")
+            self.starting_wheel = self.prior_reading["wheel"]
         if abs(reading["wheel"] - self.starting_wheel) > STOPPED_SPAN_MM:
             raise CfsError("Encoder changed before CFS preflight")
         if self.loaded:

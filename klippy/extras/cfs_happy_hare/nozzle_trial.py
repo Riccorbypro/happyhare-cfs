@@ -335,8 +335,8 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
 
     def hot():
         temp, target = heater.get_temp(clock.now())
-        if not isfinite(temp) or abs(temp - 260.) > 5. or target != 260.:
-            raise CfsError("PETG temperature outside nozzle test limits")
+        if not isfinite(temp) or abs(temp - supervisor.heat_target) > 5. or target != supervisor.heat_target:
+            raise CfsError(f"{supervisor.material} temperature outside nozzle test limits")
         return temp
 
     driver.mode(0)

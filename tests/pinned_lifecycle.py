@@ -46,7 +46,7 @@ EXAMPLE = Path(__file__).resolve().parents[1] / "config/cfs-read-only.cfg"
 
 class Webhooks:
     def __init__(self):
-        self.endpoints = {}
+        self.endpoints = self._endpoints = {}
         self.closed = False
 
     def is_closed(self):
@@ -519,6 +519,356 @@ class FluiddGateTests(unittest.TestCase):
         self.assertEqual((status["gate"], status["tool"], status["filament"]), (-1, -1, "Unknown"))
         self.assertEqual(status["ttg_map"], [2, 0, 3, 1])
         self.assertTrue(status["motion_locked"])
+
+
+class NativeCommandTests(unittest.TestCase):
+    """Real registered Kalico commands, synthetic printer and serial replies.
+
+    Exercise a nonidentity mapping with an alias. The second PETG gate
+    exists only inside this fixture. Neither the profile nor these travel
+    and switch events establish qualification on a physical machine.
+    """
+    layout = ("hardware_backend: klippy\nk1_purge_bucket: True\nsafe_z: 40\nsafe_y: 285\n"
+              "toolhead_runout_pin: !ToolHead:PC14\ncutter_pin: ToolHead:PC13\n"
+              "cut_start_position: 39, 290\ncut_position: 39, 302\npurge_position: 188, 303.5\n")
+
+    def setUp(self):
+        self.p = p = FixturePrinter(pinned=True, ttg_map=(2, 0, 3, 2),
+                                    unit_options=self.layout + "native_gates: 0, 2\n")
+        p.is_shutdown = lambda: False
+        self.status = lambda: p.mmu.get_status(p.clock.now())
+        self.run_code = p.run
+        self.pos, self.moves, self.heat = [150., 150., 4., 66.5], [], []
+        self.idle, self.hot = dict(state="Ready"), dict(target=0., temperature=30.)
+        self.busy, self.fault = False, None
+        self.box = box = Rig().box
+        box.uid, box.version = UID, VERSION
+        box.inlet_mask, box.connected_mask, box.buffer_state, box.wheel_position = 5, 0, 0, -130.
+        self.port = MotionPort(self.respond)
+        p.mmu.hardware.opener = self.port.open
+        self.geometry = dict(homed_axes="xyz", axis_minimum=(-2., -2., -10.), axis_maximum=(306.5, 306., 300.))
+        for name, status in (("idle_timeout", self.idle), ("heater_bed", {"target": 0}),
+                             ("print_stats", {"state": "standby"}), ("extruder", self.hot)):
+            p.objects[name] = SimpleNamespace(get_status=lambda now, v=status: v)
+        heater = SimpleNamespace(can_extrude=True, set_temp=self.temperature,
+                                 get_temp=lambda now: (self.hot["temperature"], self.hot["target"]))
+        p.objects["extruder"].get_heater = lambda: heater
+        p.objects["toolhead"] = SimpleNamespace(
+            get_status=lambda now: self.geometry, get_position=lambda: list(self.pos),
+            manual_move=self.move, wait_moves=lambda: None, get_extruder=lambda: p.objects["extruder"],
+            check_busy=lambda now: (len(self.moves), len(self.moves) + 1, not self.busy))
+        from klippy.extras.gcode_move import GCodeMove
+        self.coords = coords = GCodeMove.__new__(GCodeMove)
+        coords.extrude_factor = .95
+        coords.last_position, coords.base_position = self.pos, [0., 0., 0., 11.]
+        coords.get_status = lambda now: dict(gcode_position=coords._get_gcode_position())
+        p.objects["gcode_move"] = coords
+        self.saved_e = coords._get_gcode_position()[3]
+        p.ready()
+        for role in ("toolhead_runout_pin", "cutter_pin"):
+            p.mmu.cfs_inputs[role].observe(p.clock.now(), False)
+        self.pc14 = lambda level: p.mmu.cfs_inputs["toolhead_runout_pin"].observe(p.clock.now(), level)
+        p.mmu.gate_maps.gate_material = ["PETG"] * 4
+        p.mmu.gate_maps.gate_temperature = [260] * 4
+        self.actions = set()
+        self.writes = []
+
+    def temperature(self, value):
+        self.heat.append(value)
+        self.assertIn(value, (0., 260.))
+        self.hot["target"] = value
+        if value:
+            self.hot["temperature"] = value
+
+    def move(self, target, speed):
+        state = self.status()
+        self.assertTrue(state["motion_locked"])
+        self.assertEqual(state["filament"], "Unknown")
+        self.actions.add(state["action"])
+        before = self.pos[3]
+        for i, value in enumerate(target):
+            if value is not None:
+                self.pos[i] = value
+        self.moves.append(tuple(self.pos))
+        self.idle["state"] = "Printing"  # same Kalico script still owns the mutex
+        x, y, z, e = self.pos
+        self.assertGreaterEqual(z, 40.)
+        if self.fault == "edge_on_z" and len(self.moves) == 1:
+            self.pc14(True)
+        if x == 39.:
+            self.p.mmu.cfs_inputs["cutter_pin"].observe(self.p.clock.now(), y == 302.)
+        if e != before:
+            self.assertEqual([x, y, z], [188., 303.5, 40.])
+            self.assertEqual(self.hot["target"], 260.)
+            if e < before:
+                self.assertEqual((self.box.buffer_state, e-before), (2, -12.))
+            elif self.box.print_enabled:
+                count, remainder = divmod(e - self.start_e, 27.)
+                self.box.wheel_position = self.start_wheel - 27. * count
+                self.box.buffer_state = int(count > 0 and remainder <= 2.)
+            elif self.fault != "no_grip":
+                self.box.buffer_state = 0
+            self.p.clock.time += abs(e-before) / speed
+
+    def respond(self, frame):
+        box = self.box
+        reply = box.handle(frame)
+        fn, data = frame.function, frame.data
+        if fn == Command.BOX_STATE and (
+                (self.fault == "mode_on_heat" and self.hot["target"]) or
+                (self.fault == "mode_at_park" and self.moves)):
+            return replace(reply, data=bytes((0, 0, 0, 2)))
+        if fn in (Command.BOX_MODE, Command.RETRACT, Command.FEED):
+            self.writes.append((fn, *data))
+            self.assertEqual(self.pos[:3], [188., 303.5, 40.])
+        if fn == Command.FEED:
+            if data[1] == 4 and self.fault == "cancel_after_prepare":
+                self.p.webhooks.endpoints["pause_resume/cancel"](None)
+            if data[1] == 0:
+                return replace(reply, data=b"\0")
+            if data[1] == 5 and box.polls == 104:
+                self.pc14(True)
+            if data[1] == 6:
+                box.buffer_state = 1
+        if fn == Command.BOX_MODE and box.print_enabled:
+            self.start_e, self.start_wheel = self.pos[3], box.wheel_position
+        if fn == Command.RETRACT:
+            if data[1] == 0:
+                box.wheel_position += 12.
+                box.buffer_state = 2
+            else:
+                box.wheel_position += 1029.
+                self.pc14(False)
+                if self.fault == "lost_finish":
+                    return None
+                if self.fault == "inlet_change":
+                    box.inlet_mask = 4
+                if self.fault == "hub_stuck":
+                    box.connected_mask = 4
+        return reply
+
+    def rejected(self, *lines):
+        for line in lines:
+            with self.subTest(line=line), self.assertRaises(self.p.gcode.error):
+                self.run_code(line)
+
+    def empty(self):
+        self.run_code("MMU_RECOVER LOADED=0")
+        self.assertEqual(self.status()["filament"], "Unloaded")
+        self.assertEqual((self.writes, self.moves, self.heat), ([], [], []))
+
+    def loaded(self):
+        self.run_code("MMU_SELECT GATE=2")
+        self.empty()
+        self.run_code("MMU_LOAD")
+        self.assertEqual((self.status()["filament"], self.status()["gate"]), ("Loaded", 2))
+
+    def clean(self):
+        self.assertEqual(self.hot["target"], 0.)
+        self.assertAlmostEqual(self.coords._get_gcode_position()[3], self.saved_e)
+        self.assertEqual(len(self.port.opened), self.port.closed)
+        self.assertFalse(self.status()["cfs_serial_open"])
+        self.assertFalse(self.box.print_enabled)
+        self.assertEqual(self.status()["next_tool"], -1)
+
+    def test_native_complete_cycle_and_cross_gate_dispatch(self):
+        self.assertEqual((self.status()["filament"], self.port.frames), ("Unknown", []))
+        self.rejected("MMU_LOAD", "MMU_UNLOAD", "T0", "MMU_RECOVER LOADED=1", "MMU_SELECT GATE=1")
+        self.loaded()
+        self.clean()
+        count = len(self.writes)
+        self.run_code("T3")  # same gate, a logical alias only
+        self.assertEqual((self.status()["tool"], len(self.writes)), (3, count))
+        self.run_code("MMU_CHANGE_TOOL GATE=0 QUIET=1")
+        self.assertEqual((self.status()["tool"], self.status()["gate"], self.status()["last_tool"]), (1, 0, 3))
+        self.assertEqual([w for w in self.writes[count:] if w[0] != Command.FEED or w[2] != 5],
+                         [(4, 0, 1), (17, 4, 0), (17, 4, 1), (16, 1, 0, 0), (16, 1, 4, 0),
+                          (16, 1, 6, 0), (4, 1, 0), (4, 0, 1)])
+        self.run_code("MMU_UNLOAD")
+        self.assertEqual(self.status()["filament"], "Unloaded")
+        self.assertEqual(self.pos[:3], [188., 285., 40.])
+        self.run_code("MMU_SELECT TOOL=3 QUIET=1")
+        self.run_code("MMU_LOAD")
+        self.assertEqual((self.status()["tool"], self.status()["gate"]), (3, 2))
+        self.assertTrue({"Cutting Tip", "Unloading", "Loading", "Purging"} <= self.actions)
+        self.assertEqual((self.status()["cfs_counts"]["loads"], self.status()["cfs_counts"]["unloads"]), (3, 2))
+        self.assertEqual(self.status()["cfs_gates"]["hub_gate"], 2)
+        self.run_code("MMU_CHECK_GATE ALL=1 QUIET=1")
+        self.assertEqual(self.status()["cfs_gates"]["hub_gate"], 2)
+        self.clean()
+
+    def test_native_recover_without_gate_and_real_T_parser(self):
+        self.empty()
+        self.rejected("MMU_LOAD", "T2", "T0 E50", "MMU_CHANGE_TOOL TOOL=0 SKIP_PURGE=1",
+                      "MMU_LOAD TOOL=1 TOOL=0", "MMU_LOAD TOOL=0 RESTORE=1")
+        self.assertFalse(self.moves)
+        self.p.gcode.run_script("T0")
+        self.assertEqual(self.status()["filament"], "Loaded")
+        self.clean()
+
+    def test_native_rejects_invalid_configuration(self):
+        for listing in ("2,2", "1,4", "-1", "ALL", "", "1,,2"):
+            with self.subTest(listing=listing), self.assertRaises(configfile.error):
+                FixturePrinter(pinned=True, unit_options=self.layout + f"native_gates: {listing}\n")
+        with self.assertRaises(configfile.error):
+            FixturePrinter(pinned=True, unit_options="native_gates: 2\n")
+
+    def test_native_wrong_profile_and_queue_before_cut(self):
+        self.loaded()
+        before = (len(self.moves), len(self.writes), len(self.heat))
+        self.p.mmu.gate_maps.gate_temperature[0] = 215
+        self.rejected("T1", "MMU_CHANGE_TOOL GATE=3", "MMU_UNLOAD SKIP_TIP=1", "MMU_LOAD TOOL=1")
+        self.busy = True
+        self.rejected("MMU_UNLOAD")
+        self.busy = False
+        self.p.vsd.current_file = "printing"
+        self.rejected("MMU_UNLOAD")
+        self.assertEqual(before, (len(self.moves), len(self.writes), len(self.heat)))
+        self.clean()
+
+    def test_native_missing_destination_never_cuts(self):
+        self.loaded()
+        before = (len(self.moves), len(self.writes), len(self.heat))
+        self.box.inlet_mask = 4
+        self.rejected("MMU_CHANGE_TOOL TOOL=1")
+        self.assertEqual(before, (len(self.moves), len(self.writes), len(self.heat)))
+        self.assertEqual(self.status()["filament"], "Loaded")
+        self.run_code("MMU_UNLOAD")
+        self.clean()
+
+    def test_native_stale_and_changed_path(self):
+        self.loaded()
+        self.pc14(False)
+        self.pc14(True)
+        self.assertEqual(self.status()["filament"], "Unknown")
+        self.rejected("MMU_UNLOAD", "MMU_RECOVER LOADED=0", "MMU_CHANGE_TOOL GATE=2")
+        self.clean()
+
+    def test_native_ui_recover_and_gate_selection(self):
+        self.run_code("MMU_SELECT TOOL=3")
+        self.run_code("MMU_RECOVER")
+        self.assertEqual(self.status()["filament"], "Unknown")
+        self.assertTrue(any("Verify empty|MMU_RECOVER LOADED=0" in line for line in self.p.output))
+        self.empty()
+        self.assertEqual(self.status()["tool"], 3)
+        self.assertIn("// action:prompt_end", self.p.output)
+        self.assertEqual(self.writes, [])
+        self.run_code("MMU_LOAD")
+        self.assertEqual((self.status()["tool"], self.status()["gate"]), (3, 2))
+        self.clean()
+
+    def test_native_mode_change_during_grip_heating(self):
+        self.empty()
+        self.fault = "mode_on_heat"
+        self.rejected("T0")
+        self.assertEqual(self.pos[3], 66.5)
+        self.assertFalse(any(fn == Command.BOX_MODE for fn, *_ in self.writes))
+        self.clean()
+
+    def test_native_mode_change_at_park(self):
+        self.empty()
+        self.fault = "mode_at_park"
+        self.rejected("T0")
+        self.assertEqual((self.writes, self.heat), ([], []))
+        self.clean()
+
+    def test_native_rejects_sensor_actions(self):
+        for option, section in (
+                ("cutter_button: Cutter", "[gcode_button Cutter]\npin: ToolHead:PC13\npress_gcode: G28"),
+                ("toolhead_sensor: toolhead_sensor",
+                 "[filament_switch_sensor toolhead_sensor]\nswitch_pin: !ToolHead:PC14\ninsert_gcode:"),
+                ("toolhead_sensor: toolhead_sensor",
+                 "[filament_switch_sensor toolhead_sensor]\nswitch_pin: !ToolHead:PC14\ncheck_on_print_start: True")):
+            with self.subTest(section=section), self.assertRaises(configfile.error):
+                FixturePrinter(pinned=True, unit_options=self.layout + "native_gates: 2\n" + option,
+                               extra_config=section)
+
+    def test_native_unconfirmed_grip(self):
+        self.empty()
+        self.fault = "no_grip"
+        self.rejected("MMU_LOAD TOOL=0", "MMU_UNLOAD", "MMU_LOAD TOOL=0", "RESUME")
+        self.assertEqual(self.status()["filament"], "Unknown")
+        self.assertFalse(any(fn == Command.BOX_MODE for fn, *_ in self.writes))
+        self.clean()
+
+    def test_native_pc14_edge_before_park(self):
+        self.empty()
+        self.fault = "edge_on_z"
+        self.rejected("MMU_LOAD TOOL=0")
+        self.assertEqual((len(self.moves), self.writes), (1, []))
+        self.clean()
+
+    def test_native_no_reload_after_uncertain_rewind(self):
+        for self.fault in ("lost_finish", "hub_stuck", "inlet_change"):
+            with self.subTest(fault=self.fault):
+                self.loaded()
+                self.writes.clear()
+                self.rejected("T1", "MMU_LOAD", "MMU_RECOVER LOADED=0", "RESUME")
+                self.assertEqual(self.writes, [(4, 0, 1), (17, 4, 0), (17, 4, 1)])
+                self.assertTrue(self.status()["cfs_faulted"])
+                self.assertTrue(self.status()["is_paused"])
+                self.clean()
+            self.setUp()
+
+    def test_native_no_route_after_mismatched_identity(self):
+        self.loaded()
+        self.box.uid = self.box.uid[:-1] + b"X"
+        count = len(self.writes)
+        self.rejected("MMU_UNLOAD", "T1")
+        self.assertEqual(len(self.writes), count)
+        self.assertEqual(self.status()["filament"], "Unknown")
+        self.clean()
+
+    def test_native_no_setup_override_for_occupied_machine(self):
+        self.pc14(True)
+        self.box.connected_mask = 4
+        self.run_code("MMU_RECOVER TOOL=0 GATE=2 LOADED=0")
+        self.assertFalse(self.p.mmu.native.empty_prompt)
+        self.rejected("MMU_RECOVER LOADED=1", "MMU_RECOVER LOADED=0", "T0")
+        self.assertTrue(self.status()["motion_locked"])
+        self.assertEqual((self.moves, self.writes, self.heat), ([], [], []))
+
+    def test_native_cancel_during_active_feed(self):
+        self.empty()
+        queued = []
+        self.p.gcode.run_script = queued.append
+        self.fault = "cancel_after_prepare"
+        self.rejected("T0")
+        self.assertEqual(queued, ["CANCEL_PRINT"])
+        self.assertEqual([w[2] for w in self.writes if w[2] != 5], [0, 4, 6])
+        self.assertEqual(self.heat, [])
+        self.assertTrue(self.status()["cfs_faulted"])
+        self.clean()
+
+    def test_native_api_pause_while_heating(self):
+        self.empty()
+        queued = []
+        self.p.gcode.run_script = queued.append  # real handler waits for the G-code mutex
+        actual = self.temperature
+
+        def interrupt(value):
+            actual(value)
+            if value:
+                self.p.webhooks.endpoints["pause_resume/pause"](None)
+
+        self.p.objects["extruder"].get_heater().set_temp = interrupt
+        self.rejected("T0", "T0", "RESUME")
+        self.assertEqual(queued, ["PAUSE"])
+        self.assertEqual(self.pos, [188., 303.5, 40., 66.5])
+        self.assertTrue(self.status()["cfs_faulted"])
+        self.clean()
+
+    def test_native_reentry_pause_restart(self):
+        self.empty()
+        self.p.clock.callback = lambda: self.rejected("MMU_CHECK_GATES", "T1", "MMU_PAUSE FORCE_IN_PRINT=0")
+        self.run_code("MMU_CHANGE_TOOL TOOL=0")
+        before = (len(self.moves), len(self.writes))
+        self.run_code("PAUSE")
+        self.rejected("RESUME", "MMU_LOAD", "MMU_UNLOAD")
+        self.p.send_event("gcode:request_restart", 0.)
+        self.assertEqual(self.status()["filament"], "Unknown")
+        self.assertEqual((len(self.moves), len(self.writes)), before)
+        self.clean()
 
 
 class PinnedLifecycleTests(unittest.TestCase):
@@ -2957,7 +3307,11 @@ purge_position: 3, 200
     def test_full_klippy_native_mmu_and_persistent_map(self):
         self._full_klippy(True)
 
-    def _full_klippy(self, panel):
+    @unittest.skipUnless(os.environ.get("CFS_KALICO_DICTIONARY"), "Set CFS_KALICO_DICTIONARY for full Klippy startup")
+    def test_full_klippy_native_gates_closed_until_recovery(self):
+        self._full_klippy(True, native=True)
+
+    def _full_klippy(self, panel, native=False):
         header = """[mcu]
 serial: /dev/null
 
@@ -2976,6 +3330,10 @@ max_accel: 300
             example = example.replace("identity_mode: discover", "identity_mode: pinned")
             example += (f"\nexpected_uid_hex: {UID.hex()}\nexpected_version_serial_hex: {VERSION.hex()}\n"
                         "hardware_backend: klippy\nsafe_z: 40\n[respond]\n")
+            if native:
+                layout = NativeCommandTests.layout.replace("ToolHead:PC14", "gpio1").replace("ToolHead:PC13", "gpio2")
+                example = example.replace("hardware_backend: klippy\nsafe_z: 40\n[respond]",
+                                          layout + "native_gates: 2\n[respond]")
             script = ('MMU_SLICER_TOOL_MAP SKIP_AUTOMAP=0\nMMU_TTG_MAP MAP="0,2,2,3" QUIET=1\n'
                       'MMU_ENDLESS_SPOOL GROUPS="0,0,1,1" QUIET=1\nMMU_SELECT GATE=2\nMMU_STATS SHOWCOUNTS=1\n')
         with TemporaryDirectory(prefix="cfs-full-klippy-") as temporary:

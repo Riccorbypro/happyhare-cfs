@@ -9,7 +9,7 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import klippy
 import klippy.extras
@@ -87,6 +87,7 @@ class PinnedCommandTests(unittest.TestCase):
         gcode = import_module("klippy.gcode")
         cls.command_class = registry["MmuChangeToolCommand"]
         cls.gcode_class = gcode.GCodeCommand
+        cls.dispatch_class = gcode.GCodeDispatch
         cls.command_error = gcode.CommandError
 
     def setUp(self):
@@ -106,6 +107,13 @@ class PinnedCommandTests(unittest.TestCase):
         gcmd = self.gcode_class(self.host.gcode, command, commandline, params, False)
         self.host.gcode.commands["MMU_CHANGE_TOOL"](gcmd)
 
+    def kalico(self):
+        dispatch = self.dispatch_class(Mock())
+        dispatch.register_command("T2", self.host.external_cfs_toolchange.run)
+        dispatch.register_command("MMU_CHANGE_TOOL", self.host.gcode.commands["MMU_CHANGE_TOOL"])
+        dispatch._handle_ready()
+        return dispatch
+
     def test_registered_command_loads_and_swaps_with_happy_hare_gate_map(self):
         self.dispatch({"TOOL": "0", "SKIP_PURGE": "1", "RESTORE": "0"})
         self.assertEqual(self.host.selection, Selection(FilamentPath.LOADED, 0, 2))
@@ -114,6 +122,13 @@ class PinnedCommandTests(unittest.TestCase):
         self.assertEqual(self.host.selection, Selection(FilamentPath.LOADED, 3, 1))
         self.dispatch(command="T1")
         self.assertEqual(self.host.selection, Selection(FilamentPath.LOADED, 1, 0))
+        dispatch = self.kalico()
+        for line, tool, gate in (("t2 ; slicer comment", 2, 3),
+                                 ("MMU_CHANGE_TOOL TOOL=1 QUIET=1 ; slot=1", 1, 0),
+                                 ("MMU_CHANGE_TOOL GATE=2 QUIET=0", 0, 2)):
+            with self.subTest(line=line):
+                dispatch.run_script_from_command(line)
+                self.assertEqual(self.host.selection, Selection(FilamentPath.LOADED, tool, gate))
 
     def test_error_through_registered_command_pauses_without_stock_recovery(self):
         self.dispatch({"TOOL": "0"})
@@ -135,6 +150,16 @@ class PinnedCommandTests(unittest.TestCase):
                        {"TOOL": "0", "SLICER_PURGE": "3.4"}, {"TOOL": "4"}):
             with self.subTest(params=params), self.assertRaises(self.command_error):
                 self.dispatch(params)
+        dispatch = self.kalico()
+        with patch.object(dispatch, "_respond_error"):
+            for line in ("T2 X1", "T2 T2", "T2 T3", "T2 SKIP_PURGE=1", "T2 QUIET=1",
+                         "MMU_CHANGE_TOOL TOOL=0 TOOL=2", "MMU_CHANGE_TOOL TOOL=2 SKIP_TIP=1 SKIP_TIP=0",
+                         "MMU_CHANGE_TOOL TOOL=2 QUIET=-1", "MMU_CHANGE_TOOL GATE=1 QUIET=2",
+                         "MMU_CHANGE_TOOL TOOL=2 QUIET=maybe", "MMU_CHANGE_TOOL TOOL=2 FORCE=1",
+                         "MMU_CHANGE_TOOL TOOL=2 BYPASS=1", "MMU_CHANGE_TOOL TOOL=2 STANDALONE=1",
+                         "MMU_CHANGE_TOOL TOOL=2 EXTRUDER_ONLY=1", "MMU_CHANGE_TOOL TOOL=2 NEXT_POS=0,0"):
+                with self.subTest(line=line), self.assertRaises(self.command_error):
+                    dispatch.run_script_from_command(line)
         self.assertEqual(self.rig.log, [])
 
     def test_stock_command_without_hook_still_runs_stock_disabled_check(self):

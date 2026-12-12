@@ -5,6 +5,14 @@ with the pinned Klippy backend. Complete the [identity and ownership checks](rea
 first. The panel commands require `hardware_backend: klippy` and a pinned box.
 The discovery configuration keeps these commands locked.
 
+## Choose the command mode
+
+With the default configuration, use the read-only controls and optional
+one-shot tests below. With an explicitly configured gate list, follow
+[normal Happy Hare commands](native-commands.md) instead. That mode uses
+the same native controls, adds empty-path setup and allows manual tool
+changes without the per-move operator client. It has offline coverage only.
+
 ## Native Happy Hare controls
 
 Use the existing **MMU** controls in either interface. Both clients read
@@ -22,7 +30,7 @@ confirmation prompts. For local profiles, use `spoolman_support: off` in
 Installing KlipperScreen Happy Hare Edition itself is separate.
 
 Operate one interface at a time. Other connected consoles can see the same
-G-code and prompts. Each [supervised Load or Unload](#supervised-slot-3-buttons)
+G-code and prompts. In the default configuration each [supervised Load or Unload](#supervised-slot-3-buttons)
 requires its own local permit and final operator observation.
 
 ## Upgrading from the old shortcuts

@@ -315,19 +315,23 @@ class ExternalCfsUnit:
 
     def observe_slot3_arrival(self):
         """Run the arrival phase only. Leave tool selection unknown and locked."""
+        return self._observe_arrival(2)
+
+    def _observe_arrival(self, gate):
+        slot_mask(gate)
         if self._operating or self._phase is not Phase.IDLE:
-            raise CfsError("Slot 3 observation requires a confirmed empty path")
+            raise CfsError(f"Slot {gate + 1} observation requires a confirmed empty path")
         self._operating = True
         try:
             if self.host.selection.path is not Path.EMPTY:
-                raise CfsError("Slot 3 observation requires a confirmed empty path")
+                raise CfsError(f"Slot {gate + 1} observation requires a confirmed empty path")
             self._verify_empty_path()
-            arrival = self._feed_to_arrival(2)
+            arrival = self._feed_to_arrival(gate)
         except Exception as error:
             self._fail(error)
             raise
         else:
-            self._fail("Slot 3 arrival observation complete. Confirm the path before any further motion.")
+            self._fail(f"Slot {gate + 1} arrival observation complete. Confirm the path before any further motion.")
             return arrival
         finally:
             self._operating = False

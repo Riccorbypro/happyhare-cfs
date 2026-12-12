@@ -9,7 +9,7 @@ from ..mmu.mmu_utils import MmuColorUtils
 from .gate_profiles import load_mapping, load_profiles, parse_map, save_mapping, save_profiles, screen_profile
 from .gate_snapshot import read_gates
 from .protocol import CfsError
-from .unit import Path as FilamentPath
+from .unit import Path as FilamentPath, Selection
 
 
 COMMANDS = {
@@ -58,6 +58,7 @@ class GatePanel:
 
     def clear(self):
         self.target = TOOL_GATE_UNKNOWN
+        self.target_tool = None
         self.snapshot = None
         self.pending = None
 
@@ -78,8 +79,9 @@ class GatePanel:
     def _mapping(self, gcmd, keys, pending):
         # Fluidd sends three lines in one synchronous script. Publish neither
         # list until both validate. Discard incomplete edits on reactor yield.
-        if self.map_path is None or self.host.selection.path != FilamentPath.UNKNOWN:
-            raise CfsError("CFS tool mapping needs a config directory and no committed path")
+        empty = self.host.native and self.host.selection.path == FilamentPath.EMPTY
+        if self.map_path is None or (self.host.selection.path != FilamentPath.UNKNOWN and not empty):
+            raise CfsError("CFS tool mapping needs a config directory and no loaded path")
         cmd = gcmd.get_command()
         if cmd == "MMU_ENDLESS_SPOOL" and "ENABLE" in keys:
             if gcmd.get("ENABLE").lower() not in ("0", "false"):
@@ -112,8 +114,11 @@ class GatePanel:
         save_mapping(self.map_path, mapping, groups)
         self._publish_mapping(mapping, groups)
         self.target = TOOL_GATE_UNKNOWN
+        self.target_tool = None
+        if empty:
+            self.host.commit(Selection(FilamentPath.EMPTY), keep_snapshot=True)
         self.counts["map_saves"] += 1
-        if self.host.ttg_map != [0, 1, 2, 3]:
+        if not self.host.native and self.host.ttg_map != [0, 1, 2, 3]:
             gcmd.respond_info("Manual map saved. Supervised slot 3 requires the 0,1,2,3 map.")
         elif mapping is None and cmd == "MMU_TTG_MAP":
             gcmd.respond_info("Restored configured tool assignments. Gate groups unchanged.")
@@ -176,13 +181,20 @@ class GatePanel:
             elif command == "MMU_GATE_MAP":
                 self._edit(gcmd, keys)
             elif command == "MMU_SELECT":
+                if re.split(r"[;#]", gcmd.get_commandline(), maxsplit=1)[0].count("=") != len(keys):
+                    raise CfsError("Specify each selection option only once")
                 quiet = gcmd.get_int("QUIET", 0, minval=0, maxval=1)
+                tool = None
                 if keys - {"QUIET"} == {"GATE"}:
-                    self.target = gcmd.get_int("GATE", minval=0, maxval=3)
-                elif keys == {"TOOL", "QUIET"} and quiet:
-                    self.target = self.host.ttg_map[gcmd.get_int("TOOL", minval=0, maxval=3)]
+                    gate = gcmd.get_int("GATE", minval=0, maxval=3)
+                elif keys - {"QUIET"} == {"TOOL"} and (self.host.native or quiet):
+                    tool = gcmd.get_int("TOOL", minval=0, maxval=3)
+                    gate = self.host.ttg_map[tool]
                 else:
                     raise CfsError("Use MMU_SELECT GATE=0..3 for a non-moving selection")
+                if self.host.native:
+                    self.host.native.select(gate, tool)
+                self.target = gate
                 if not quiet:
                     gcmd.respond_info(f"CFS slot {self.target+1} selected in the panel. Filament path unchanged.")
             elif command == "MMU_CHECK_GATE" or (command == "MMU_CHECK_GATES" and not keys):
@@ -252,25 +264,38 @@ class GatePanel:
             if "LOADED" in keys:
                 path = (FilamentPath.EMPTY, FilamentPath.LOADED)[gcmd.get_int("LOADED", minval=0, maxval=1)]
                 s = self.host.selection
-                if not self.host._fluidd or (s.tool, s.gate, s.path) != (tool, gate, path):
+                # The screen sends LOADED=0 even for Unknown. This can
+                # offer an independent check, never confirm on its own.
+                offer = self.host.native and s.path == FilamentPath.UNKNOWN and path == FilamentPath.EMPTY
+                if not offer and (not (self.host._fluidd or self.host.native)
+                                  or (s.tool, s.gate, s.path) != (tool, gate, path)):
                     raise CfsError("CFS motion locked. Recover cannot override an unverified path.")
         self._check(gcmd)
         gcmd.respond_info("Read-only recovery check. No path, pause or permit was set.")
         if keys and self.snapshot["hub_gate"] not in (-1, gate):
             raise CfsError("The shared hub is occupied by another slot")
+        if self.host.native:
+            self.host.native.offer_empty(self.snapshot)
 
     def _check(self, gcmd):
         self.snapshot = None
         try:
             reading = read_gates(self.host.hardware)
             self._require_idle(check=True)
-            if self.host._fluidd:
+            if self.host.native:
+                self.host.native.check_snapshot(reading)
+            elif self.host._fluidd:
                 self.host._fluidd.check_snapshot(reading)
         except CfsError:
             self.counts["read_errors"] += 1
             self.clear()
             raise
         self.counts["checks"] += 1
+        self.publish(reading)
+        gcmd.respond_info(self.route())
+        gcmd.respond_info(self.describe(self.host.reactor.monotonic()))
+
+    def publish(self, reading):
         now = self.host.reactor.monotonic()
         inlet, hub = reading["inlet_mask"], reading["hub_mask"]
         # Occupied means a strand is detected at an inlet or in the hub.
@@ -279,8 +304,6 @@ class GatePanel:
                              inlet_present=[bool(inlet & (1 << i)) for i in range(4)],
                              hub_gate=hub.bit_length()-1,
                              buffer_name=("neutral", "compression", "tension")[reading["buffer"]])
-        gcmd.respond_info(self.route())
-        gcmd.respond_info(self.describe(now))
 
     def describe(self, eventtime):
         reading = self.status(eventtime)["cfs_gates"]
@@ -289,8 +312,9 @@ class GatePanel:
         slots = ", ".join(str(i+1) for i, present in enumerate(reading["inlet_present"]) if present) or "none"
         route = str(reading["hub_gate"] + 1) if reading["hub_gate"] >= 0 else "empty"
         age = int(eventtime - reading["captured_at"])
+        label = "Motion locked" if self.host.locked() else "Manual commands ready"
         return (f"CFS occupied inlets: {slots}. Hub: {route}. Buffer: {reading['buffer_name']}. "
-                f"Wheel: {reading['wheel']:.6f} mm. Sample age: {age} s. Motion locked.")
+                f"Wheel: {reading['wheel']:.6f} mm. Sample age: {age} s. {label}.")
 
     def status(self, eventtime):
         # Never open the adapter on a status subscription, restart or timer.

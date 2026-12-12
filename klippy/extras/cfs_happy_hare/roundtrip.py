@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""One attended, same-slot unload, reload and nozzle purge on Johnny."""
+"""Shared guarded K1 cut, rewind, reload and purge stages."""
 
 from contextlib import contextmanager
 from enum import Enum, auto
@@ -11,7 +11,7 @@ from .arrival_trial import _READS, _TrialSerial, _steady_wheel
 from .driver import Command, Feed, Retract, WireProfile
 from .load_operator import PETG_TARGET, PROFILE, _LoadDriver
 from .nozzle_trial import NozzleDriver, NozzleSerial, _IDLE, _STATE, _wire
-from .protocol import CfsError, LinkError, Session
+from .protocol import CfsError, LinkError, Session, slot_mask
 from .read_first import ADDRESS, INITIAL_QUIET, REPLY_TIMEOUT, SerialIO
 from .slot3_rewind import MAX_SAMPLE_GAP, POLL_SECONDS, QUIET_SECONDS, STOPPED_SPAN_MM
 from .unit import Action, Extrusion, Path, Selection
@@ -82,12 +82,14 @@ def require_pull(record, layout):
 class _UnloadSerial(SerialIO):
     """A separate allowlist from feed and PRINT. Only one of each armed write."""
     epoch = 0
-    writes = (_IDLE, _wire(Command.RETRACT, b"\x04\x00"), _wire(Command.RETRACT, b"\x04\x01"))
 
     def __init__(self, owner):
         self.owner = owner
         self.armed = False
         self.index = 0
+        mask = slot_mask(owner.gate)
+        self.writes = (_IDLE, _wire(Command.RETRACT, bytes((mask, Retract.START))),
+                       _wire(Command.RETRACT, bytes((mask, Retract.FINISH))))
         if owner.pull is not None:
             self.writes = self.writes[-1:]
         hw = owner.host.hardware
@@ -97,7 +99,7 @@ class _UnloadSerial(SerialIO):
         self.owner._active()
         if data not in _READS and data != _STATE:
             if not self.armed or self.index >= len(self.writes) or data != self.writes[self.index]:
-                raise LinkError("Unexpected or repeated slot 3 unload command")
+                raise LinkError("Unexpected or repeated CFS unload command")
             self.armed = False
             self.index += 1
         super().write(data)
@@ -165,7 +167,11 @@ def _stroke(owner, adapter, deadline):
     owner._active()
     if cutter.level is not False or tuple(owner.head.get_position()[:2]) != layout.cut_start_position:
         raise CfsError("Cutter not released at its approach")
+    temp, target = owner.head.get_extruder().get_heater().get_temp(clock.now())
+    if not isfinite(temp) or abs(temp - PETG_TARGET) > 5. or target != PETG_TARGET:
+        raise CfsError("PETG temperature changed before the cutter stroke")
     owner.cycle["released_before_cut"] = True
+    edge = cutter.checkpoint() if hasattr(cutter, "checkpoint") else None
     owner.cutting = True
     try:
         # One slow straight stroke. Read the button at depth, before withdrawal.
@@ -173,6 +179,8 @@ def _stroke(owner, adapter, deadline):
                              direct_xy=True, before_move=owner._active)
         clock.sleep(.12)
         full = cutter.level is True and tuple(owner.head.get_position()[:2]) == layout.cut_position
+        if edge is not None:
+            full = full and tuple(level for _, level in cutter.edges_after(edge)) == (True,)
         owner.cycle["full_depth"] = full
         layout.move_to_point(owner.head, clock.now(), layout.cut_start_position, xy_speed=10., z_speed=10.,
                              direct_xy=True, before_move=owner._active)
@@ -186,20 +194,24 @@ def _stroke(owner, adapter, deadline):
             if cutter.level is not False:
                 raise CfsError("Cutter failed to release stably")
             clock.sleep(.02)
+        if edge is not None and tuple(level for _, level in cutter.edges_after(edge)) != (True, False):
+            raise CfsError("Unexpected cutter switch transitions")
         owner.cycle["released_after_cut"] = True
     finally:
         owner.cutting = False
     owner._active()
 
 
-def _route(driver, hub, buffers):
+def _route(owner, driver, hub, buffers):
     driver.mode(0)
     if driver.connection_mask() != hub:
-        raise CfsError("Unexpected hub during geared unload")
-    if driver.inlet_mask() != 15:
-        raise CfsError("Unexpected inlet during geared unload")
-    if driver.buffer_state() not in buffers:
-        raise CfsError("Unexpected buffer during geared unload")
+        raise CfsError("Unexpected hub on the CFS path")
+    if driver.inlet_mask() != owner.expected_inlets:
+        raise CfsError("Unexpected inlet on the CFS path")
+    buffer = driver.buffer_state()
+    if buffer not in buffers:
+        raise CfsError("Unexpected buffer on the CFS path")
+    return buffer
 
 
 def _settle(owner, driver, hub, buffers, *, pull_from=None):
@@ -212,7 +224,7 @@ def _settle(owner, driver, hub, buffers, *, pull_from=None):
     first = None
     while clock.now() < deadline:
         owner._active()
-        _route(driver, hub, buffers)
+        _route(owner, driver, hub, buffers)
         position = driver.wheel_position()
         owner._active()
         now = clock.now()
@@ -256,9 +268,9 @@ def _settle(owner, driver, hub, buffers, *, pull_from=None):
 
 
 def _unchanged(owner, driver, position, hub, buffers):
-    _route(driver, hub, buffers)
+    _route(owner, driver, hub, buffers)
     current = _steady_wheel(driver, owner.clock, STOPPED_SPAN_MM)
-    _route(driver, hub, buffers)
+    _route(owner, driver, hub, buffers)
     if abs(current - position) > .05:
         raise CfsError("Filament moved while awaiting confirmation")
     return current
@@ -266,28 +278,28 @@ def _unchanged(owner, driver, position, hub, buffers):
 
 def _cut_and_pull(owner, adapter, deadline, link, driver):
     clock, report = owner.clock, owner.cycle
-    _route(driver, 4, (0,))
+    _route(owner, driver, slot_mask(owner.gate), (0,))
     base = _steady_wheel(driver, clock, STOPPED_SPAN_MM)
     if owner.starting_wheel is not None and abs(base - report["windows"]["before_cut"]["wheel"]) > STOPPED_SPAN_MM:
-        raise CfsError("Slot 3 moved before the cutting sequence")
+        raise CfsError("Filament moved before the cutting sequence")
     with _hot(owner, deadline):
-        _unchanged(owner, driver, base, 4, (0,))
+        _unchanged(owner, driver, base, slot_mask(owner.gate), (0,))
         _stroke(owner, adapter, deadline)
     adapter.park_for_load(deadline)
     owner.parked = tuple(owner.head.get_position()[:3])
-    _unchanged(owner, driver, base, 4, (0,))
+    _unchanged(owner, driver, base, slot_mask(owner.gate), (0,))
     link.armed = True
     driver.idle()
     clock.sleep(.3)
-    _route(driver, 4, (0,))
+    _route(owner, driver, slot_mask(owner.gate), (0,))
     report.update(stage="pull", baseline=base)
     owner.trace.motion_attempted = True
     link.armed = True
     start = clock.now()
-    if driver.retract(2, Retract.START, deadline=start + 7.):
+    if driver.retract(owner.gate, Retract.START, deadline=start + 7.):
         raise CfsError("Invalid geared retract START reply")
     report["start_seconds"] = clock.now() - start
-    pulled = _settle(owner, driver, 4, (2,), pull_from=base)
+    pulled = _settle(owner, driver, slot_mask(owner.gate), (2,), pull_from=base)
     report.update(start_wheel=pulled, start_mm=pulled-base)
     return pulled
 
@@ -299,17 +311,17 @@ def _unload(owner, adapter, deadline, link, driver, *, check_boundary=None):
     else:
         pulled = owner.pull["start_wheel"]
         report.update(owner.pull)
-        _unchanged(owner, driver, pulled, 4, (2,))
+        _unchanged(owner, driver, pulled, slot_mask(owner.gate), (2,))
         adapter.park_for_load(deadline)
         owner.parked = tuple(owner.head.get_position()[:3])
-        _unchanged(owner, driver, pulled, 4, (2,))
+        _unchanged(owner, driver, pulled, slot_mask(owner.gate), (2,))
     if check_boundary is None:
         _prompt(owner, Observation.START, deadline)
     else:
         check_boundary(Observation.START, driver, pulled)
-    _unchanged(owner, driver, pulled, 4, (2,))
+    _unchanged(owner, driver, pulled, slot_mask(owner.gate), (2,))
     with _hot(owner, deadline) as heater:
-        _unchanged(owner, driver, pulled, 4, (2,))
+        _unchanged(owner, driver, pulled, slot_mask(owner.gate), (2,))
         temp, target = heater.get_temp(clock.now())
         if not isfinite(temp) or abs(temp - PETG_TARGET) > 5. or target != PETG_TARGET:
             raise CfsError("PETG release temperature changed")
@@ -319,7 +331,7 @@ def _unload(owner, adapter, deadline, link, driver, *, check_boundary=None):
         report["stage"] = "gear_release"
         adapter.execute(Action.RELEASE, Extrusion(-12., 5.), deadline)
         report["gear_release_mm"] = 12.
-    _route(driver, 4, (0, 1, 2))
+    _route(owner, driver, slot_mask(owner.gate), (0, 1, 2))
     if abs(driver.wheel_position() - pulled) > 1.:
         raise CfsError("Unexpected drive movement during gear release")
     edges = owner.filament.edges_after(clear_baseline)
@@ -328,7 +340,7 @@ def _unload(owner, adapter, deadline, link, driver, *, check_boundary=None):
     report["stage"] = "reel"
     link.armed = True
     start = clock.now()
-    if driver.retract(2, Retract.FINISH, deadline=start + 30.):
+    if driver.retract(owner.gate, Retract.FINISH, deadline=start + 30.):
         raise CfsError("Invalid geared retract FINISH reply")
     report["finish_seconds"] = clock.now() - start
     parked = _settle(owner, driver, 0, (0, 2))
@@ -348,7 +360,7 @@ def _unload(owner, adapter, deadline, link, driver, *, check_boundary=None):
     cleared()
     owner.clear_checkpoint = owner.filament.checkpoint()
     report["cleared"] = True
-    owner.host.commit(Selection(Path.EMPTY, 2, 2))
+    owner.host.commit(Selection(Path.EMPTY, owner.tool, owner.gate))
 
 
 @contextmanager
@@ -378,7 +390,7 @@ class _ReloadSerial(_TrialSerial):
     def __init__(self, owner):
         self.owner = owner
         hw = owner.host.hardware
-        super().__init__(hw.path, owner.clock, self._check, hw.opener, trace=owner.trace, allow_setup=False)
+        super().__init__(hw.path, owner.clock, self._check, hw.opener, trace=owner.trace, allow_setup=False, gate=owner.gate)
 
     def _check(self):
         # Losing the local client must not strand an active stage 4 feed.
@@ -411,13 +423,13 @@ def _grip_and_purge(owner, adapter, deadline, *, check_boundary, neutral_grip=Fa
     hw, clock = owner.host.hardware, owner.clock
     owner._active()
     adapter._require_parked(deadline)
-    link = NozzleSerial(hw.path, clock, owner._active, hw.opener)
+    link = NozzleSerial(hw.path, clock, owner._active, hw.opener, gate=owner.gate)
     with _connected(owner, link) as session:
         driver = NozzleDriver(session, PROFILE)
         reference = owner.starting_wheel if "prior_draw_mm" in owner.cycle else owner.result["wheel"]
         if check_boundary is not None:
             check_boundary(Observation.ARRIVAL, driver, reference)
-        owner.cycle["grip_anchor"] = _unchanged(owner, driver, reference, 4, (0,) if neutral_grip else (1,))
+        owner.cycle["grip_anchor"] = _unchanged(owner, driver, reference, slot_mask(owner.gate), (0,) if neutral_grip else (1,))
         if neutral_grip and abs(owner.cycle["grip_anchor"] - reference) > STOPPED_SPAN_MM:
             raise CfsError("Slot 3 wheel moved before neutral grip")
         owner.cycle["stage"] = "grip"

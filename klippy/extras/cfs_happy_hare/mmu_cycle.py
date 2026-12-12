@@ -5,8 +5,8 @@ from math import isfinite
 
 from .driver import WireProfile
 from .load_operator import DRAW_LIMIT_MM, DRAW_SPAN_MM, MAX_FEED_MM, PROFILE
-from .nozzle_trial import NozzleDriver, NozzleSerial, PRIME_TOTAL, REFILL_LIMIT
-from .protocol import CfsError
+from .nozzle_trial import NozzleDriver, PathSerial, PRIME_TOTAL, REFILL_LIMIT
+from .protocol import CfsError, slot_mask
 from .read_first import REPLY_TIMEOUT
 from .roundtrip import (Observation, _UnloadSerial, _connected, _grip_and_purge, _print_job_runout,
                         _prompt, _reload, _route, _source, _unload)
@@ -107,6 +107,7 @@ class SupervisedCycle:
     def __init__(self, owner, adapter, deadline, *, after_arrival=False):
         self.owner, self.host = owner, owner.host
         self.adapter, self.deadline = adapter, deadline
+        self.snapshot = {}
         self.report = owner.cycle
         self.after_arrival = after_arrival
         self.neutral_start = after_arrival and self.report.get("neutral_at_cutoff") is True
@@ -130,7 +131,7 @@ class SupervisedCycle:
         first = None
         while True:
             self.owner._active()
-            _route(driver, hub, buffers)
+            buffer = _route(self.owner, driver, hub, buffers)
             current = driver.wheel_position()
             now = clock.now()
             if not 0 <= now - last <= MAX_SAMPLE_GAP:
@@ -144,20 +145,24 @@ class SupervisedCycle:
                 raise CfsError(f"Filament moved during {name}")
             if now - first >= QUIET_SECONDS:
                 self.owner._active()
+                self.snapshot.update(inlet_mask=self.owner.expected_inlets, hub_mask=hub, buffer=buffer, wheel=current)
                 self.report["windows"][name] = dict(seconds=now-first, span_mm=high-low, wheel=current)
                 return current
             last = now
             clock.sleep(POLL_SECONDS)
 
     def _boundary(self, stage, driver, wheel):
-        hub, buffers = {Observation.START: (4, (2,)), Observation.FINISH: (0, (0, 2)),
-                        Observation.ARRIVAL: (4, (self.held_buffer,))}[stage]
+        mask = slot_mask(self.owner.gate)
+        hub, buffers = {Observation.START: (mask, (2,)), Observation.FINISH: (0, (0, 2)),
+                        Observation.ARRIVAL: (mask, (self.held_buffer,))}[stage]
         self._window(stage.name, driver, wheel, hub, buffers)
 
-    def _read_path(self, name, wheel, *, hub=4, buffers=(0,), **kwargs):
+    def _read_path(self, name, wheel, *, hub=None, buffers=(0,), **kwargs):
         owner, hw = self.owner, self.host.hardware
-        # Never arm PRINT on this independent pinned connection.
-        with _connected(owner, NozzleSerial(hw.path, owner.clock, owner._active, hw.opener)) as session:
+        if hub is None:
+            hub = slot_mask(owner.gate)
+        # No PRINT frame is available on this independent pinned connection.
+        with _connected(owner, PathSerial(hw.path, owner.clock, owner._active, hw.opener)) as session:
             return self._window(name, NozzleDriver(session, PROFILE), wheel, hub, buffers, **kwargs)
 
     def _read_loaded(self, name, wheel, *, buffer=0, **kwargs):
@@ -209,10 +214,14 @@ class SupervisedCycle:
         self.report["commands"].append(UNLOAD)
         owner = self.owner
         owner._active()
+        self.cut_and_rewind()
+
+    def cut_and_rewind(self):
+        owner = self.owner
         link = _UnloadSerial(owner)
         with _connected(owner, link) as session:
             driver = NozzleDriver(session, WireProfile(REPLY_TIMEOUT, 30., PROFILE.feed_args))
-            self._window("before_cut", driver, self.baseline, 4, (0,))
+            self._window("before_cut", driver, self.baseline, slot_mask(owner.gate), (0,))
             self.host.commit(Selection(Path.UNKNOWN))
             _unload(owner, self.adapter, self.deadline, link, driver, check_boundary=self._boundary)
 

@@ -22,7 +22,7 @@ class SettlingTests(unittest.TestCase):
         self.delay = {}
         self.readings = [10.]
         self.owner = SimpleNamespace(clock=SimpleNamespace(now=lambda: self.t, sleep=self.sleep),
-                                     cycle={}, _active=self.active)
+                                     cycle={}, expected_inlets=15, _active=self.active)
 
     def sleep(self, seconds):
         self.t += seconds

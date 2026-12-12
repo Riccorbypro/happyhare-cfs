@@ -10,7 +10,7 @@ from .arrival_trial import (_ArrivalTrace, _EncoderArrivalUnit, _ObservationStat
 from .driver import Command, Feed, WireProfile
 from .klippy_backend import KlippyToolhead
 from .nozzle_trial import NozzleDriver, NozzleSerial, grip_evidence, prime
-from .protocol import CfsError, Session
+from .protocol import CfsError, Session, slot_mask
 from .read_first import ADDRESS, INITIAL_QUIET, REPLY_TIMEOUT
 from .rewind_operator import AttendedSupervisor
 from .slot3_rewind import MAX_SAMPLE_GAP, POLL_SECONDS, QUIET_SECONDS, STOPPED_SPAN_MM
@@ -69,12 +69,17 @@ class _Arrival(_EncoderArrivalUnit):
         last = self.driver.trace.events[-1]
         if (not arrived and last["event"] == "stage5_reply"
                 and self.origin - last["position_mm"] >= MAX_FEED_MM):
-            raise CfsError("No PC14 edge within the previous slot 3 rewind travel")
+            raise CfsError("No PC14 edge within the permitted rewind travel")
         return arrived
 
 
 class AttendedLoad:
-    """Own the slot 3 stages, local authorization, heat and grip observations."""
+    """The slot 3 permits and the shared, single-gate load stages."""
+
+    tool = 2
+    gate = 2
+    expected_inlets = 15
+    expected_map = (0, 1, 2, 3)
 
     def __init__(self, host):
         self.host = host
@@ -114,7 +119,7 @@ class AttendedLoad:
         if (host._motion is not None or host.pause_resume.is_paused
                 or (bypass is not None and bypass.level is not False)
                 or host.cfs.state in ("stopped", "reading", "failed")
-                or list(host.ttg_map) != [0, 1, 2, 3] or not host.hardware.layout.k1_purge_bucket
+                or tuple(host.ttg_map) != self.expected_map or not host.hardware.layout.k1_purge_bucket
                 or self._status("print_stats")["state"] != "standby"
                 or self._status("heater_bed")["target"] != 0
                 or self._status("extruder")["target"] != (PETG_TARGET if self.heating else 0)
@@ -150,6 +155,8 @@ class AttendedLoad:
         op = request.get_str("operation")
         try:
             host = self.host
+            if self.gate != 2:
+                raise CfsError("The supervised trial is restricted to slot 3")
             host._require_slot3_host_idle()
             if host._slot3_trial.state == "offered":
                 raise CfsError("A supervised operation is already reserved")
@@ -255,6 +262,8 @@ class AttendedLoad:
 
     def run(self, op, deadline):
         host = self.host
+        if self.gate != 2:
+            raise CfsError("The supervised trial is restricted to slot 3")
         self._active()
         if self.clock.now() - self.issued > 5.:
             raise CfsError("The local load command was delayed")
@@ -321,15 +330,17 @@ class AttendedLoad:
         raise CfsError("No toolhead actions during CFS feed")
 
     def _arrival(self, driver):
+        gate = self.gate
+        mask = slot_mask(gate)
         unit = _Arrival(driver, self, _ObservationState(), _FeedOnly())
         baseline = self.filament.checkpoint()
         unit.confirm_empty()
         unit.rest = driver.buffer_state()
         self.inlets = driver.inlet_mask()
-        if self.clear_checkpoint is not None and self.inlets != 15:
-            raise CfsError("Inlet mask changed before slot 3 reload")
-        if unit.rest not in (0, 2) or self.inlets & 4 == 0:
-            raise CfsError("Unexpected empty-path buffer or missing slot 3")
+        if self.clear_checkpoint is not None and self.inlets != self.expected_inlets:
+            raise CfsError(f"Inlet mask changed before slot {gate + 1} reload")
+        if unit.rest not in (0, 2) or self.inlets & mask == 0:
+            raise CfsError(f"Unexpected empty-path buffer or missing slot {gate + 1}")
         unit.origin = _steady_wheel(driver, self.clock, STOPPED_SPAN_MM)
         self.trace.record("baseline", wheel=unit.origin, buffer=unit.rest, inlets=self.inlets)
         if self.filament.edges_after(baseline) or driver.inlet_mask() != self.inlets:
@@ -337,22 +348,22 @@ class AttendedLoad:
         if self.clear_checkpoint is not None and (
                 self.filament.edges_after(self.clear_checkpoint)
                 or abs(unit.origin - self.cycle["finish_wheel"]) > STOPPED_SPAN_MM):
-            raise CfsError("The slot 3 path changed between unload and feed")
-        result = unit.observe_slot3_arrival()
+            raise CfsError(f"The slot {gate + 1} path changed between unload and feed")
+        result = unit._observe_arrival(gate)
         self.trace.deadline = None
         if (driver.inlet_mask() != self.inlets or result["buffer_state"] != 1
                 or any(e["value"] != 1 for e in self.trace.events if e["event"] == "buffer_state")
                 or unit.origin - result["wheel"] > MAX_FEED_MM
                 or self.filament.level is not True or len(self.filament.edges_after(baseline)) != 1):
-            raise CfsError("Missing stable compression or unexpected slot 3 travel or sensors")
+            raise CfsError(f"Missing stable compression or unexpected slot {gate + 1} travel or sensors")
         self.checkpoint = self.filament.checkpoint()
         self.arrived_at = self.clock.now()
         self.result = dict(result, forward_mm=unit.origin - result["wheel"], parked=self.parked)
 
     def _observe(self, driver, *, allow_tension=False, grip_e=None):
         self._active()
-        if driver.connection_mask() != 4 or driver.inlet_mask() != self.inlets:
-            raise CfsError("Slot 3 route changed during capture")
+        if driver.connection_mask() != slot_mask(self.gate) or driver.inlet_mask() != self.inlets:
+            raise CfsError(f"Slot {self.gate + 1} route changed during capture")
         wheel = driver.wheel_position()
         self.observed_wheel = wheel
         self.low, self.high = min(self.low, wheel), max(self.high, wheel)

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""An isolated, single-use serial executor for the supervised slot 3 observation."""
+"""Single-gate serial executor and the isolated slot 3 observation."""
 
 from collections import deque
 from contextlib import contextmanager
@@ -7,12 +7,11 @@ from dataclasses import dataclass
 from math import isfinite
 
 from .driver import Command, Driver, Feed
-from .protocol import CfsError, Frame, LinkError, Session
+from .protocol import CfsError, Frame, LinkError, Session, slot_mask
 from .read_first import ADDRESS, INITIAL_QUIET, ONLINE, VERSION, ReadSerial, open_serial
 from .unit import ExternalCfsUnit, Path, Selection
 
 
-_SLOT = b"\x04"
 _READS = frozenset(frame.encode() for frame in (
     ONLINE, VERSION,
     Frame(ADDRESS, 0xFF, Command.FILAMENT_SENSORS, b"\x00"),
@@ -25,8 +24,6 @@ _SETUP = frozenset(Frame(ADDRESS, 0xFF, command, data).encode() for command, dat
     (Command.BOX_MODE, b"\x00\x01"),
     (Command.TIGHTEN, b"\x01"),
 ))
-_STAGES = {Frame(ADDRESS, 0xFF, Command.FEED, _SLOT + bytes((stage, 0))).encode(): stage
-           for stage in (Feed.START, Feed.PREPARE, Feed.ADVANCE, Feed.CAPTURE)}
 _NEXT_STAGE = {None: (Feed.START,), Feed.START: (Feed.PREPARE,),
                Feed.PREPARE: (Feed.ADVANCE,), Feed.ADVANCE: (Feed.ADVANCE, Feed.CAPTURE)}
 _STAGE6_MAX_POLL_AGE = 0.25
@@ -102,10 +99,15 @@ class _TrialDriver(Driver):
 class _TrialSerial(ReadSerial):
     epoch = 0  # Each observation owns a new Session and never reconnects.
 
-    def __init__(self, path, clock, interlock, opener, *, allow_motion=True, trace=None, allow_setup=True):
+    def __init__(self, path, clock, interlock, opener, *, allow_motion=True, trace=None, allow_setup=True, gate=2):
+        mask = slot_mask(gate)
+        self._slot = gate + 1
+        self._stages = {Frame(ADDRESS, 0xFF, Command.FEED, bytes((mask, stage, 0))).encode(): stage
+                        for stage in (Feed.START, Feed.PREPARE, Feed.ADVANCE, Feed.CAPTURE)}
         self._interlock = interlock
         self._allow_motion = allow_motion
-        self._allow_setup = allow_setup
+        # Box-wide setup is only part of the original slot 3 observation.
+        self._allow_setup = allow_setup and gate == 2
         self._trace = trace
         self._stage = None
         self._last_poll = None
@@ -116,7 +118,7 @@ class _TrialSerial(ReadSerial):
         _require_interlock(self._interlock)
         trace = self._trace
         if trace is not None and trace.deadline is not None and self.clock.now() >= trace.deadline:
-            raise LinkError("Slot 3 settling deadline elapsed before serial dispatch")
+            raise LinkError(f"Slot {self._slot} settling deadline elapsed before serial dispatch")
         if data in _READS and self._stage not in (Feed.PREPARE, Feed.ADVANCE):
             pass
         elif (self._allow_motion and self._allow_setup and data in _SETUP
@@ -124,21 +126,21 @@ class _TrialSerial(ReadSerial):
             self._setup.add(data)
             if trace is not None:
                 trace.motion_attempted = True
-        elif self._allow_motion and data in _STAGES:
-            stage = _STAGES[data]
+        elif self._allow_motion and data in self._stages:
+            stage = self._stages[data]
             self._advance(stage)
             if trace is not None:
                 trace.motion_attempted = True
                 if stage == Feed.CAPTURE:
                     trace.record("stage6_write")
         else:
-            raise LinkError("Frame is outside the supervised slot 3 sequence")
+            raise LinkError(f"Frame is outside the supervised slot {self._slot} sequence")
         if self.port is None or self.port.write(data) != len(data):
-            raise LinkError("Closed adapter or partial slot 3 write")
+            raise LinkError(f"Closed adapter or partial slot {self._slot} write")
 
     def _advance(self, stage):
         if stage not in _NEXT_STAGE.get(self._stage, ()):
-            raise LinkError("Repeated or out-of-order slot 3 feed stage")
+            raise LinkError(f"Repeated or out-of-order slot {self._slot} feed stage")
         now = self.clock.now()
         if stage == Feed.CAPTURE and now - self._last_poll >= _STAGE6_MAX_POLL_AGE:
             raise LinkError("Stage 6 is too late after the last active feed poll")
@@ -185,11 +187,12 @@ class _EncoderArrivalUnit(ExternalCfsUnit):
     def _verify_empty_path(self):
         self._verify_clear_filament_path()
 
-    def observe_slot3_arrival(self):
-        super().observe_slot3_arrival()
+    def _observe_arrival(self, gate):
+        super()._observe_arrival(gate)
         return self.settling_report
 
     def _finish_feed(self, gate, arrival):
+        mask = slot_mask(gate)
         trace, limits = self.driver.trace, self.settling_limits
         edge = self._check_pc14(arrival, record_arrival=True)
         last_stage5 = [sample for sample in trace.events if sample["event"] == "stage5_reply"]
@@ -211,7 +214,7 @@ class _EncoderArrivalUnit(ExternalCfsUnit):
             low, high = min(low, value), max(high, value)
             reverse = max(reverse, value - low)
         if high - low >= limits.max_travel_mm:
-            raise CfsError("Slot 3 wheel reached the arrival travel cap before stage 6")
+            raise CfsError(f"Slot {gate + 1} wheel reached the arrival travel cap before stage 6")
 
         # The driver rejects any invalid CAPTURE reply. The transport is now
         # read-only. A longer dwell must never extend CAPTURE or allow a retry.
@@ -226,29 +229,29 @@ class _EncoderArrivalUnit(ExternalCfsUnit):
             low, high = min(low, wheel), max(high, wheel)
             reverse = max(reverse, wheel - low)
             if high - low >= limits.max_travel_mm:
-                raise CfsError("Slot 3 wheel reached the arrival travel cap after stage 6")
+                raise CfsError(f"Slot {gate + 1} wheel reached the arrival travel cap after stage 6")
             if rebound_anchor is not None:
                 # Forward feed decreases the reading. Bound cumulative changes
                 # from admission, not just adjacent sample differences.
                 if rebound_peak - wheel > limits.stationary_band_mm:
-                    raise CfsError("Renewed advance during passive slot 3 rebound")
+                    raise CfsError(f"Renewed advance during passive slot {gate + 1} rebound")
                 rebound_peak = max(rebound_peak, wheel)
                 if reverse > _REBOUND_MAX_MM or wheel - rebound_anchor > limits.stationary_band_mm:
-                    raise CfsError("Excessive recoil during passive slot 3 rebound")
+                    raise CfsError(f"Excessive recoil during passive slot {gate + 1} rebound")
             trace.deadline = min(deadline, sampled + _WHEEL_MAX_SAMPLE_GAP)
             self._check_pc14(arrival)
             hub_mask = self.driver.connection_mask()
             trace.record("hub_mask", value=hub_mask)
-            if hub_mask != 0x04:
-                raise CfsError("Slot 3 hub presence was lost or another slot appeared after stage 6")
+            if hub_mask != mask:
+                raise CfsError(f"Slot {gate + 1} hub presence was lost or another slot appeared after stage 6")
             buffer_state = self.driver.buffer_state()
             trace.record("buffer_state", value=buffer_state)
             compressed = compressed and buffer_state == 1
             if rebound_anchor is not None and not compressed:
-                raise CfsError("Compression lost during passive slot 3 rebound")
+                raise CfsError(f"Compression lost during passive slot {gate + 1} rebound")
             self._check_pc14(arrival)
             if self.clock.now() >= trace.deadline:
-                raise CfsError("Slot 3 settling deadline elapsed before confirmation")
+                raise CfsError(f"Slot {gate + 1} settling deadline elapsed before confirmation")
 
             window.append((sampled, wheel))
             while True:
@@ -260,7 +263,7 @@ class _EncoderArrivalUnit(ExternalCfsUnit):
             stable_since = window[0][0]
             if sampled - stable_since >= _WHEEL_DWELL:
                 self.settling_report = {
-                    "stage6_completed": True, "pc14": "present", "hub_mask": "0x04",
+                    "stage6_completed": True, "pc14": "present", "hub_mask": f"0x{mask:02x}",
                     "buffer_state": buffer_state, "wheel": wheel, "hub_idle_confirmed": False,
                     "wheel_settled_seconds": sampled - stable_since, "settled_span_mm": span,
                     "stable_since_seconds_from_pc14": stable_since - edge,
@@ -283,7 +286,7 @@ class _EncoderArrivalUnit(ExternalCfsUnit):
                 trace.record("passive_rebound", wheel=wheel, quiet_seconds=sampled-stable_since)
             self.clock.wait_until(min(trace.deadline, sampled + _WHEEL_POLL_INTERVAL))
             if self.clock.now() >= deadline:
-                raise CfsError("Slot 3 filament did not settle before the PC14 deadline")
+                raise CfsError(f"Slot {gate + 1} filament did not settle before the PC14 deadline")
 
     def _check_pc14(self, arrival, *, record_arrival=False):
         switch = self.mechanism.filament

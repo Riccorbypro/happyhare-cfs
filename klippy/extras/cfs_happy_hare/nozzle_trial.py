@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Single K1 Max nozzle prime after the attended, measured slot 3 grip."""
+"""Single-gate K1 Max nozzle prime after an attended, measured grip."""
 
 import json
 import time
@@ -8,7 +8,7 @@ from math import isfinite
 
 from .arrival_trial import _READS
 from .driver import Command, Driver
-from .protocol import CfsError, Frame, LinkError, REQUEST
+from .protocol import CfsError, Frame, LinkError, REQUEST, slot_mask
 from .read_first import ADDRESS, SerialIO
 from .slot3_rewind import MAX_SAMPLE_GAP, QUIET_SECONDS, STOPPED_SPAN_MM
 from .unit import Action, Extrusion
@@ -134,17 +134,32 @@ def _wire(fn, data=b""):
     return Frame(ADDRESS, REQUEST, fn, data).encode()
 
 
-_PRINT = _wire(Command.BOX_MODE, b"\x04\x00")
 _IDLE = _wire(Command.BOX_MODE, b"\x00\x01")
 _STATE = _wire(Command.BOX_STATE)
 
 
+class PathSerial(SerialIO):
+    """Pinned route observations with no gate or mode-write capability."""
+    epoch = 0
+
+    def __init__(self, path, clock, interlock, opener):
+        self.interlock = interlock
+        super().__init__(path, clock, opener)
+
+    def write(self, data):
+        if self.interlock() is not True or (data not in _READS and data != _STATE):
+            raise LinkError("Outside the read-only path check")
+        super().write(data)
+
+
 class NozzleSerial(SerialIO):
-    """Hold a single slot 3 buffer-mode interval. No stage, motor or retract writes."""
+    """Hold one gate's buffer-mode interval. No stage, motor or retract writes."""
     epoch = 0
     phase = "observing"
 
-    def __init__(self, path, clock, interlock, opener):
+    def __init__(self, path, clock, interlock, opener, *, gate=2):
+        self._print = _wire(Command.BOX_MODE, bytes((slot_mask(gate), 0)))
+        self._slot = gate + 1
         self.interlock = interlock
         super().__init__(path, clock, opener)
 
@@ -156,10 +171,10 @@ class NozzleSerial(SerialIO):
         else:
             if self.interlock() is not True:
                 raise CfsError("Nozzle supervisor unavailable")
-            if data == _PRINT and self.phase == "armed":
+            if data == self._print and self.phase == "armed":
                 self.phase = "active"
             elif data not in _READS and data != _STATE:
-                raise LinkError("Outside the slot 3 nozzle allowlist")
+                raise LinkError(f"Outside the slot {self._slot} nozzle allowlist")
         super().write(data)
 
 
@@ -170,7 +185,10 @@ class NozzleDriver(Driver):
             raise CfsError("Unexpected CFS box mode")
 
     def print_slot3(self):
-        if self._request(Command.BOX_MODE, b"\x04\x00"):
+        self.print_gate(2)
+
+    def print_gate(self, gate):
+        if self._request(Command.BOX_MODE, bytes((slot_mask(gate), 0))):
             raise CfsError("Invalid PRINT response payload")
         self.mode(2)
 
@@ -186,8 +204,9 @@ REFILL_LIMIT = 6
 class _RefillWatch:
     """Count only refills with signed travel, compression and an end to forward travel."""
 
-    def __init__(self, report, start_buffer=1, *, fresh_load=False):
+    def __init__(self, report, start_buffer=1, *, fresh_load=False, gate=2):
         self.report = report
+        self.slot = gate + 1
         self.start_buffer = start_buffer
         self.fresh_load = fresh_load
         report.update(refill_count=0 if fresh_load else 1, refills=[], start_buffer=start_buffer)
@@ -213,7 +232,7 @@ class _RefillWatch:
         if self.start_buffer == 2 or self.fresh_load:
             allowance = 32
         if draw > allowance or delta > 35 or delta - draw > 25 or wheel < self.peak - .25:
-            raise CfsError("Unexpected slot 3 wheel travel during refill")
+            raise CfsError(f"Unexpected slot {self.slot} wheel travel during refill")
         self.peak = max(wheel, self.peak)
         if state != 1:
             self.released = True
@@ -251,12 +270,14 @@ class _RefillWatch:
 
 def prime(supervisor, driver, serial, adapter, heater, deadline):
     clock = supervisor.clock
+    gate = supervisor.gate
+    mask = slot_mask(gate)
     origin = driver.wheel_position()
     report = supervisor.nozzle
     report.update(commanded_mm=0, idle_verified=False, samples=[])
     previous = supervisor.previous_e
     report["previous_mm"] = previous
-    watch = (_RefillWatch(report, supervisor.start_buffer, fresh_load=previous == 0)
+    watch = (_RefillWatch(report, supervisor.start_buffer, fresh_load=previous == 0, gate=gate)
              if supervisor.refilled else None)
     total = PRIME_TOTAL if watch else SENSOR_TO_NOZZLE + WITNESS_PRIME
     budget = total - supervisor.grip["extruded_mm"] - previous
@@ -269,8 +290,8 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
         while True:
             supervisor._active()
             driver.mode(2)
-            if driver.connection_mask() != 4 or driver.inlet_mask() != supervisor.inlets:
-                raise CfsError("Slot 3 route changed in PRINT")
+            if driver.connection_mask() != mask or driver.inlet_mask() != supervisor.inlets:
+                raise CfsError(f"Slot {gate + 1} route changed in PRINT")
             state = driver.buffer_state()
             progress = origin - driver.wheel_position()
             moved = report["commanded_mm"]
@@ -278,9 +299,9 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
             report["samples"].append(dict(t=now, buffer=state, forward_mm=progress, e=moved))
             if watch:
                 if not 0 <= now - last <= MAX_SAMPLE_GAP:
-                    raise CfsError("Gap in slot 3 refill observations")
+                    raise CfsError(f"Gap in slot {gate + 1} refill observations")
                 if now - start >= 1.8:
-                    raise CfsError("No qualifying slot 3 refill within the observation window")
+                    raise CfsError(f"No qualifying slot {gate + 1} refill within the observation window")
                 last = now
                 if watch.observe(report["samples"][-1]):
                     return
@@ -325,7 +346,7 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
     serial.phase = "armed"
     supervisor.trace.motion_attempted = True
     try:
-        driver.print_slot3()
+        driver.print_gate(gate)
         observe(first_refill=supervisor.start_buffer == 2)
         while report["commanded_mm"] < budget:
             if watch and (report["refill_count"] >= REFILL_LIMIT or supervisor.output_seen):
@@ -351,7 +372,7 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
     # stream before releasing the adapter or allowing any XY travel.
     if watch:
         report["output_seen"] = supervisor.output_seen
-        _idle_window(supervisor, driver, origin, watch.peak)
+        _idle_window(supervisor, driver, origin, watch.peak, gate=gate)
         return
     clock.sleep(.25)
     supervisor.low = supervisor.high = driver.wheel_position()
@@ -362,15 +383,16 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
     report.update(wheel_span=supervisor.high-supervisor.low, forward_mm=origin-supervisor.low)
 
 
-def _idle_window(supervisor, driver, origin, peak):
+def _idle_window(supervisor, driver, origin, peak, *, gate=2):
     """Allow bounded spring-back only in verified IDLE. End on a full quiet second."""
     clock, report = supervisor.clock, supervisor.nozzle
+    mask = slot_mask(gate)
     start = last = clock.now()
     stable = None
     while clock.now() - start < 12.:
         supervisor._active()
         driver.mode(0)
-        if driver.connection_mask() != 4 or driver.inlet_mask() != supervisor.inlets:
+        if driver.connection_mask() != mask or driver.inlet_mask() != supervisor.inlets:
             raise CfsError("Route changed while awaiting idle")
         state, wheel = driver.buffer_state(), driver.wheel_position()
         now = clock.now()

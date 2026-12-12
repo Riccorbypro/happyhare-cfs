@@ -13,15 +13,40 @@ from klippy.extras.cfs_happy_hare.roundtrip import _UnloadSerial
 
 
 class GearedWireTests(unittest.TestCase):
+    def test_retract_only_allows_the_reserved_gate_at_each_stage(self):
+        for gate in range(4):
+            sent = []
+            port = SimpleNamespace(write=lambda data: sent.append(data) or len(data))
+            hardware = SimpleNamespace(path="fixture", opener=lambda path: port)
+            owner = SimpleNamespace(clock=None, gate=gate, pull=None, host=SimpleNamespace(hardware=hardware),
+                                    _active=lambda: True)
+            link = _UnloadSerial(owner)
+            idle = Frame(1, REQUEST, Command.BOX_MODE, b"\x00\x01").encode()
+            link.armed = True
+            link.write(idle)
+            expected = [idle]
+            for stage in (0, 1):
+                link.armed = True
+                for mask in range(16):
+                    if mask != 1 << gate:
+                        with self.assertRaises(CfsError):
+                            link.write(Frame(1, REQUEST, Command.RETRACT, bytes((mask, stage))).encode())
+                expected.append(Frame(1, REQUEST, Command.RETRACT, bytes((1 << gate, stage))).encode())
+                link.write(expected[-1])
+                self.assertFalse(link.armed)
+            self.assertEqual(sent, expected)
+
     def test_pull_record_transport_cannot_repeat_start_or_feed(self):
         sent = []
         def write(data):
             sent.append(data)
             return len(data)
         hardware = SimpleNamespace(path="fixture", opener=lambda path: SimpleNamespace(write=write))
-        owner = SimpleNamespace(clock=None, pull={}, host=SimpleNamespace(hardware=hardware), _active=lambda: True)
+        owner = SimpleNamespace(clock=None, gate=2, pull={}, host=SimpleNamespace(hardware=hardware), _active=lambda: True)
         port = _UnloadSerial(owner)
-        idle, start, finish = _UnloadSerial.writes
+        idle = Frame(1, REQUEST, Command.BOX_MODE, b"\x00\x01").encode()
+        start = Frame(1, REQUEST, Command.RETRACT, b"\x04\x00").encode()
+        finish = Frame(1, REQUEST, Command.RETRACT, b"\x04\x01").encode()
         with self.assertRaises(CfsError):
             port.write(finish)
         port.armed = True

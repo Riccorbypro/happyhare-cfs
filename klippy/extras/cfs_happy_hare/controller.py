@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Happy Hare controller and unit configuration for the read-first milestone."""
+"""Happy Hare controller and unit configuration for the stock CFS."""
 
 from dataclasses import replace
 import json
@@ -16,6 +16,7 @@ from .fluidd_cycle import CONFIRM, FluiddOperation
 from .happy_hare import ExternalFilamentCommands, ExternalToolChange, FILAMENT_COMMANDS
 from .klippy_backend import KlippyHardwareBackend
 from .load_operator import AttendedLoad
+from .native import NativeCommands
 from .protocol import CfsError
 from .read_first import MOTION_LOCKED, ReactorClock, ReadFirstCfs, valid_uid, valid_version
 from .rewind_check import check_rewind_start
@@ -64,6 +65,23 @@ class CfsReadOnlyUnit:
         self.toolhead = ToolheadConfig.read(config)
         if self.hardware_backend == "klippy" and (not pinned or self.toolhead.safe_z is None):
             raise config.error("The locked Klippy CFS backend requires pinned identity and safe_z")
+        gates = config.get("native_gates", None)
+        self.native_gates = ()
+        if gates is not None:
+            layout = self.toolhead
+            if (self.hardware_backend != "klippy" or not layout.k1_purge_bucket
+                    or not layout.toolhead_runout_pin or not layout.cutter_pin or layout.safe_y is None
+                    or not layout.purge_position or not layout.cut_start_position
+                    or len(layout.cut_start_position) != 2 or len(layout.cut_position) != 2
+                    or layout.cut_start_position[0] != layout.cut_position[0]
+                    or not layout.safe_y <= layout.cut_start_position[1] < layout.cut_position[1]
+                    or layout.safe_y >= layout.purge_position[1]):
+                raise config.error("native_gates requires the pinned K1 backend, sensors and complete safe XY route")
+            if not re.fullmatch(r"[0-3](?:\s*,\s*[0-3]){0,3}", gates.strip()):
+                raise config.error("native_gates requires unique gate numbers from 0 to 3")
+            self.native_gates = tuple(map(int, gates.split(",")))
+            if len(set(self.native_gates)) != len(self.native_gates):
+                raise config.error("Duplicate gate in native_gates")
         self.legacy_inputs = {}
         # Keep established Klippy pin owners, including existing status monitors.
         sections = {section.get_name().casefold(): section for section in config.get_prefix_sections("")}
@@ -80,13 +98,20 @@ class CfsReadOnlyUnit:
             expected = getattr(self.toolhead, role)
             if section is None or expected is None or section.get(pin_key, None) != expected:
                 raise config.error(f"{option} must reference an existing [{prefix} ...] with the same {role}")
+            if self.native_gates and role == "toolhead_runout_pin":
+                if (name.strip() != "toolhead_sensor" or section.get("insert_gcode", None) is not None
+                        or section.getboolean("check_on_print_start", False)):
+                    raise config.error("Native CFS needs toolhead_sensor without insert_gcode or forced print checks")
+            if self.native_gates and role == "cutter_pin" and any(
+                    section.get(key, "").strip() for key in ("press_gcode", "release_gcode")):
+                raise config.error("Native CFS needs a passive cutter button without press or release scripts")
             self.legacy_inputs[role] = section.get_name()
         self.inputs = self.toolhead.register_inputs(config, reused=self.legacy_inputs)
 
     def get_status(self, eventtime):
         return {"name": self.name, "display_name": self.vendor, "vendor": self.vendor, "num_gates": self.num_gates,
                 "has_bypass": False, "selector_type": "VirtualSelector", "can_crossload": False,
-                "first_gate": 0, "show_bypass": False, "read_only": True, "hardware_backend": self.hardware_backend,
+                "first_gate": 0, "show_bypass": False, "read_only": not self.native_gates, "hardware_backend": self.hardware_backend,
                 "safe_z": self.toolhead.safe_z, "safe_y": self.toolhead.safe_y,
                 "cut_position": self.toolhead.cut_position,
                 "purge_position": self.toolhead.purge_position}
@@ -122,6 +147,7 @@ class CfsReadOnlyController:
         self.gate_maps = MmuGateMaps(self)
         self._selection = Selection(Path.UNKNOWN)
         self._motion = None
+        self.native = None
         self._filament_commands = None
         self._pending_filament = None
         if any(not 0 <= gate < self.num_gates for gate in self.ttg_map):
@@ -138,7 +164,10 @@ class CfsReadOnlyController:
             self.panel = GatePanel(self) if self.hardware is not None else None
         except CfsError as error:
             raise config.error(f"Cannot load CFS gate profiles or mapping: {error}") from error
-        self.external_cfs_toolchange = ExternalToolChange(self.cfs)
+        if unit.native_gates:
+            self.native = NativeCommands(self, unit.native_gates)
+            self._filament_commands = ExternalFilamentCommands(self.native)
+        self.external_cfs_toolchange = ExternalToolChange(self.native or self.cfs)
         COMMAND_REGISTRY["MmuChangeToolCommand"](self)
         for tool in range(self.num_gates):
             self.gcode.register_command(f"T{tool}", self.change_tool)
@@ -151,7 +180,9 @@ class CfsReadOnlyController:
                                         desc=desc if self.panel else MOTION_LOCKED)
         self.gcode.register_command("MMU_STATUS", self.report_status, desc="Report Happy Hare CFS state")
         self.gcode.register_command("CFS_READ", self.read, desc="One-shot address-1 CFS identity and status read")
-        if self._slot3_trial is not None:
+        if self.native:
+            self.gcode.register_output_handler(self._fluidd_output)
+        elif self._slot3_trial is not None:
             self.gcode.register_command(SLOT3_COMMAND, self.run_slot3_trial, desc="Consume a supervised slot 3 permit")
             self.gcode.register_command(REWIND_CHECK, self.check_rewind, desc="Read the slot 3 rewind starting conditions")
             self.gcode.register_command(CONFIRM, self.fluidd_button, desc="Answer the active slot 3 prompt")
@@ -175,6 +206,8 @@ class CfsReadOnlyController:
 
     @property
     def selection(self):
+        if self.native:
+            return self.native.selection(self._selection)
         if (self._fluidd is not None and self._slot3_trial.state == "complete"
                 and not self._fluidd.path_unchanged()):
             return Selection(Path.UNKNOWN)
@@ -205,7 +238,7 @@ class CfsReadOnlyController:
     def _connect_hardware_motion(self, profile, calibration, evidence, *, xy_speed, z_speed, purge):
         """Host-only operating handoff. It never runs during config loading or restart."""
         self._require_slot3_host_idle()
-        if self._slot3_trial.state != "unavailable":
+        if self.native or self._slot3_trial.state != "unavailable":
             raise CfsError("Normal CFS motion needs a fresh controller without a supervised permit")
         unit = self.hardware.motion_unit(profile, calibration, evidence, xy_speed=xy_speed,
                                          z_speed=z_speed, purge=purge)
@@ -217,8 +250,8 @@ class CfsReadOnlyController:
             raise
         return unit
 
-    def commit(self, selection):
-        if self.panel:
+    def commit(self, selection, *, keep_snapshot=False):
+        if self.panel and not keep_snapshot:
             self.panel.clear()
         self._selection = selection
 
@@ -240,6 +273,8 @@ class CfsReadOnlyController:
         if (self._fluidd is not None and gcmd.get_command() in ("MMU_LOAD", "MMU_UNLOAD")
                 and self._slot3_trial.state == "running"):
             return self.fluidd_button(gcmd)
+        if self.native and gcmd.get_command() == "MMU_RECOVER" and set(gcmd.get_command_parameters()) != {"LOADED"}:
+            return self.panel.command(gcmd)
         if self._filament_commands is None:
             if self.panel and gcmd.get_command() == "MMU_RECOVER":
                 return self.panel.command(gcmd)
@@ -256,6 +291,8 @@ class CfsReadOnlyController:
         if (line == "// action:prompt_end" or
                 (line.startswith("// action:prompt_begin") and not self.panel.opening)):
             self.panel.other_dialog = line != "// action:prompt_end"
+            if self.native:
+                self.native.empty_prompt = False
             if self._fluidd is not None:
                 self._fluidd.dismiss()
 
@@ -299,6 +336,8 @@ class CfsReadOnlyController:
         self.pause_resume = self.printer.lookup_object("pause_resume")
         if self.hardware is not None:
             self.hardware.connect_toolhead(self.printer)
+        if self.native:
+            self.native.watch_pause_requests()
         # Replace the pinned native boundaries before Ready. No saved handler
         # for RESUME or a user macro is reachable from this controller.
         for name, handler in zip(OVERRIDES, (
@@ -309,7 +348,10 @@ class CfsReadOnlyController:
             self.gcode.register_command(name, handler, desc=MOTION_LOCKED)
 
     def pause_unknown(self, reason):
-        self.commit(Selection(Path.UNKNOWN))
+        if self.native:
+            self.native.invalidate()
+        else:
+            self.commit(Selection(Path.UNKNOWN))
         self.psm.set_read_only_print_state("pause_locked", reason)
         if self.hardware is not None and self._motion is not None:
             self._motion.driver.session.disconnect()
@@ -340,7 +382,9 @@ class CfsReadOnlyController:
         raise gcmd.error(MOTION_LOCKED)
 
     def _cancel_slot3_trial(self):
-        if self.panel:
+        if self.native:
+            self.native.invalidate()
+        elif self.panel:
             self.panel.clear()
         if self._slot3_trial is not None:
             self._rewind_operator.cancel()
@@ -348,6 +392,8 @@ class CfsReadOnlyController:
 
     def _offer_slot3_trial(self, operation, backend, *, deadline):
         """Host-only entry for a supervisor with independent hardware evidence."""
+        if self.native:
+            raise CfsError("Standalone trial permits are disabled in native mode")
         self._require_slot3_host_idle()
         self.panel.clear()
         return self._slot3_trial.offer(operation, backend, deadline)
@@ -373,6 +419,8 @@ class CfsReadOnlyController:
         return self._offer_slot3_trial(operation, backend, deadline=deadline)
 
     def _require_slot3_host_idle(self):
+        if self.native and self.native.current:
+            raise CfsError("A native CFS command owns the adapter")
         if self._slot3_trial is None or self.pause_resume is None or self.cfs.state == "stopped":
             raise CfsError("The slot 3 trial requires the connected Klippy CFS backend")
         if (self._motion is not None or self.cfs.transport is not None or self.cfs.state == "reading"
@@ -414,6 +462,8 @@ class CfsReadOnlyController:
 
     def read(self, gcmd):
         trial = self._slot3_trial
+        if self.native and (self.native.current or self.native.anchor or self.native.failed):
+            raise gcmd.error("Use MMU_CHECK_GATES for native CFS diagnostics")
         if (self._motion is not None or self.cfs.transport is not None
                 or (trial is not None and (trial.busy or trial.transport_open))):
             raise gcmd.error("A CFS motion backend owns the bus")
@@ -440,8 +490,15 @@ class CfsReadOnlyController:
             f"connection_mask=0x{result.connection_mask:02x}; serial closed; motion locked"
         )
 
+    def locked(self):
+        if self.native:
+            return self.selection.path == Path.UNKNOWN
+        return self._motion is None or self._motion.motion_locked
+
     def report_status(self, gcmd):
-        gcmd.respond_info(f"{MOTION_LOCKED}; link={self.cfs.state}; "
+        locked = "CFS manual commands locked" if self.native else MOTION_LOCKED
+        label = locked if self.locked() else "CFS manual commands ready"
+        gcmd.respond_info(f"{label}; link={self.cfs.state}; "
                           f"print_state={self.psm.print_state}; tool_to_gate_map={self.ttg_map}")
         if self.panel and self._motion is None:
             gcmd.respond_info(self.panel.route())
@@ -454,7 +511,7 @@ class CfsReadOnlyController:
         # which supplies the confirmed path for all physical operations.
         confirmed = TOOL_GATE_UNKNOWN if selection.gate is None else selection.gate
         gate = confirmed if selection.gate is not None else panel.get("cfs_selected_gate", TOOL_GATE_UNKNOWN)
-        locked = self._motion is None or self._motion.motion_locked
+        locked = self.locked()
         normal_serial_open = self.hardware is not None and self.hardware.motion_transport is not None
         label, position = {
             Path.UNKNOWN: ("Unknown", FILAMENT_POS_UNKNOWN),
@@ -485,7 +542,9 @@ class CfsReadOnlyController:
             "cfs_sensor_levels": {name: switch.level for name, switch in self.cfs_inputs.items()},
             "cfs_read_state": self.cfs.state,
             "cfs_rewind": {k: v.copy() for k, v in self._attended.observations.items()} if self._attended else {},
-            "cfs_load": (self._fluidd or self._attended_load).status() if self._attended_load else {},
+            "cfs_load": (self.native.last if self.native and self.native.last else
+                         self._fluidd or self._attended_load).status() if self._attended_load else {},
+            **(self.native.status() if self.native else {}),
             "cfs_slot3_trial": self._slot3_trial.state if self._slot3_trial is not None else "unavailable",
             "cfs_serial_open": self.cfs.transport is not None or normal_serial_open or (
                 self._slot3_trial is not None and self._slot3_trial.transport_open),

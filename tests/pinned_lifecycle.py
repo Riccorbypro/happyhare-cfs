@@ -35,7 +35,7 @@ from klippy.extras.cfs_happy_hare.slot3_trial import QualifiedSlot3Backend
 from klippy.extras.cfs_happy_hare.unit import Action, Extrusion
 from sim import CALIBRATION, PROFILE, Rig, SimTransport
 from test_arrival_recovery import arrival_record
-from test_gate_snapshot import GatePort, REQUESTS as GATE_REQUESTS
+from test_gate_snapshot import AIR_READ, AIR_REPLY, GatePort, REQUESTS as GATE_REQUESTS
 from test_mmu_cycle import history
 from test_partial_grip import draw_record, partial_grip_record
 from test_warmup_recovery import history as warmup_history
@@ -223,8 +223,8 @@ class FluiddGateTests(unittest.TestCase):
                                        return_value={"config_file": str(root / "printer.cfg")}))
         self.start()
 
-    def start(self):
-        self.p = FixturePrinter(pinned=True, unit_options="hardware_backend: klippy\nsafe_z: 40\n")
+    def start(self, options=""):
+        self.p = FixturePrinter(pinned=True, unit_options="hardware_backend: klippy\nsafe_z: 40\n"+options)
         self.callbacks = []
         self.p.clock.register_callback = lambda cb, when=None: self.callbacks.append((cb, when))
         self.p.ready()
@@ -247,6 +247,62 @@ class FluiddGateTests(unittest.TestCase):
         port = GatePort(self.p.clock, replies)
         self.p.mmu.cfs.opener = port.open
         return port
+
+    def test_fluidd_air_sensor_is_opt_in_and_passive(self):
+        obj = "temperature_sensor cfs_air"
+        self.assertNotIn(obj, self.p.objects)
+        self.start("environment_sensor: cfs_air\n")
+        self.assertEqual(self.p.machine.get_status(0)["unit_0"]["environment_sensor"], obj)
+        sensor = self.p.objects[obj]
+        missing = dict(temperature=None, humidity=None)
+        self.assertEqual(sensor.get_status(0), missing)
+        self.assertEqual(self.p.endpoint.opened, 0)
+        port = self.port()
+        port.requests = GATE_REQUESTS + (AIR_READ,)
+        port.replies.append(AIR_REPLY)
+        self.p.run("MMU_CHECK_GATE GATE=2")
+        self.assertIn("26 °C, 28% RH", self.p.output[-1])
+        now = self.p.clock.now()
+        self.assertEqual(sensor.get_status(now), dict(temperature=26, humidity=28))
+        self.assertNotIn("box_state", self.status()["cfs_gates"])
+        self.assertEqual(self.status()["cfs_environment"]["captured_at"], now)
+        self.p.run("MMU_SELECT GATE=2")
+        self.p.run("MMU_STATUS")
+        self.assertIn("26 °C, 28% RH", self.p.output[-1])
+        self.assertEqual(sensor.get_status(now+120.), missing)
+        self.assertEqual(sensor.get_status(now-1.), missing)
+        self.assertEqual(port.writes, list(port.requests))
+        self.assertTrue(self.status()["motion_locked"])
+        self.assertFalse(self.status()["cfs_serial_open"])
+        bad = self.port()
+        bad.requests = port.requests
+        bad.replies.append(Frame(1, 0x30, 10, b"\0\2\0\0").encode())
+        with self.assertRaises(gcode.CommandError):
+            self.p.run("MMU_CHECK_GATES")
+        self.assertEqual(sensor.get_status(self.p.clock.now()), missing)
+        self.assertEqual(self.status()["cfs_environment"], {})
+        self.start("environment_sensor: cfs_air\n")
+        self.assertEqual(self.p.objects[obj].get_status(0), missing)
+        port = self.port()
+        self.p.run("MMU_RECOVER")
+        self.assertEqual(port.writes, list(GATE_REQUESTS))
+
+    def test_fluidd_air_sensor_config_conflict_and_display_bounds(self):
+        opts = "hardware_backend: klippy\nsafe_z: 40\nenvironment_sensor: cfs_air\n"
+        for options, extra in (("environment_sensor: cfs_air\n", ""), (opts.replace("cfs_air", "extruder"), ""),
+                               (opts, "[temperature_sensor cfs_air]\nsensor_type: temperature_host\n")):
+            with self.assertRaises(configfile.error):
+                FixturePrinter(pinned=True, unit_options=options, extra_config=extra)
+        self.start("environment_sensor: cfs_air\n")
+        sensor = self.p.mmu.air
+        for data in ((0, 0, 0, 0), (255, 45, 0, 0), (20, 101, 0, 2), (23, 50, 0, 4), (28, 33)):
+            sensor.observe(bytes(data), 1.)
+            self.assertEqual(sensor.get_status(1.), dict(temperature=None, humidity=None))
+        for temp, rh in ((26, 27), (0, 35), (29, 0), (22, 100)):
+            sensor.observe(bytes([temp, rh, 2, 2]), 1.)
+            self.assertEqual(sensor.get_status(1.), dict(temperature=temp, humidity=rh))
+        self.p.send_event("klippy:disconnect")
+        self.assertEqual(sensor.get_status(1.), dict(temperature=None, humidity=None))
 
     def test_fluidd_refresh_and_expiry_without_automatic_reads(self):
         for command, inlet, hub, expected in (
@@ -616,8 +672,10 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
     def setUp(self):
         self.setup_printer()
 
-    def setup_printer(self, *, profiles=None, gates="0, 2", mapping=(2, 0, 3, 2), sd_root=None):
+    def setup_printer(self, *, profiles=None, gates="0, 2", mapping=(2, 0, 3, 2), sd_root=None, air=False):
         options = self.layout + f"native_gates: {gates}\n"
+        if air:
+            options += "environment_sensor: cfs_air\n"
         if profiles is not None:
             options += f"native_profiles: {profiles}\n"
         extra = ""
@@ -632,6 +690,8 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
         self.idle, self.hot = dict(state="Ready"), dict(target=0., temperature=30.)
         self.busy, self.fault = False, None
         self.box = box = Rig().box
+        if air:
+            box.air = (24, 47)
         box.uid, box.version = UID, VERSION
         box.inlet_mask, box.connected_mask, box.buffer_state, box.wheel_position = 5, 0, 0, -130.
         self.port = MotionPort(self.respond)
@@ -1051,6 +1111,22 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
         self.assertEqual(self.status()["filament"], "Unknown")
         self.rejected("MMU_UNLOAD", "MMU_RECOVER LOADED=0", "MMU_CHANGE_TOOL GATE=2")
         self.clean()
+
+    def test_native_air_uses_existing_purge_and_sd_mode_replies(self):
+        self._prepare_sd()
+        self._run_sd()
+        frames = list(self.port.frames)
+        self._prepare_sd(air=True)
+        self.assertEqual(self.status()["cfs_environment"]["temperature"], 24)
+        self.assertEqual(self.status()["cfs_environment"]["humidity"], 47)
+        self.box.air = (25, 47)
+        self.assertEqual(self._run_sd()["phase"], "complete")
+        self.assertEqual(self.status()["cfs_environment"]["temperature"], 25)
+        self.assertEqual(self.status()["cfs_environment"]["humidity"], 47)
+        self.assertEqual(self.port.frames, frames)
+        self.pc14(False)
+        self.assertEqual(self.status()["filament"], "Unknown")
+        self.assertEqual(self.status()["cfs_environment"], {})
 
     def test_native_ui_selection_is_distinct_from_loaded_evidence(self):
         self.setup_printer(gates="2", mapping=(0, 1, 2, 3), profiles=self.profiles)
@@ -4391,7 +4467,7 @@ max_accel: 300
             root = Path(temporary)
             config, commands = root / "printer.cfg", root / "commands.gcode"
             if monitor:
-                files["mmu_parameters_cfs.cfg"] += "flowguard_print: True\n"
+                files["mmu_parameters_cfs.cfg"] += "flowguard_print: True\nenvironment_sensor: cfs_air\n"
                 header += f"\n[virtual_sdcard]\npath: {root}\n"
             files["mmu_hardware_cfs.cfg"] = hardware
             folder = root / "mmu/cfs"

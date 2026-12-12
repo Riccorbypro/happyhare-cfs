@@ -121,7 +121,7 @@ class PrintMonitor:
         inlets, draw = self.native.print_source
         self.watch = PrintStream(self.source.gate, inlets, self.head, host.printer.lookup_object("mcu"),
                                  host.cfs_inputs["toolhead_runout_pin"], initial_draw=draw)
-        self.link = PrintLink(host.hardware, self.source.gate, inlets, self.active)
+        self.link = PrintLink(host.hardware, self.source.gate, inlets, self.active, air=host.air)
         self._conditions()
         self.file = load_job(self.sd, filename, host.print_digest, host.hardware.layout,
                              self.head.get_status(self.clock.now()))

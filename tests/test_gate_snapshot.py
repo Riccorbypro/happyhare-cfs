@@ -5,7 +5,8 @@ from struct import pack
 import unittest
 from unittest.mock import Mock
 
-from klippy.extras.cfs_happy_hare.gate_snapshot import read_gates
+from klippy.extras.cfs_happy_hare.gate_snapshot import BOX_STATE, _GateAirSerial, read_gates
+from klippy.extras.cfs_happy_hare.rewind_check import _RewindCheckSerial
 from klippy.extras.cfs_happy_hare.protocol import CfsError, Frame
 from klippy.extras.cfs_happy_hare.read_first import ReadFirstCfs, ReadResult
 from test_read_first import Clock, Endpoint, TX, UID, VERSION
@@ -15,13 +16,18 @@ INLET = Frame(1, 0xff, 8, bytes([0])).encode()
 BUFFER = Frame(1, 0xff, 5).encode()
 WHEEL = Frame(1, 0xff, 14, bytes([1])).encode()
 REQUESTS = (*TX[:2], INLET, TX[2], BUFFER, WHEEL, INLET, TX[2])
+# Public K1 Max stock proxy capture. See docs/fluidd.md for provenance.
+AIR_READ = bytes.fromhex("f70103ff0a5c")
+AIR_REPLY = bytes.fromhex("f70107000a1a1c00006d")
 
 
 class GatePort(Endpoint):
+    requests = REQUESTS
+
     def write(self, data):
         index = len(self.writes)
         self.writes.append(data)
-        if self.closed or index >= len(REQUESTS) or data != REQUESTS[index]:
+        if self.closed or index >= len(self.requests) or data != self.requests[index]:
             raise AssertionError("Unexpected serial dispatch")
         if self.partial:
             return len(data)-1
@@ -38,6 +44,39 @@ class GateSnapshotTests(unittest.TestCase):
         payloads = (UID, VERSION, *masks, bytes([buffer]), pack(">f", -12.5), *masks)
         port = GatePort(clock, [Frame(1, 0, wire[4], payload).encode() for wire, payload in zip(REQUESTS, payloads)])
         return ReadFirstCfs(None, clock, "fixture", (UID, VERSION), opener=port.open), port
+
+    def test_air_read_is_last_after_pinning_and_gate_recheck(self):
+        self.assertEqual(BOX_STATE.encode(), AIR_READ)
+        self.assertEqual(_GateAirSerial.allowed_frames - _RewindCheckSerial.allowed_frames, {AIR_READ})
+        self.assertNotIn(AIR_READ, _RewindCheckSerial.allowed_frames)
+        cfs, port = self.fixture()
+        port.requests = REQUESTS + (AIR_READ,)
+        port.replies.append(AIR_REPLY)
+        self.assertEqual(read_gates(cfs, internal_air=True)["box_state"], bytes([26, 28, 0, 0]))
+        self.assertEqual(port.writes, list(port.requests))
+        self.assertEqual((port.closed, cfs.transport), (1, None))
+        for index in (0, 1, 7):
+            cfs, port = self.fixture()
+            port.replies[index] = Frame(1, 0, port.requests[index][4], b"\0").encode()
+            with self.assertRaises(CfsError):
+                read_gates(cfs, internal_air=True)
+            self.assertNotIn(AIR_READ, port.writes)
+
+    def test_air_read_rejects_events_faults_corruption_and_wrong_mode(self):
+        normal = bytes([26, 28, 0, 0])
+        for reply in (None, AIR_REPLY + AIR_REPLY, AIR_REPLY[:-1]+b"\0",
+                      Frame(1, 0x30, 10, b"\0\2\0\0").encode(), Frame(1, 12, 10, normal).encode(),
+                      Frame(2, 0, 10, normal).encode(), Frame(1, 0, 5, normal).encode(),
+                      Frame(1, 0, 10, normal[:2]).encode(), Frame(1, 0, 10, normal + b"\0").encode(),
+                      Frame(1, 0, 10, bytes([26, 28, 0, 2])).encode()):
+            with self.subTest(reply=reply):
+                cfs, port = self.fixture()
+                port.requests = REQUESTS + (AIR_READ,)
+                port.replies.append(reply)
+                with self.assertRaises(CfsError):
+                    read_gates(cfs, internal_air=True)
+                self.assertEqual(port.writes, list(port.requests))
+                self.assertEqual((cfs.state, port.closed, cfs.transport), ("failed", 1, None))
 
     def test_raw_masks_with_all_routes_including_missing_inlet(self):
         for inlet, hub, buffer in ((0, 0, 0), (1, 1, 1), (3, 2, 2), (11, 4, 0), (15, 8, 1)):

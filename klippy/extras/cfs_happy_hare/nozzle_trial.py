@@ -181,10 +181,16 @@ class NozzleSerial(SerialIO):
 
 
 class NozzleDriver(Driver):
+    def __init__(self, session, profile, *, air=None):
+        super().__init__(session, profile)
+        self.air = air
+
     def mode(self, expected):
         reply = self._request(Command.BOX_STATE)
         if len(reply) != 4 or reply[3] != expected:
             raise CfsError("Unexpected CFS box mode")
+        if self.air:
+            self.air.observe(reply, self.session.clock.now())
 
     def print_slot3(self):
         self.print_gate(2)

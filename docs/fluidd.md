@@ -229,6 +229,50 @@ continuous toolhead presence, then advances after grip. A fault clears
 in-progress positions. `mmu.last_toolchange` reports the last successful
 transition since startup. Check `motion_locked` separately from `action`.
 
+## Internal air temperature and humidity
+
+To show the air **inside the CFS**, add the following option to the existing
+`[mmu_unit cfs]` section of `mmu/cfs/mmu_parameters_cfs.cfg` after pinning
+the box and enabling the Klippy backend.
+
+```ini
+environment_sensor: cfs_air
+```
+
+Restart Klippy when idle. Use **MMU → Check Gate** or **Check All Gates**.
+Look below the spools in Fluidd with unit details and climate visible.
+The console and `MMU_STATUS` report whole °C, relative humidity in percent
+and sample age. On KlipperScreen use the MMU status report for both
+values. Some touchscreen temperature lists can show a missing reading as
+zero. Check the report before interpreting a zero in that list.
+
+The driver publishes `temperature_sensor cfs_air` to Moonraker. Leave
+that name free and omit a separate sensor section. Both readings come
+from one box. They say nothing about moisture content in a specific
+spool. The driver provides no dryer, target, history service or heater
+control. `mmu.cfs_environment` exposes the sample and its monotonic
+capture and expiry times. A sample expires after 120 seconds. Missing
+data gives null values on the sensor object and an empty MMU reading.
+Run another gate check when idle to refresh.
+
+An explicit gate check adds one address-1 BOX_STATE read after the
+identity and gate checks. A normal idle reply must have a valid CRC,
+status zero and four data bytes. Events including status `0x30`, faults
+and unexpected modes fail the check. Existing mode replies also update
+the display during grip, purge and monitored SD printing without sending
+extra requests. Discovery, recovery and rewind preflight are unchanged.
+There is no background polling. Remove the option and restart to disable.
+
+The [stock K1 Max capture](https://github.com/ityshchenko/klipper-cfs/blob/e0610d5271415958468b35c038bd37e9ab160245/dumps/capture-2026-12-08-cube-orca-t-sequence/cap_cube_orca.txt#L1557-L1558)
+supplies the test exchange `f70103ff0a5c` → `f70107000a1a1c00006d`.
+The first two payload bytes gave 26 °C and 28% RH in the
+[display comparison](https://github.com/ityshchenko/klipper-cfs/blob/e0610d5271415958468b35c038bd37e9ab160245/docs/reverse-engineering.md#L106).
+The capture reports version prefix 110. The fixture tests the payload
+format separately from the pinned 113 identity handshake. As a display
+precaution, the driver suppresses a pair of zeroes or either byte above
+100. Signed temperatures and firmware sentinel values are unconfirmed.
+Climate values never authorize or control motion.
+
 ## Profiles and limits
 
 Saved profiles live in `cfs-gate-profiles.json` beside the main printer

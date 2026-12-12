@@ -34,7 +34,8 @@ class _PrintSerial(NozzleSerial):
 class PrintLink:
     """Caller owns bus exclusion, timing between samples and the final IDLE check."""
 
-    def __init__(self, hw, gate, inlets, active):
+    def __init__(self, hw, gate, inlets, active, *, air=None):
+        self._air = air
         self._mask = slot_mask(gate)
         if type(inlets) is not int or not 0 <= inlets <= 15 or not inlets & self._mask:
             raise CfsError("Invalid inlet mask for the CFS print gate")
@@ -73,7 +74,7 @@ class PrintLink:
             raise CfsError("CFS print link requires a pinned identity")
         self._check()
         self._session = Session(self._clock, ADDRESS, *pins, strict=True)
-        self._driver = NozzleDriver(self._session, PROFILE)
+        self._driver = NozzleDriver(self._session, PROFILE, air=self._air)
         self._busy = True
         try:
             self._serial = _PrintSerial(self._hw.path, self._clock, self._check, self._hw.opener, gate=self._gate)

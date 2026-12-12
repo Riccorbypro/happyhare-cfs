@@ -209,6 +209,7 @@ class SimBox:
         self.wheel_position = 0.0
         self.feed_active = False
         self.print_enabled = False
+        self.air = (0, 0)
         self.polls = 0
         self.motor_ownership_checks = 0
 
@@ -234,7 +235,7 @@ class SimBox:
         elif fn == Command.BOX_MODE:
             self.print_enabled = data[1] == 0 and faults.print_mode
         elif fn == Command.BOX_STATE:
-            response = bytes((0, 0, 0, 2 if self.print_enabled else 0))
+            response = bytes((*self.air, 0, 2 if self.print_enabled else 0))
         elif fn == Command.FILAMENT_SENSORS:
             assert data in (b"\x00", b"\x01")
             response = bytes((self.inlet_mask if data == b"\x00" else self.connected_mask,))

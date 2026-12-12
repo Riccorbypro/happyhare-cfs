@@ -13,6 +13,7 @@ from ..mmu.mmu_constants import (FILAMENT_POS_HOMED_TS, FILAMENT_POS_IN_EXTRUDER
 from ..mmu.mmu_gate_maps import MmuGateMaps
 from ..mmu.mmu_print_state_machine import MmuPrintStateMachine
 from .gate_ui import COMMANDS as GATE_COMMANDS, GatePanel
+from .environment import AIR_OBJECT, CfsAir
 from .fluidd_cycle import CONFIRM, FluiddOperation
 from .flowguard import FlowGuard
 from .happy_hare import ExternalFilamentCommands, ExternalToolChange, FILAMENT_COMMANDS
@@ -76,6 +77,13 @@ class CfsReadOnlyUnit:
         self.toolhead = ToolheadConfig.read(config)
         if self.hardware_backend == "klippy" and (not pinned or self.toolhead.safe_z is None):
             raise config.error("The locked Klippy CFS backend requires pinned identity and safe_z")
+        self.environment_sensor = ""
+        if config.getchoice("environment_sensor", ["", "cfs_air"], ""):
+            if self.hardware_backend != "klippy":
+                raise config.error("CFS internal air readings require the pinned Klippy backend")
+            if config.has_section(AIR_OBJECT) or config.get_printer().lookup_object(AIR_OBJECT, None) is not None:
+                raise config.error(f"Remove the conflicting [{AIR_OBJECT}] before enabling CFS air readings")
+            self.environment_sensor = AIR_OBJECT
         gates = config.get("native_gates", None)
         self.native_gates = ()
         if gates is not None:
@@ -142,6 +150,7 @@ class CfsReadOnlyUnit:
         return {"name": self.name, "display_name": self.vendor, "vendor": self.vendor, "num_gates": self.num_gates,
                 "has_bypass": False, "selector_type": "VirtualSelector", "can_crossload": False,
                 "first_gate": 0, "show_bypass": False, "read_only": not self.native_gates, "hardware_backend": self.hardware_backend,
+                "environment_sensor": self.environment_sensor, "filament_heater": "",
                 "safe_z": self.toolhead.safe_z, "safe_y": self.toolhead.safe_y,
                 "service_min": self.toolhead.service_min, "service_max": self.toolhead.service_max,
                 "cut_position": self.toolhead.cut_position,
@@ -217,6 +226,9 @@ class CfsReadOnlyController:
             self._filament_commands = ExternalFilamentCommands(self.native)
         if self.print_enabled:
             PrintMonitor.register(self)
+        self.air = CfsAir(self) if unit.environment_sensor else None
+        if self.air:
+            self.printer.add_object(unit.environment_sensor, self.air)
         self.external_cfs_toolchange = ExternalToolChange(self.native or self.cfs)
         COMMAND_REGISTRY["MmuChangeToolCommand"](self)
         for tool in range(self.num_gates):
@@ -667,6 +679,7 @@ class CfsReadOnlyController:
             "sync_drive": False, "is_locked": locked, "motion_locked": locked,
             "is_paused": self.psm.is_mmu_paused(),
             "cfs_hardware_backend": "klippy" if self.hardware is not None else "read_only",
+            "cfs_environment": self.air.current(eventtime) if self.air else {},
             "cfs_sensor_levels": {name: switch.level for name, switch in self.cfs_inputs.items()},
             "cfs_read_state": self.cfs.state,
             "cfs_read_only": self.native is None,

@@ -1,10 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Single pinned, read-only gate snapshot under the controller's exclusive lock."""
 
-from .driver import Driver
-from .protocol import CfsError, LinkError
-from .read_first import CONNECTIONS, INITIAL_QUIET, ONLINE, VERSION, valid_uid, valid_version
+from .driver import Command, Driver
+from .protocol import CfsError, Frame, LinkError, REQUEST
+from .read_first import ADDRESS, CONNECTIONS, INITIAL_QUIET, ONLINE, VERSION, valid_uid, valid_version
 from .rewind_check import BUFFER, INLET, WHEEL, _RewindCheckSerial
+
+
+BOX_STATE = Frame(ADDRESS, REQUEST, Command.BOX_STATE)
+
+
+class _GateAirSerial(_RewindCheckSerial):
+    # Keep discovery, rewind, and the native movement preflight unchanged.
+    allowed_frames = _RewindCheckSerial.allowed_frames | {BOX_STATE.encode()}
 
 
 def _read_snapshot(cfs):
@@ -32,7 +40,7 @@ def _read_snapshot(cfs):
     return dict(inlet_mask=inlet_mask, hub_mask=hub_mask, buffer=buffer, wheel=wheel)
 
 
-def read_gates(cfs):
+def read_gates(cfs, *, internal_air=False):
     """Open once and always release the adapter. Preserve the separate CFS_READ result."""
     pins = cfs.expected_identity
     if (not pins or len(pins) != 2 or not valid_uid(pins[0]) or not valid_version(pins[1])
@@ -43,8 +51,13 @@ def read_gates(cfs):
     cfs.state = "reading"
     try:
         try:
-            cfs.transport = _RewindCheckSerial(cfs.path, cfs.clock, cfs.opener)
+            serial_type = _GateAirSerial if internal_air else _RewindCheckSerial
+            cfs.transport = serial_type(cfs.path, cfs.clock, cfs.opener)
             snapshot = _read_snapshot(cfs)
+            if internal_air:
+                # _query validates address, CRC, function and success status.
+                # In particular, 0x30 reports events, not temperature/humidity.
+                snapshot["box_state"] = cfs._query(BOX_STATE, lambda data: len(data) == 4 and data[3] == 0)
         finally:
             cfs.close()
         if cfs.state == "stopped":

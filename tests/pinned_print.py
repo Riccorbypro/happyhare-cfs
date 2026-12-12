@@ -54,12 +54,12 @@ class PrintCases:
     def _sd_history(self, t):
         return self.pending if t >= self.end_move - 1e-6 else self.pending - 1.
 
-    def _prepare_sd(self, fault="", *, length=50):
+    def _prepare_sd(self, fault="", *, length=50, air=False):
         folder = TemporaryDirectory(prefix="cfs-sd-")
         self.addCleanup(folder.cleanup)
         self.jobfile = Path(folder.name) / "sample.gcode"
         self.jobfile.write_bytes(("G90\r\nM83\r\n" + "G1 X180 Y200 E1 F120\r\nM400\r\n"*length).encode())
-        self.setup_printer(sd_root=folder.name)
+        self.setup_printer(sd_root=folder.name, air=air)
         self.loaded()
         self.queued = []
         self.pending = self.base_e = self.pos[3]

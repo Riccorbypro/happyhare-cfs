@@ -425,7 +425,7 @@ def _grip_and_purge(owner, adapter, deadline, *, check_boundary, neutral_grip=Fa
     adapter._require_parked(deadline)
     link = NozzleSerial(hw.path, clock, owner._active, hw.opener, gate=owner.gate)
     with _connected(owner, link) as session:
-        driver = NozzleDriver(session, PROFILE)
+        driver = NozzleDriver(session, PROFILE, air=owner.host.air)
         held = "prior_draw_mm" in owner.cycle or "original_anchor" in owner.cycle
         reference = owner.starting_wheel if held else owner.result["wheel"]
         if check_boundary is not None:

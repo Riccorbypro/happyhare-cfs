@@ -372,8 +372,11 @@ class GatePanel:
 
     def _check(self, gcmd, checked_gate=None):
         self.snapshot = None
+        air = self.host.air if gcmd.get_command() in ("MMU_CHECK_GATE", "MMU_CHECK_GATES") else None
+        if air:
+            air.clear()
         try:
-            reading = read_gates(self.host.hardware)
+            reading = read_gates(self.host.hardware, internal_air=bool(air))
             self._require_idle(check=True)
             if self.host.native:
                 self.host.native.check_snapshot(reading)
@@ -383,6 +386,8 @@ class GatePanel:
             self.counts["read_errors"] += 1
             self.clear()
             raise
+        if air:
+            air.observe(reading.pop("box_state"), self.host.reactor.monotonic())
         self.counts["checks"] += 1
         if checked_gate is not None:
             reading["checked_gate"] = checked_gate
@@ -404,15 +409,16 @@ class GatePanel:
                     buffer_name=("neutral", "compression", "tension")[reading["buffer"]])
 
     def describe(self, eventtime):
+        air = " " + self.host.air.describe(eventtime) if self.host.air else ""
         reading = self.status(eventtime)["cfs_gates"]
         if not reading:
-            return "No fresh CFS readings. Use MMU_CHECK_GATES to refresh."
+            return "No fresh CFS readings. Use MMU_CHECK_GATES to refresh." + air
         slots = ", ".join(str(i+1) for i, present in enumerate(reading["inlet_present"]) if present) or "none"
         route = str(reading["hub_gate"] + 1) if reading["hub_gate"] >= 0 else "empty"
         age = int(eventtime - reading["captured_at"])
         label = "Motion locked" if self.host.locked() else "Manual commands ready"
         return (f"CFS occupied inlets: {slots}. Hub: {route}. Buffer: {reading['buffer_name']}. "
-                f"Wheel: {reading['wheel']:.6f} mm. Sample age: {age} s. {label}.")
+                f"Wheel: {reading['wheel']:.6f} mm. Sample age: {age} s. {label}.{air}")
 
     def status(self, eventtime):
         # Never open the adapter on a status subscription, restart or timer.

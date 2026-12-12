@@ -4,7 +4,7 @@
 from math import isfinite
 
 from .driver import WireProfile
-from .load_operator import MAX_FEED_MM, PROFILE
+from .load_operator import DRAW_LIMIT_MM, DRAW_SPAN_MM, MAX_FEED_MM, PROFILE
 from .nozzle_trial import NozzleDriver, NozzleSerial, PRIME_TOTAL, REFILL_LIMIT
 from .protocol import CfsError
 from .read_first import REPLY_TIMEOUT
@@ -20,9 +20,13 @@ LOADED = Selection(Path.LOADED, 2, 2)
 EMPTY = Selection(Path.EMPTY, 2, 2)
 
 
-def _full_prime(grip, nozzle, *, neutral_start=False):
+def _full_prime(grip, nozzle, *, neutral_start=False, draw=False):
     steps = grip["extruded_mm"]
     forward = nozzle["forward_mm"]
+    if draw and not (neutral_start and type(steps) is int and steps > 7
+                     and 0 <= grip["draw_span_mm"] <= DRAW_SPAN_MM):
+        return False
+    limit = DRAW_LIMIT_MM if draw else (26 if neutral_start else 5)
     if neutral_start:
         # The first refill replaces the buffer draw made during grip, before
         # the PRINT phase's E counter begins. Count it once for the six-burst
@@ -35,7 +39,7 @@ def _full_prime(grip, nozzle, *, neutral_start=False):
         forward -= nozzle["refills"][0]["forward_mm"]
     elif grip["neutral"] is not True or "neutral_to_tension" in grip or nozzle.get("start_buffer", 0) != 0:
         return False
-    return (type(steps) is int and 1 <= steps <= (26 if neutral_start else 5)
+    return (type(steps) is int and 1 <= steps <= limit
             and 0 <= grip["wheel_span"] <= STOPPED_SPAN_MM
             and nozzle["previous_mm"] == 0 and type(nozzle["commanded_mm"]) is int
             and grip["extruded_mm"] + nozzle["commanded_mm"] == PRIME_TOTAL
@@ -67,11 +71,19 @@ def prior_wheel(record, layout):
             and arrival["wheel_settled_seconds"] >= QUIET_SECONDS
             and 0 <= arrival["settled_span_mm"] <= STOPPED_SPAN_MM
             and abs(cycle["grip_anchor"] - arrival["wheel"]) <= .05
-            and _full_prime(load["grip"], nozzle, neutral_start=recovered and cycle.get("neutral_at_cutoff") is True)):
+            and _full_prime(load["grip"], nozzle, neutral_start=recovered and cycle.get("neutral_at_cutoff") is True,
+                            draw=cycle.get("prior_draw_mm") == 7)):
         raise CfsError("Expected a completed, settled slot 3 reload and purge")
     # The first supervised AFTER_PULL recorded the grip anchor and net travel.
     # Subsequent cycles also save the measured absolute endpoint.
-    estimate = cycle["grip_anchor"] - nozzle["forward_mm"]
+    anchor = cycle["grip_anchor"]
+    if cycle.get("prior_draw_mm") == 7:
+        end = load["grip"]["end_wheel"]
+        if not (cycle.get("partial_grip_mm") == 3 and cycle.get("draw_commands") == [LOAD]
+                and abs(end - anchor) <= load["grip"]["draw_span_mm"]):
+            raise CfsError("Inconsistent neutral draw endpoint")
+        anchor = end
+    estimate = anchor - nozzle["forward_mm"]
     wheel = cycle["final_wheel"] if paired else estimate
     if not isfinite(wheel) or abs(wheel - estimate) > .05:
         raise CfsError("Inconsistent slot 3 wheel history")
@@ -92,7 +104,10 @@ class SupervisedCycle:
         self.after_arrival = after_arrival
         self.neutral_start = after_arrival and self.report.get("neutral_at_cutoff") is True
         self.held_buffer = 0 if self.neutral_start else 1
-        if after_arrival and "partial_grip_mm" in self.report:
+        if after_arrival and "prior_draw_mm" in self.report:
+            self.report.update(draw_commands=self.report["commands"], draw_windows=self.report["windows"],
+                               draw_anchor=self.report["grip_anchor"], stage="occupied")
+        elif after_arrival and "partial_grip_mm" in self.report:
             # Keep the original unload/load provenance and the intervening
             # partial load separate. This permit can only finish the latter.
             self.report.update(partial_commands=self.report["commands"], partial_windows=self.report["windows"],
@@ -210,6 +225,7 @@ class SupervisedCycle:
                 raise CfsError("Expected immediate slot 3 load from the verified empty path")
             self.report["commands"].append(LOAD)
             _reload(owner, self.adapter, self.deadline, check_boundary=self._boundary)
-        if not _full_prime(owner.grip, owner.nozzle, neutral_start=self.neutral_start):
+        if not _full_prime(owner.grip, owner.nozzle, neutral_start=self.neutral_start,
+                           draw=self.report.get("prior_draw_mm") == 7):
             raise CfsError("The slot 3 purge was incomplete or not neutral")
         self.report["stage"] = "exited"

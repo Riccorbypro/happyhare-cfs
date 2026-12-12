@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Synthetic failure and pinned checks at Johnny's observed three-step thermal stop."""
+"""Synthetic failure and pinned checks at Johnny's three- and seven-step stops."""
 
+from copy import deepcopy
 import json
 import time
 from types import SimpleNamespace
 import unittest
 
-from klippy.extras.cfs_happy_hare.arrival_recovery import recover_arrival, recover_partial_grip
+from klippy.extras.cfs_happy_hare.arrival_recovery import recover_arrival, recover_draw, recover_partial_grip
 from klippy.extras.cfs_happy_hare.protocol import CfsError
 from test_arrival_recovery import arrival_record
 
@@ -43,6 +44,30 @@ def partial_grip_record():
     return dict(recorded=recorded, mmu=mmu, checks=checks)
 
 
+def draw_record():
+    """Four new E steps after restart. No CFS drive. All four checks agree."""
+    record = partial_grip_record()
+    mmu = record["mmu"]
+    mmu["reason_for_pause"] = "CFS wheel changed during gear capture"
+    load = mmu["cfs_load"]
+    cycle = load["cycle"]
+    anchor = -267.3123474121094
+    cycle.update(partial_grip_mm=3, partial_commands=cycle["commands"], partial_windows=cycle["windows"],
+                 partial_anchor=cycle["grip_anchor"], commands=["MMU_LOAD TOOL=2 RESTORE=0"],
+                 grip_anchor=anchor, windows={key: dict(seconds=1.05, span_mm=0., wheel=anchor)
+                                              for key in ("held", "ARRIVAL")})
+    load["grip"].update(extruded_mm=7, temperature=260.34358842)
+    hold, exit_check = record["checks"]
+    record["checks"] = [hold, deepcopy(hold), deepcopy(hold), exit_check]
+    for i, check in enumerate(record["checks"]):
+        check["recorded"] = record["recorded"] + 10*(i+1)
+        printer = check["printer"]
+        printer["toolhead"]["position"][3] = 4.
+        printer["mmu"]["reason_for_pause"] = mmu["reason_for_pause"]
+        check["reading"]["wheel"] = -267.31549072265625
+    return record
+
+
 class PartialGripTests(unittest.TestCase):
     def setUp(self):
         self.layout = SimpleNamespace(k1_purge_bucket=True, safe_z=40., safe_y=285.,
@@ -72,9 +97,24 @@ class PartialGripTests(unittest.TestCase):
         self.assertEqual(cycle["previous_windows"], original["windows"])
         self.assertEqual(recovered, json.loads(json.dumps(arrival)))
 
-    def reject(self, path, value):
+    def test_draw_keeps_each_attempt_and_the_latest_pinned_reading(self):
+        record = draw_record()
+        cycle, arrival, wheel = recover_draw(json.dumps(record), self.layout)
+        self.assertEqual(cycle, record["mmu"]["cfs_load"]["cycle"])
+        self.assertEqual(arrival, record["mmu"]["cfs_load"]["arrival"])
+        self.assertEqual(wheel, -267.31549072265625)
+        self.assertAlmostEqual(cycle["grip_anchor"] - wheel, .003143310546875)
+        self.assertAlmostEqual(cycle["partial_anchor"] - wheel, .004730224609375)
+        self.assertEqual(cycle["previous_commands"], ["MMU_UNLOAD RESTORE=0", "MMU_LOAD TOOL=2 RESTORE=0"])
+        self.assertEqual(cycle["partial_commands"], cycle["commands"])
+        with self.assertRaises(CfsError):
+            self.recover(record)
+        with self.assertRaises(CfsError):
+            recover_draw(json.dumps(partial_grip_record()), self.layout)
+
+    def reject(self, path, value, *, draw=False):
         with self.subTest(path=path, value=value):
-            record = partial_grip_record()
+            record = draw_record() if draw else partial_grip_record()
             node = record
             if path.split(".")[0] in ("cycle", "arrival", "grip"):
                 node = record["mmu"]["cfs_load"]
@@ -83,7 +123,88 @@ class PartialGripTests(unittest.TestCase):
                 node = node[int(key)] if isinstance(node, list) else node[key]
             node[field] = value
             with self.assertRaises(CfsError):
-                self.recover(record)
+                if draw:
+                    recover_draw(json.dumps(record), self.layout)
+                else:
+                    self.recover(record)
+
+    def test_only_the_first_four_step_draw_after_three_steps(self):
+        for path, value in [
+                ("mmu.reason_for_pause", "The PETG temperature left its capture band"),
+                ("mmu.cfs_slot3_trial", "running"), ("mmu.motion_locked", False),
+                ("mmu.cfs_load.trace", [{"event": "stage6_write"}]), ("mmu.cfs_load.motion_attempted", True),
+                ("mmu.cfs_load.nozzle", {"commanded_mm": 0}), ("cycle.partial_grip_mm", 4),
+                ("cycle.partial_grip_mm", 3.), ("cycle.partial_commands", []), ("cycle.previous_commands", []),
+                ("cycle.commands", ["MMU_LOAD TOOL=2 RESTORE=0"]*2), ("cycle.draw_mm", 7),
+                ("cycle.stage", "purge"), ("cycle.after_arrival", False), ("cycle.neutral_at_cutoff", False),
+                ("cycle.previous_windows.START.span_mm", .01), ("cycle.cleared", False),
+                ("arrival.stage6_completed", False), ("arrival.forward_mm", 1042.11),
+                ("grip.extruded_mm", 4), ("grip.extruded_mm", 7.), ("grip.extruded_mm", 8),
+                ("grip.temperature", 262.001), ("grip.neutral", True), ("grip.neutral_to_tension", True)]:
+            self.reject(path, value, draw=True)
+
+    def test_draw_does_not_widen_any_preceding_stationary_window(self):
+        for path, value in [
+                ("cycle.partial_anchor", -267.314), ("cycle.partial_windows.held.wheel", -267.309),
+                ("cycle.partial_windows.ARRIVAL.seconds", .99), ("cycle.partial_windows.held.span_mm", .001),
+                ("cycle.grip_anchor", -267.314), ("cycle.windows.ARRIVAL.wheel", -267.313),
+                ("cycle.windows.held.seconds", .99), ("cycle.windows.ARRIVAL.span_mm", .001),
+                ("cycle.windows.held.wheel", float("nan")), ("cycle.windows.extra", {})]:
+            self.reject(path, value, draw=True)
+
+    def test_signed_draw_is_strictly_over_stationary_and_at_most_four_thousandths(self):
+        for delta, allowed in [(-.0032, False), (0., False), (.003, False), (.003001, True),
+                               (.004, True), (.004001, False)]:
+            with self.subTest(delta=delta):
+                record = draw_record()
+                endpoint = record["mmu"]["cfs_load"]["cycle"]["grip_anchor"] - delta
+                for check in record["checks"]:
+                    check["reading"]["wheel"] = endpoint
+                if allowed:
+                    self.assertEqual(recover_draw(json.dumps(record), self.layout)[2], endpoint)
+                else:
+                    with self.assertRaises(CfsError):
+                        recover_draw(json.dumps(record), self.layout)
+
+    def test_cumulative_limit_from_initial_grip_anchor(self):
+        record = draw_record()
+        cycle = record["mmu"]["cfs_load"]["cycle"]
+        endpoint = cycle["grip_anchor"] - .004
+        for check in record["checks"]:
+            check["reading"]["wheel"] = endpoint
+        cycle["partial_anchor"] = endpoint + .006
+        self.assertEqual(recover_draw(json.dumps(record), self.layout)[2], endpoint)
+        cycle["partial_anchor"] += .000001
+        with self.assertRaisesRegex(CfsError, "draw distance"):
+            recover_draw(json.dumps(record), self.layout)
+
+    def test_three_pinned_holds_and_exit_all_agree(self):
+        for path, value in [
+                ("recorded", time.time()-1801.), ("checks.0.recorded", time.time()-90.),
+                ("checks.3.recorded", time.time()+30.), ("checks.0.printer.mmu.cfs_serial_open", True),
+                ("checks.1.printer.mmu.reason_for_pause", "Unknown fault"),
+                ("checks.2.printer.cfs_pc14_watch.edge_count", 1), ("checks.3.printer.cfs_pc14_watch.level", False),
+                ("checks.1.printer.cfs_pc14_watch.edges", [[20., False], [21., True]]),
+                ("checks.0.printer.toolhead.position", [188., 303.5, 40., 7.]),
+                ("checks.1.printer.toolhead.position", [188., 285., 40., 4.]),
+                ("checks.2.printer.extruder.target", 260.), ("checks.3.printer.heater_bed.target", 1.),
+                ("checks.3.printer.toolhead.position", [188., 303.5, 40., 4.]),
+                ("checks.0.reading.inlet_mask", 4), ("checks.1.reading.hub_mask", 12),
+                ("checks.2.reading.buffer", 2), ("checks.3.reading.permit", "offered"),
+                ("checks.1.reading.pc14_present", False), ("checks.2.reading.wheel_span", .00001),
+                ("checks.3.reading.wheel", float("nan"))]:
+            self.reject(path, value, draw=True)
+        for i in range(4):
+            self.reject(f"checks.{i}.reading.wheel", -267.31549, draw=True)
+        for count in (3, 5):
+            record = draw_record()
+            if count == 3:
+                record["checks"].pop(1)
+            else:
+                record["checks"].insert(1, deepcopy(record["checks"][0]))
+                record["checks"][1]["recorded"] += 1.
+            with self.assertRaises(CfsError):
+                recover_draw(json.dumps(record), self.layout)
 
     def test_only_thermal_stop_before_tension_or_print(self):
         for path, value in [

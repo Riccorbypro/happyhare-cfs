@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Exercise only the attended neutral-to-tension grip, with simulated E and heat."""
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 import unittest
 
-from klippy.extras.cfs_happy_hare.load_operator import AttendedLoad
+from klippy.extras.cfs_happy_hare.load_operator import AttendedLoad, DRAW_LIMIT_MM, DRAW_SPAN_MM
 from klippy.extras.cfs_happy_hare.protocol import CfsError
 from klippy.extras.cfs_happy_hare.unit import Action, Extrusion
 from sim import SimClock
@@ -79,6 +81,55 @@ class Grip:
 
 
 class NeutralGripTests(unittest.TestCase):
+    def test_measured_neutral_windows_and_demand_intervals(self):
+        # Prior PRINT observations bound the experiment. They are not a
+        # measurement of the idle shaft or of the interrupted grip itself.
+        path = Path(__file__).parent / "fixtures/k1_max_prime_observations.json"
+        samples = json.loads(path.read_text())["samples"]
+        spans = []
+        for start, end in ((2, 26), (29, 54), (57, 81)):
+            points = [w for _, e, state, w in samples if start <= e <= end and state == 0]
+            spans.append(round(max(points)-min(points), 6))
+        self.assertEqual(spans, [.015770, .014198, .014984])
+        self.assertLessEqual(max(spans), DRAW_SPAN_MM)
+        bursts = [b[1] for a, b in zip(samples, samples[1:]) if b[1] and b[3]-a[3] > 1. and a[1] != b[1]]
+        self.assertEqual(bursts, [27, 55, 82])
+        self.assertEqual(max(b-a for a, b in zip([0]+bursts, bursts)), DRAW_LIMIT_MM)
+
+    def test_draw_keeps_the_step_dwell_and_cumulative_limits_independent(self):
+        for slope, fault in ((.00079, None), (.0031, "step"), (.00097, "span"), (-.0008, "reverse")):
+            rig = Grip(at=18)
+            rig.load.cycle.update(prior_draw_mm=7, partial_grip_mm=3)
+            rig.wheel_position = lambda: -267.31 - slope * rig.steps
+            with self.subTest(fault=fault):
+                if fault:
+                    with self.assertRaises(CfsError):
+                        rig.run()
+                    self.assertEqual(rig.steps, {"step": 1, "span": 17, "reverse": 4}[fault])
+                else:
+                    grip = rig.run()
+                    self.assertAlmostEqual(grip["draw_span_mm"], .00079*18)
+                    self.assertAlmostEqual(grip["wheel_span"], .00079)
+                    self.assertEqual(grip["extruded_mm"], 25)
+                    self.assertGreaterEqual(rig.clock.now(), 15. + 2.*18)
+                self.assertEqual(rig.target, 0.)
+
+    def test_drift_during_one_stationary_window_stops_before_next_step(self):
+        rig = Grip(at=10)
+        rig.load.cycle.update(prior_draw_mm=7, partial_grip_mm=3)
+        rig.wheel_position = lambda: -267.31 - (.004*(rig.clock.now()-rig.last_step) if rig.steps else 0.)
+        with self.assertRaisesRegex(CfsError, "wheel changed"):
+            rig.run()
+        self.assertEqual((rig.target, rig.steps), (0., 1))
+        samples = rig.load.status()["grip_samples"]
+        self.assertEqual((samples[0]["e"], samples[-1]["e"]), (7, 8))
+        self.assertGreater(samples[-1]["high"] - samples[-1]["low"], .003)
+        self.assertEqual(samples[-2]["buffer"], 0)
+        self.assertNotIn("buffer", samples[-1])
+        self.assertNotIn("temperature", samples[-1])
+        samples[-1]["wheel"] = None
+        self.assertIsNotNone(rig.load.status()["grip_samples"][-1]["wheel"])
+
     def test_tension_at_step_or_during_dwell_stops_any_next_step(self):
         for at, delay in ((1, 0.), (4, .1), (26, 2.85)):
             with self.subTest(at=at):

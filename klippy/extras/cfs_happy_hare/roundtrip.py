@@ -414,10 +414,11 @@ def _grip_and_purge(owner, adapter, deadline, *, check_boundary, neutral_grip=Fa
     link = NozzleSerial(hw.path, clock, owner._active, hw.opener)
     with _connected(owner, link) as session:
         driver = NozzleDriver(session, PROFILE)
+        reference = owner.starting_wheel if "prior_draw_mm" in owner.cycle else owner.result["wheel"]
         if check_boundary is not None:
-            check_boundary(Observation.ARRIVAL, driver, owner.result["wheel"])
-        owner.cycle["grip_anchor"] = _unchanged(owner, driver, owner.result["wheel"], 4, (0,) if neutral_grip else (1,))
-        if neutral_grip and abs(owner.cycle["grip_anchor"] - owner.result["wheel"]) > STOPPED_SPAN_MM:
+            check_boundary(Observation.ARRIVAL, driver, reference)
+        owner.cycle["grip_anchor"] = _unchanged(owner, driver, reference, 4, (0,) if neutral_grip else (1,))
+        if neutral_grip and abs(owner.cycle["grip_anchor"] - reference) > STOPPED_SPAN_MM:
             raise CfsError("Slot 3 wheel moved before neutral grip")
         owner.cycle["stage"] = "grip"
         owner._capture(driver, adapter, deadline, neutral_grip=neutral_grip)
@@ -425,8 +426,9 @@ def _grip_and_purge(owner, adapter, deadline, *, check_boundary, neutral_grip=Fa
         owner.previous_e = 0
         owner.start_buffer = 2 if neutral_grip else 0
         owner.anchor = _steady_wheel(driver, clock, STOPPED_SPAN_MM)
+        endpoint = owner.grip.get("end_wheel", owner.cycle["grip_anchor"])
         if neutral_grip and (owner.grip.get("neutral_to_tension") is not True
-                             or abs(owner.anchor - owner.cycle["grip_anchor"]) > STOPPED_SPAN_MM):
+                             or abs(owner.anchor - endpoint) > STOPPED_SPAN_MM):
             raise CfsError("Missing stationary tension evidence before PRINT")
         owner.cycle["stage"] = "purge"
         owner._capture(driver, adapter, deadline, nozzle=link)

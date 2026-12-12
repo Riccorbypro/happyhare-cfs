@@ -66,13 +66,12 @@ class AfterArrivalTests(unittest.TestCase):
             self.assertEqual(params["proof"], self.proof.read_text())
             self.assertEqual(params["confirmation"], "LOADED_AT_CUTOFF")
             self.assertEqual(params["supervision"], "WATCHING_BOTH_STOPS")
-            if "--from-partial-grip" in self.flags:
+            if "--from-draw" in self.flags or "--from-partial-grip" in self.flags:
                 self.assertEqual(params["neutral_at_cutoff"], "NEUTRAL_AT_CUTOFF")
-                self.assertNotIn("arrival_record", params)
-                key = "partial_grip_record"
+                key = "draw_record" if "--from-draw" in self.flags else "partial_grip_record"
             else:
-                self.assertNotIn("partial_grip_record", params)
                 key = "arrival_record"
+            self.assertEqual({k for k in params if k.endswith("_record")}, {key})
             self.assertEqual(json.loads(params[key]),
                              dict(recorded=self.now - 10., mmu=self.mmu, checks=self.checks))
             return {"accepted": True, "permit": "b" * 32}
@@ -126,9 +125,9 @@ class AfterArrivalTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             helper._check_cycle(self.state["mmu"])
 
-    def partial_grip(self):
-        self.neutral_result()
-        self.flags[self.flags.index("--from-arrival")] = "--from-partial-grip"
+    def partial_grip(self, *, draw=False):
+        final = self.neutral_result()
+        self.flags[self.flags.index("--from-arrival")] = "--from-draw" if draw else "--from-partial-grip"
         self.flags.append("--neutral-at-cutoff")
         self.mmu["reason_for_pause"] = "The PETG temperature left its capture band"
         load = self.mmu["cfs_load"]
@@ -136,14 +135,83 @@ class AfterArrivalTests(unittest.TestCase):
                              commands=["MMU_LOAD TOOL=2 RESTORE=0"])
         load["arrival"].update(stage6_completed=True, settled_after_deadline=True, pc14="present", hub_mask="0x04")
         load["grip"].update(extruded_mm=3, neutral=False, neutral_to_tension=False)
-        self.checks = self.checks[:2]
+        names = ("thermal-hold.json", "thermal-exit.json")
+        if draw:
+            self.mmu["reason_for_pause"] = "CFS wheel changed during gear capture"
+            load["cycle"].update(partial_grip_mm=3, partial_commands=["MMU_LOAD TOOL=2 RESTORE=0"])
+            load["grip"]["extruded_mm"] = 7
+            final["cycle"]["prior_draw_mm"] = 7
+            final["grip"].update(extruded_mm=28, draw_span_mm=.016, wheel_span=.003)
+            final["nozzle"]["commanded_mm"] = 122
+            names = ("gear-hold-0.json", "gear-hold-1.json", "gear-hold-2.json", "gear-exit.json")
+        self.checks = [deepcopy(self.checks[0]) for _ in names]
         self.files.clear()
         self.files[self.source] = self.now - 10., self.failure
-        for name, check in zip(("thermal-hold.json", "thermal-exit.json"), self.checks):
+        for i, (name, check) in enumerate(zip(names, self.checks)):
+            check["recorded"] = self.now - 8. + i * 2.
             check["printer"]["cfs_pc14_watch"].update(edge_count=0, edges=[])
             check["reading"]["buffer"] = 0
             self.files[self.home / name] = check["recorded"], check
-        return dict(from_partial_grip=self.source, watching_both_stops=True, neutral_at_cutoff=True)
+        args = dict(watching_both_stops=True, neutral_at_cutoff=True)
+        args["from_draw" if draw else "from_partial_grip"] = self.source
+        return args
+
+    def test_draw_uses_only_the_exact_four_stationary_checks_and_one_permit(self):
+        args = self.partial_grip(draw=True)
+        self.assertEqual(self.cli(*self.flags), (0, self.state["mmu"]))
+        self.assertEqual(self.private.call_args_list, [call(path) for path in self.files])
+        self.assertTrue(self.used.is_file())
+        self.assertFalse(self.proof.exists())
+        with self.assertRaisesRegex(RuntimeError, "already been consumed"):
+            helper.run_local(None, "AFTER_ARRIVAL", **args)
+        self.assertEqual(self.query.call_count, 2)
+
+    def test_draw_rejects_combined_sources_and_missing_neutral(self):
+        args = self.partial_grip(draw=True)
+        for extra in ("--from-arrival", "--from-partial-grip"):
+            with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                self.cli(*self.flags, extra, str(self.source))
+        with self.assertRaises(SystemExit):
+            self.cli(*self.flags[:-1])
+        for bad in (dict(from_arrival=self.source), dict(from_partial_grip=self.source), dict(neutral_at_cutoff=False)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                helper.run_local(None, "AFTER_ARRIVAL", **dict(args, **bad))
+        self.preflight.assert_not_called()
+        self.query.assert_not_called()
+
+    def test_draw_rejects_inconsistent_stop_or_any_wheel_movement(self):
+        args = self.partial_grip(draw=True)
+        load = self.mmu["cfs_load"]
+        for part, key, value in (
+            (self.mmu, "reason_for_pause", "The PETG temperature left its capture band"),
+            (load["cycle"], "partial_grip_mm", 2), (load["cycle"], "partial_commands", []),
+            (load["grip"], "extruded_mm", 6), (load["grip"], "neutral_to_tension", True),
+            (load, "nozzle", {"commanded_mm": 0}), (self.checks[2], "recorded", self.now - 9.),
+            (self.checks[0]["reading"], "wheel_span", .00001), (self.checks[1]["reading"], "wheel", -267.309968),
+            (self.checks[2]["reading"], "buffer", 2), (self.checks[3]["printer"]["cfs_pc14_watch"], "edge_count", 1),
+        ):
+            with self.subTest(key=key), patch.dict(part, {key: value}), self.assertRaises(ValueError):
+                helper.run_local(None, "AFTER_ARRIVAL", **args)
+        self.query.assert_not_called()
+        self.assertFalse(self.used.exists() or self.proof.exists())
+
+    def test_draw_limits_are_cumulative_and_apply_only_to_the_7_mm_recovery(self):
+        self.partial_grip(draw=True)
+        mmu = self.state["mmu"]
+        load = mmu["cfs_load"]
+        for steps in (7, 8, 28, 29):
+            with (self.subTest(steps=steps), patch.dict(load["grip"], extruded_mm=steps),
+                  patch.dict(load["nozzle"], commanded_mm=150 - steps)):
+                if steps in (8, 28):
+                    helper._check_cycle(mmu)
+                else:
+                    with self.assertRaises(ValueError):
+                        helper._check_cycle(mmu)
+        for part, key, value in (("cycle", "prior_draw_mm", 6), ("grip", "wheel_span", .00301),
+                                 ("grip", "wheel_span", -.001), ("grip", "draw_span_mm", .01601),
+                                 ("grip", "draw_span_mm", -.001), ("nozzle", "commanded_mm", 123)):
+            with self.subTest(key=key, value=value), patch.dict(load[part], {key: value}), self.assertRaises(ValueError):
+                helper._check_cycle(mmu)
 
     def test_partial_grip_dispatch_once_with_thermal_observations(self):
         args = self.partial_grip()

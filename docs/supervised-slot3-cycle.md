@@ -214,6 +214,62 @@ different failure. The earlier arrival permit stays consumed. The 3 mm
 already commanded leave at most 23 mm of grip and 147 mm of combined
 grip and purge. A restarted Klippy reports only newly commanded E.
 
+### Distinguishing a draw from a stopped wheel
+
+The longer temperature check passed on Johnny. During the next four
+1 mm steps, the encoder changed by 0.003143 mm in the feed direction.
+The cumulative stationary check stopped the draw at 7 mm total. No
+PRINT or refill was requested. Three independent quiet windows over
+the bucket and another after the straight exit showed identical readings
+with slot 3 at the hub, PC14 present, buffer neutral and both targets off.
+
+The [prior successful prime](../tests/fixtures/k1_max_prime_observations.json)
+shows neutral wheel spans of 0.015770, 0.014198 and 0.014984 mm between
+refills. The measured refill intervals were 27, 28 and 27 mm of commanded
+extrusion. These PRINT observations motivate an attended experiment.
+They do not establish shaft speed, mechanical grip or a general calibration.
+
+Only the `--from-draw` variant of `after_arrival --neutral-at-cutoff` uses
+these bounds. It requires the private 7 mm failure and four matching
+checks under 30 minutes old. The controller checks the earlier 3 mm
+stop and permits only a forward change greater than 0.003 and at most
+0.004 mm over the following four steps, within 0.006 mm of the first
+anchor. It compares the live preheat and parking readings with the
+observed stationary endpoint. A second draw recovery is ineligible.
+
+In IDLE, limit each new 1 mm step and its full second of observation
+to a 0.003 mm span. Stop for a gap over 0.35 s during observation, a
+reverse excursion over 0.003 mm or a span over 0.016 mm across the new
+draw. Require sustained tension before PRINT. Allow at most 21 further
+grip steps, 28 mm cumulative grip, and 143 mm combined new E. The
+150 mm total and six-refill caps are unchanged. A quiet window alone
+cannot qualify grip or nozzle delivery.
+
+### Live neutral draw result
+
+On Johnny the neutral draw issued 12 additional 1 mm extruder steps
+over the bucket at X188 Y303.5 Z40. At **19 mm cumulative commanded E**,
+the single-step wheel check stopped the test. The last recorded
+pre-step temperature was 259.72 °C at a 260 °C target. The operator
+reported a neutral buffer and no visible output. No PRINT, refill or
+purge followed. Both heater targets returned to zero.
+
+Three subsequent pinned windows agreed at a forward change of 0.011841 mm
+from the new grip anchor. Two more windows just before and after the
+operator-cleared straight exit to Y285 agreed at 0.012604 mm. All five
+windows had zero internal span. PC14 stayed present, the cutter stayed
+released, the hub remained on slot 3 and the buffer was neutral. These
+are endpoint measurements. They do not identify the peak excursion
+during the step or its dwell. The path remains Unknown and paused. The
+draw permit is spent and this failure is ineligible for another draw.
+
+The offline diagnostic update records `cfs_load.grip_samples` during
+neutral grip. Each sample includes the cumulative E command, timestamp,
+wheel and current extrema. A sample that trips the wheel limit retains
+those measurements without querying the buffer again. The record adds
+buffer and temperature only when observed. This instrumentation was
+added after the live test and cannot reconstruct the missing sample.
+
 ## Attended geared unload, reload and purge
 
 This is a separate slot 3 test on Johnny, using the operator-confirmed

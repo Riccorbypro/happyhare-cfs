@@ -13,7 +13,7 @@ from .nozzle_trial import NozzleDriver, NozzleSerial, grip_evidence, prime
 from .protocol import CfsError, Session
 from .read_first import ADDRESS, INITIAL_QUIET, REPLY_TIMEOUT
 from .rewind_operator import AttendedSupervisor
-from .slot3_rewind import STOPPED_SPAN_MM
+from .slot3_rewind import MAX_SAMPLE_GAP, POLL_SECONDS, QUIET_SECONDS, STOPPED_SPAN_MM
 from .slot3_trial import MMU_STEPS
 from .unit import Action, Extrusion, Path, Selection
 
@@ -34,6 +34,11 @@ PROFILE = WireProfile(REPLY_TIMEOUT, 6., (0, 0, 0, 0, 0))
 MAX_FEED_MM = 1043.
 SETTLING = SettlingLimits(STOPPED_SPAN_MM, 2.5, 24.1, rebound_seconds=1.5)
 PETG_TARGET = 260.
+# Largest neutral draw span in the three completed windows in
+# k1_max_prime_observations.json was 0.015770 mm. This applies only
+# during the attended draw, never to a stationary encoder window.
+DRAW_SPAN_MM = .016
+DRAW_LIMIT_MM = 28
 NOZZLE_RECORDS = {"NOZZLE": "grip_record", "CONTINUE": "stopped_record", "PRIME": "refill_record"}
 CYCLE_STEPS = {"ROUNDTRIP": "LOADED_AT_CUTOFF", "AFTER_PULL": "QUIET_AT_CUTOFF",
                **dict.fromkeys(MMU_STEPS, "LOADED_AT_CUTOFF")}
@@ -77,6 +82,7 @@ class AttendedLoad:
         self.trace = _ArrivalTrace(self.clock)
         self.result = {}
         self.grip = {}
+        self.grip_samples = []
         self.nozzle = {}
         self.previous_e = 0
         self.start_buffer = None
@@ -95,6 +101,7 @@ class AttendedLoad:
 
     def status(self):
         return dict(arrival=self.result.copy(), grip=self.grip.copy(), cycle=self.cycle.copy(),
+                    grip_samples=[point.copy() for point in self.grip_samples],
                     nozzle={k: list(v) if k == "samples" else v for k, v in self.nozzle.items()},
                     trace=list(self.trace.events), motion_attempted=self.trace.motion_attempted)
 
@@ -172,12 +179,16 @@ class AttendedLoad:
                     if request.get_str("supervision") != "WATCHING_BOTH_STOPS":
                         raise CfsError("The continuous cycle requires supervision at both stops")
                     if op == "AFTER_ARRIVAL":
-                        from .arrival_recovery import recover_arrival, recover_partial_grip
+                        from .arrival_recovery import recover_arrival, recover_draw, recover_partial_grip
                         arrival = request.get_str("arrival_record", "")
                         partial = request.get_str("partial_grip_record", "")
-                        if bool(arrival) == bool(partial) or (partial and not neutral):
-                            raise CfsError("Expected one matching slot 3 arrival or partial grip record")
-                        if partial:
+                        draw = request.get_str("draw_record", "")
+                        if sum(map(bool, (arrival, partial, draw))) != 1 or (not arrival and not neutral):
+                            raise CfsError("Expected one matching slot 3 arrival or grip record")
+                        if draw:
+                            self.cycle, self.result, self.starting_wheel = recover_draw(draw, host.hardware.layout)
+                            self.cycle["prior_draw_mm"] = 7
+                        elif partial:
                             self.cycle, self.result, self.starting_wheel = recover_partial_grip(
                                 partial, host.hardware.layout)
                             self.cycle["partial_grip_mm"] = 3
@@ -338,15 +349,23 @@ class AttendedLoad:
         self.arrived_at = self.clock.now()
         self.result = dict(result, forward_mm=unit.origin - result["wheel"], parked=self.parked)
 
-    def _observe(self, driver, *, allow_tension=False):
+    def _observe(self, driver, *, allow_tension=False, grip_e=None):
         self._active()
         if driver.connection_mask() != 4 or driver.inlet_mask() != self.inlets:
             raise CfsError("Slot 3 route changed during capture")
         wheel = driver.wheel_position()
+        self.observed_wheel = wheel
         self.low, self.high = min(self.low, wheel), max(self.high, wheel)
+        if grip_e is not None:
+            # Preserve the actual failing sample. A later quiet endpoint
+            # cannot establish either the peak or the direction of a pulse.
+            point = dict(t=self.clock.now(), e=grip_e, wheel=wheel, low=self.low, high=self.high)
+            self.grip_samples.append(point)
         if self.high - self.low > STOPPED_SPAN_MM:
             raise CfsError("CFS wheel changed during gear capture")
         state = driver.buffer_state()
+        if grip_e is not None:
+            point["buffer"] = state
         self._active()
         if state == 2 and not allow_tension:
             raise CfsError("Buffer reached tension")
@@ -354,12 +373,26 @@ class AttendedLoad:
 
     def _neutral_grip(self, driver, adapter, heater, deadline):
         """Draw from neutral in IDLE, stopping at the first sign of tension."""
+        measured = "prior_draw_mm" in self.cycle
+        previous = self.cycle.get("prior_draw_mm", self.cycle.get("partial_grip_mm", 0))
+        if type(previous) is not int or previous not in ((7,) if measured else (0, 3)):
+            raise CfsError("Unexpected previous slot 3 grip distance")
+        limit = DRAW_LIMIT_MM if measured else 26
+        low, high, worst = self.low, self.high, 0.
+
         def sample():
+            nonlocal low, high, worst
             driver.mode(0)
-            state = self._observe(driver, allow_tension=True)
+            state = self._observe(driver, allow_tension=True, grip_e=self.grip.get("extruded_mm", previous))
+            if measured:
+                worst = max(worst, self.high - self.low)
+                low, high = min(low, self.low), max(high, self.high)
+                if high-low > DRAW_SPAN_MM or self.observed_wheel-low > STOPPED_SPAN_MM:
+                    raise CfsError("Unexpected cumulative travel or reversal during the neutral draw")
             if state not in (0, 2):
                 raise CfsError("Unexpected compression during neutral grip")
             temp, target = heater.get_temp(self.clock.now())
+            self.grip_samples[-1]["temperature"] = temp
             if not isfinite(temp) or abs(temp - PETG_TARGET) > 2. or target != PETG_TARGET:
                 raise CfsError("The PETG temperature left its capture band")
             return state, temp
@@ -367,33 +400,46 @@ class AttendedLoad:
         state, temp = sample()
         if state != 0:
             raise CfsError("Expected neutral before the first grip step")
-        previous = self.cycle.get("partial_grip_mm", 0)
-        if type(previous) is not int or previous not in (0, 3):
-            raise CfsError("Unexpected previous slot 3 grip distance")
-        for step in range(previous + 1, 27):
+        for step in range(previous + 1, limit + 1):
+            if measured:
+                # Compare the entire step and dwell to the last stationary
+                # sample. Retain a separate peak-to-peak bound across steps.
+                self.low = self.high = self.observed_wheel
             adapter.execute(Action.CAPTURE_FIRST, Extrusion(1., 1.), deadline)
             self.grip = dict(extruded_mm=step, temperature=temp, neutral=False, neutral_to_tension=False)
             # Sample immediately, and again before moving. Only the final
             # step gets an extended wait for late buffer tension.
-            end = min(deadline, self.clock.now() + (3. if step == 26 else .15))
             state, temp = sample()
+            last = self.clock.now()
+            dwell = QUIET_SECONDS if measured else .15
+            end = last + (3. if step == limit else dwell)
             while state == 0:
                 remaining = end - self.clock.now()
                 if remaining <= 0.:
                     break
-                self.clock.sleep(min(.1 if step == 26 else .15, remaining))
+                self.clock.sleep(min(POLL_SECONDS if measured or step == limit else .15, remaining))
                 state, temp = sample()
+                now = self.clock.now()
+                if measured and not 0 <= now - last <= MAX_SAMPLE_GAP:
+                    raise CfsError("Gap in the neutral draw wheel observations")
+                last = now
             if state == 2:
                 break
         else:
-            raise CfsError("No tension after 26 mm of neutral grip")
+            raise CfsError(f"No tension after {limit} mm of neutral grip")
 
-        for _ in range(5):
-            self.clock.sleep(.1)
+        for _ in range(10 if measured else 5):
+            self.clock.sleep(POLL_SECONDS)
             state, temp = sample()
+            now = self.clock.now()
+            if measured and not 0 <= now - last <= MAX_SAMPLE_GAP:
+                raise CfsError("Gap in the neutral grip tension observations")
+            last = now
             if state != 2:
                 raise CfsError("The tension indication was transient")
         self.grip.update(neutral_to_tension=True, temperature=temp, wheel_span=self.high - self.low)
+        if measured:
+            self.grip.update(wheel_span=worst, draw_span_mm=high-low, end_wheel=self.observed_wheel)
 
     def _capture(self, driver, adapter, deadline, nozzle=None, *, neutral_grip=False):
         if neutral_grip and (nozzle is not None or self.checkpoint is None):

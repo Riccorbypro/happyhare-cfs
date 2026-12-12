@@ -15,6 +15,7 @@ from .slot3_rewind import MAX_SAMPLE_GAP, QUIET_SECONDS, STOPPED_SPAN_MM
 
 _FAULT = "Slot 3 settling deadline elapsed before confirmation"
 _THERMAL_FAULT = "The PETG temperature left its capture band"
+_DRAW_FAULT = "CFS wheel changed during gear capture"
 _CYCLE_FIELDS = {
     "stage", "commands", "windows", "hub_idle_confirmed", "baseline", "released_before_cut",
     "full_depth", "released_after_cut", "start_seconds", "start_wheel", "start_mm", "start_settle",
@@ -190,11 +191,21 @@ def recover_arrival(record, layout):
         raise CfsError("Malformed slot 3 arrival evidence") from error
 
 
-def _previous_arrival(cycle, arrival):
+def _grip_positions(cycle):
     if not (cycle["after_arrival"] is True and cycle["neutral_at_cutoff"] is True
             and cycle["stage"] == "grip" and cycle["commands"] == [LOAD]
             and set(cycle["windows"]) == {"held", "ARRIVAL"}):
         raise CfsError("Expected a single neutral slot 3 grip attempt")
+    positions = [_number(cycle["grip_anchor"])]
+    for window in cycle["windows"].values():
+        if not (_number(window["seconds"]) >= QUIET_SECONDS and _number(window["span_mm"]) == 0.):
+            raise CfsError("Missing stationary pre-grip window")
+        positions.append(_number(window["wheel"]))
+    return positions
+
+
+def _previous_arrival(cycle, arrival):
+    positions = _grip_positions(cycle)
     # Reconstruct the pre-continuation report for the original unload checks.
     # Extra fields from a later continuation must not survive validation.
     original = cycle.copy()
@@ -216,44 +227,72 @@ def _previous_arrival(cycle, arrival):
             and 0 <= reverse <= _REBOUND_MAX_MM and post_edge < forward <= MAX_FEED_MM - reverse
             and abs(parked - wheel - forward) <= STOPPED_SPAN_MM):
         raise CfsError("Inconsistent prior slot 3 arrival before neutral grip")
-    positions = [wheel, _number(cycle["grip_anchor"])]
-    for window in cycle["windows"].values():
-        if not (_number(window["seconds"]) >= QUIET_SECONDS and _number(window["span_mm"]) == 0.):
-            raise CfsError("Missing stationary pre-grip window")
-        positions.append(_number(window["wheel"]))
-    return positions
+    return [wheel, *positions]
+
+
+def _stopped_grip(data, fault, *, total_mm, session_mm, hold_count):
+    mmu = data["mmu"]
+    _failed(mmu, fault)
+    load = mmu["cfs_load"]
+    grip = load["grip"]
+    # The saved temperature is the last valid reading before that step.
+    if not (load["trace"] == [] and load["motion_attempted"] is False and load["nozzle"] == {}
+            and set(grip) == {"extruded_mm", "temperature", "neutral", "neutral_to_tension"}
+            and type(grip["extruded_mm"]) is int and grip["extruded_mm"] == total_mm
+            and grip["neutral"] is False and grip["neutral_to_tension"] is False
+            and 258. <= _number(grip["temperature"]) <= 262.):
+        raise CfsError(f"Expected exactly {total_mm} neutral grip steps and no CFS drive")
+    checks, previous, now = data["checks"], _number(data["recorded"]), time.time()
+    if not isinstance(checks, list) or len(checks) != hold_count + 1:
+        raise CfsError("Missing or extra neutral slot 3 checks")
+    wheels = []
+    for index, check in enumerate(checks):
+        printer = check["printer"]
+        _failed(printer["mmu"], fault, require_selection=False)
+        when, watch = _number(check["recorded"]), printer["cfs_pc14_watch"]
+        if not (previous < when <= now and watch["available"] is True and watch["level"] is True
+                and _number(watch["edge_count"]) == 0 and watch["edges"] == []):
+            raise CfsError("Stale grip check or interrupted PC14 presence")
+        previous = when
+        y = 303.5 if index < hold_count else 285.
+        wheels.append(_stationary_reading(check, y=y, extrusion=session_mm, buffer=0))
+    return load["cycle"], load["arrival"], wheels
 
 
 def recover_partial_grip(record, layout):
     """Accept only the thermal stop after 3 mm of E, before tension or PRINT."""
     try:
         data = _source(record, layout)
-        mmu = data["mmu"]
-        _failed(mmu, _THERMAL_FAULT)
-        load = mmu["cfs_load"]
-        cycle, arrival, grip = load["cycle"], load["arrival"], load["grip"]
-        # The saved temperature is the last valid reading before that step.
-        if not (load["trace"] == [] and load["motion_attempted"] is False and load["nozzle"] == {}
-                and set(grip) == {"extruded_mm", "temperature", "neutral", "neutral_to_tension"}
-                and type(grip["extruded_mm"]) is int and grip["extruded_mm"] == 3
-                and grip["neutral"] is False and grip["neutral_to_tension"] is False
-                and 258. <= _number(grip["temperature"]) <= 262.):
-            raise CfsError("Expected exactly three neutral grip steps and no CFS drive")
-        wheels = _previous_arrival(cycle, arrival)
-        checks, previous, now = data["checks"], _number(data["recorded"]), time.time()
-        if not isinstance(checks, list) or len(checks) != 2:
-            raise CfsError("Expected two subsequent neutral slot 3 checks")
-        for check, y in zip(checks, (303.5, 285.)):
-            printer = check["printer"]
-            _failed(printer["mmu"], _THERMAL_FAULT, require_selection=False)
-            when, watch = _number(check["recorded"]), printer["cfs_pc14_watch"]
-            if not (previous < when <= now and watch["available"] is True and watch["level"] is True
-                    and _number(watch["edge_count"]) == 0 and watch["edges"] == []):
-                raise CfsError("Stale grip check or interrupted PC14 presence")
-            previous = when
-            wheels.append(_stationary_reading(check, y=y, extrusion=3., buffer=0))
-        if max(wheels)-min(wheels) > STOPPED_SPAN_MM:
+        cycle, arrival, readings = _stopped_grip(data, _THERMAL_FAULT, total_mm=3, session_mm=3, hold_count=1)
+        wheels = _previous_arrival(cycle, arrival) + readings
+        if max(wheels) - min(wheels) > STOPPED_SPAN_MM:
             raise CfsError("Filament moved across the slot 3 grip checks")
-        return cycle.copy(), arrival.copy(), wheels[-1]
+        return cycle.copy(), arrival.copy(), readings[-1]
     except (AttributeError, IndexError, KeyError, OverflowError, TypeError, ValueError) as error:
         raise CfsError("Malformed slot 3 grip evidence") from error
+
+
+def recover_draw(record, layout):
+    """Validate the wheel fault on E step 7 after 3 earlier steps, before PRINT."""
+    try:
+        data = _source(record, layout)
+        cycle, arrival, readings = _stopped_grip(data, _DRAW_FAULT, total_mm=7, session_mm=4, hold_count=3)
+        # Reconstruct precisely one interrupted three-step grip. _unloaded
+        # rejects any additional continuation fields in the original history.
+        partial = cycle.copy()
+        if type(partial["partial_grip_mm"]) is not int or partial.pop("partial_grip_mm") != 3:
+            raise CfsError("Expected a single earlier three-step neutral grip")
+        partial.update(commands=partial.pop("partial_commands"), windows=partial.pop("partial_windows"),
+                       grip_anchor=partial.pop("partial_anchor"))
+        before = _previous_arrival(partial, arrival) + _grip_positions(cycle)
+        if max(before) - min(before) > STOPPED_SPAN_MM:
+            raise CfsError("Slot 3 wheel moved before the four-step draw")
+        # Forward displacement decreases the wheel reading. The narrow
+        # exception applies only between the last anchor and this one stop.
+        wheel, anchor = readings[-1], cycle["grip_anchor"]
+        if not (len(set(readings)) == 1 and anchor - .004 <= wheel < anchor - STOPPED_SPAN_MM
+                and cycle["partial_anchor"] - .006 <= wheel < cycle["partial_anchor"]):
+            raise CfsError("Unexpected slot 3 draw distance or inconsistent stopped wheel")
+        return cycle.copy(), arrival.copy(), wheel
+    except (AttributeError, IndexError, KeyError, OverflowError, TypeError, ValueError) as error:
+        raise CfsError("Malformed slot 3 draw evidence") from error

@@ -263,12 +263,38 @@ are endpoint measurements. They do not identify the peak excursion
 during the step or its dwell. The path remains Unknown and paused. The
 draw permit is spent and this failure is ineligible for another draw.
 
-The offline diagnostic update records `cfs_load.grip_samples` during
+The diagnostic update records `cfs_load.grip_samples` during
 neutral grip. Each sample includes the cumulative E command, timestamp,
 wheel and current extrema. A sample that trips the wheel limit retains
 those measurements without querying the buffer again. The record adds
 buffer and temperature only when observed. This instrumentation was
 added after the live test and cannot reconstruct the missing sample.
+
+### Recorder installation and cold checks
+
+Johnny now runs the recorder. After the restart, Klippy exposed an
+empty `mmu.cfs_load.grip_samples` list. An isolated simulation using
+the installed module reproduced a stop at 19 mm and retained the
+synthetic failing sample. No powered grip or purge was run to test
+the recorder.
+
+The following readings are relative to the start of the 12 mm draw.
+Each individual read-only window had zero measured wheel span.
+
+| Observation | Net encoder change in the feed direction (mm) |
+| --- | ---: |
+| First three windows after the stop | 0.011841 |
+| Immediately before and after exiting the hopper | 0.012604 |
+| During cooldown, before staging the update | 0.014191 |
+| Before restarting Klippy | 0.016571 |
+| Two checks after restarting Klippy | 0.017334 |
+
+The difference between stationary windows continued to grow with heat
+and motion off. The final value exceeds the 0.016 mm draw allowance.
+It does not show when the limit was crossed or what caused the change.
+Do not reset the reference to resume the interrupted draw. Grip remains
+unconfirmed. A separate recovery to a known filament position is needed
+before another powered load test.
 
 ## Attended geared unload, reload and purge
 

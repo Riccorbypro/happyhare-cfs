@@ -59,10 +59,10 @@ class ExternalFilamentCommands:
             if cold is None:
                 raise gcmd.error("No pending cold rewind")
             return cold.confirm(gcmd)
-        if keys == {"RECOVERY_GATE", "CONFIRM"} and gcmd.get("CONFIRM") == "IMPORT_ARRIVAL":
+        if keys == {"RECOVERY_GATE", "CONFIRM"} and gcmd.get("CONFIRM") in ("IMPORT_ARRIVAL", "IMPORT_PULL"):
             if not hasattr(self.unit, "import_arrival") or gcmd.get("RECOVERY_GATE") != "2":
                 raise gcmd.error("Invalid cold arrival handoff")
-            return self.unit.import_arrival()
+            return self.unit.import_arrival(pulled=gcmd.get("CONFIRM") == "IMPORT_PULL")
         if set(gcmd.get_command_parameters()) == {"RECOVERY_GATE", "CONFIRM"}:
             recover = getattr(self.unit, "rewind_gripped", None)
             if recover is None or gcmd.get("CONFIRM") != "GRIPPED_AT_CUTOFF":

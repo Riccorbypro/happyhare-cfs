@@ -1556,6 +1556,43 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
         self.assertEqual((self.writes, self.heat, self.moves), ([], [], []))
         self.assertEqual(self.status()["cfs_cold_rewind"], {})
 
+    def test_cold_rewind_imported_pull_sends_finish_once_and_verifies_empty(self):
+        self.setup_printer(profiles=self.profiles, gates="0, 1, 2, 3", mapping=(0, 1, 2, 3))
+        self.box.inlet_mask, self.box.connected_mask, self.box.buffer_state = 14, 4, 2
+        self.geometry["homed_axes"] = ""
+        self.pos[:] = [0.] * 4
+        self.p.objects["stepper_enable"] = SimpleNamespace(get_status=lambda _: {"steppers": {"extruder": False}})
+        sensor = self.p.mmu.cfs_inputs["toolhead_runout_pin"]
+        sensor._count = 0
+        sensor._edges.clear()
+        evidence = dict(gate=2, tool=2, travel=1043.47, wheel=self.box.wheel_position,
+                        inlets=14, buffer=2, reverse_mm=35.28)
+        with patch("klippy.extras.cfs_happy_hare.arrival_handoff.consume", return_value=evidence) as receipt:
+            self.run_code("MMU_UNLOAD RECOVERY_GATE=2 CONFIRM=IMPORT_PULL")
+            receipt.assert_called_once()
+            self.assertTrue(receipt.call_args.kwargs["pulled"])
+        self.run_code("MMU_UNLOAD")
+        cmd = self.cold_button()
+        self.rejected(cmd.replace("FINISH", "START"))
+        self.assertEqual(self.port.frames, [])
+        original = self.port.respond
+        def finish_only(frame):
+            if frame.function == Command.RETRACT:
+                self.assertEqual(frame.data, bytes((4, 1)))
+                self.box.connected_mask = 0
+                self.box.wheel_position += 1010.
+                return Frame(1, 0, Command.RETRACT)
+            self.assertNotIn(frame.function, (Command.FEED, Command.BOX_MODE))
+            return original(frame)
+        self.port.respond = finish_only
+        self.run_code(cmd)
+        self.rejected(cmd)
+        self.run_code(self.cold_button())
+        s = self.status()
+        self.assertEqual((s["filament"], s["cfs_faulted"], s["is_paused"]), ("Unloaded", False, False))
+        self.assertEqual([f.data for f in self.port.frames if f.function == Command.RETRACT], [bytes((4, 1))])
+        self.assertEqual((self.moves, self.heat, len(self.port.opened)), ([], [], self.port.closed))
+
     def test_cold_rewind_changed_history_or_station_never_dispatches(self):
         for fault in ("pc14", "cancel", "spool", "mode", "e", "hot", "busy", "wheel", "expired", "dismiss"):
             with self.subTest(fault=fault):

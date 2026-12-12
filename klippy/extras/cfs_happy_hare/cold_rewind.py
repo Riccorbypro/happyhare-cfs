@@ -58,7 +58,7 @@ class ColdRewind:
         except (CfsError, ValueError, KeyError, IndexError):
             return None
 
-    def __init__(self, native, evidence):
+    def __init__(self, native, evidence, *, pulled=False):
         self.native, self.host = native, native.host
         self.arrival = evidence
         self.gate = evidence["gate"]
@@ -76,6 +76,12 @@ class ColdRewind:
         self.interrupted = False
         self.cycle = {"stage": "checking"}
         self.observations = {}
+        self.imported_pull = pulled
+        if pulled:
+            self.stage = "FINISH"
+            self.reference = self.pull = evidence["wheel"]
+            self.buffer = evidence["buffer"]
+            self.observations["START"] = {"reverse_mm": evidence["reverse_mm"]}
 
     def _status(self, name):
         obj = self.host.printer.lookup_object(name, None)
@@ -112,6 +118,10 @@ class ColdRewind:
                 or self.mapping[self.arrival["tool"]] != self.gate or not self.expected_inlets & self.mask):
             raise CfsError("Cold rewind lost the original paused, cold, stationary path")
         edges = tuple(self.filament.edges_after(self.arrival["checkpoint"]))
+        if self.imported_pull:
+            if self.filament.level is not False or edges:
+                raise CfsError("The cleared arrival switch changed after the recovered START")
+            return
         if (self.filament.level is not (not edges)
                 or (edges and (self.started is None or len(edges) != 1 or edges[0][1] is not False
                                or not self.started <= edges[0][0] <= self.clock.now()))):

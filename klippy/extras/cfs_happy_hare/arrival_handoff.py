@@ -116,7 +116,46 @@ def _validate(data, identity, now):
     return edge, dict(gate=2, tool=2, travel=travel, wheel=wheel, inlets=14, buffer=1)
 
 
-def consume(identity):
+def _validate_pulled(data, identity, now):
+    prior = data["arrival"]
+    arrival_edge, result = _validate(prior, identity, now)
+    samples = data["after_start"]
+    _check(len(samples) == 2 and 0 <= now - _number(data["recorded"]) <= _MAX_AGE)
+    edge = None
+    wheels = []
+    times = []
+    for sample in samples:
+        state, mmu, watch = sample["state"], sample["mmu"], sample["watch"]
+        gates = mmu["cfs_gates"]
+        times.append(_number(gates["captured_at"]))
+        _check(state["webhooks"]["state"] == "ready" and state["print_stats"]["state"] == "standby"
+               and state["virtual_sdcard"]["is_active"] is False and not state["virtual_sdcard"]["file_path"]
+               and not state["toolhead"]["homed_axes"] and state["toolhead"]["position"] == [0.] * 4
+               and state["toolhead"]["print_time"] < state["toolhead"]["estimated_print_time"]
+               and state["stepper_enable"]["steppers"] and not any(state["stepper_enable"]["steppers"].values())
+               and 0 < _number(state["extruder"]["temperature"]) <= 50.
+               and state["extruder"]["target"] == state["heater_bed"]["target"] == 0.
+               and state["pause_resume"]["is_paused"] is True and mmu["cfs_faulted"] is True
+               and mmu["print_state"] == "pause_locked" and mmu["filament"] == "Unknown"
+               and mmu["motion_locked"] is True and mmu["cfs_serial_open"] is False
+               and mmu["reason_for_pause"] == "START signed reverse travel outside 1 to 32 mm"
+               and mmu["cfs_sensor_levels"]["toolhead_runout_pin"] is False
+               and mmu["cfs_sensor_levels"]["cutter_pin"] is False
+               and mmu["ttg_map"] == [0, 1, 2, 3]
+               and watch["available"] is True and watch["level"] is False and watch["edge_count"] == 1
+               and len(watch["edges"]) == 1 and watch["edges"][0][1] is False
+               and (edge is None or edge == watch["edges"][0][0])
+               and gates["inlet_mask"] == result["inlets"] and gates["hub_mask"] == 4 and gates["buffer"] == 2)
+        edge = _number(watch["edges"][0][0])
+        _check(0 < edge < times[-1])
+        wheels.append(_number(gates["wheel"]))
+    delta = wheels[-1] - result["wheel"]
+    _check(data["observed_stop"] is True and times[-1] - times[0] >= QUIET_SECONDS
+           and abs(wheels[-1] - wheels[0]) <= STOPPED_SPAN_MM and 32. < delta <= 36.)
+    return arrival_edge, dict(result, wheel=wheels[-1], buffer=2, reverse_mm=delta)
+
+
+def consume(identity, *, pulled=False):
     """Validate both snapshots and spend the physical edge before returning."""
     directory = Path.home() / ".cfs-happy-hare"
     try:
@@ -124,7 +163,8 @@ def consume(identity):
         try:
             info = os.fstat(root)
             _check(info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700)
-            fd = os.open("arrival-handoff.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
+            filename = "pull-handoff.json" if pulled else "arrival-handoff.json"
+            fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
             with os.fdopen(fd, "rb") as receipt:
                 info, now = os.fstat(fd), time.time()
                 _check(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
@@ -132,8 +172,14 @@ def consume(identity):
                        and 0 < info.st_size <= _MAX_BYTES and 0 <= now-info.st_mtime <= _MAX_AGE)
                 raw = receipt.read(_MAX_BYTES+1)
                 _check(len(raw) == info.st_size)
-            edge, result = _validate(json.loads(raw), identity, now)
+            validate = _validate_pulled if pulled else _validate
+            edge, result = validate(json.loads(raw), identity, now)
             marker = incident_path(directory, edge).name
+            if pulled:
+                previous = os.stat(marker, dir_fd=root, follow_symlinks=False)
+                _check(stat.S_ISREG(previous.st_mode) and previous.st_uid == os.getuid()
+                       and stat.S_IMODE(previous.st_mode) == 0o600)
+                marker += "-finish"
             fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=root)
             try:
                 os.fsync(fd)

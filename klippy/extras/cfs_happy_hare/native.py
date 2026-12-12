@@ -74,7 +74,7 @@ class NativeCommands:
     def stranded(self):
         return self.cold.arrival if self.cold and self.cold.stage == "START" else None
 
-    def import_arrival(self):
+    def import_arrival(self, *, pulled=False):
         from .arrival_handoff import consume
         host = self.host
         host.panel._require_idle()
@@ -84,14 +84,16 @@ class NativeCommands:
         if (self.failed or self.anchor or self.current or self.last or self.cold or self.empty_prompt
                 or host.panel.other_dialog or host.pause_resume.pause_command_sent
                 or host.ttg_map != [0, 1, 2, 3] or 2 not in self.gates
-                or sensor.level is not True or sensor.checkpoint() != 0
+                or sensor.level is not (not pulled) or sensor.checkpoint() != 0
                 or head.check_busy(now)[0] != 0 or head.get_status(now)["homed_axes"]
                 or any(host.printer.lookup_object("stepper_enable").get_status(now)["steppers"].values())):
             raise CfsError("Arrival handoff requires a fresh, unmoved controller with continuous presence")
-        evidence = consume(host.hardware.expected_identity)
+        evidence = consume(host.hardware.expected_identity, pulled=True) if pulled else consume(host.hardware.expected_identity)
         evidence["checkpoint"] = sensor.checkpoint()
-        host.pause_unknown("Interrupted slot 3 arrival. Inspect the path before cold rewind.")
-        self.cold = ColdRewind(self, evidence)
+        recovery = ColdRewind(self, evidence, pulled=pulled)
+        host.pause_unknown("Interrupted slot 3 rewind. Inspect the path before FINISH." if pulled
+                           else "Interrupted slot 3 arrival. Inspect the path before cold rewind.")
+        self.cold = recovery
         host.gcode.respond_info("Imported arrival history. Use MMU_UNLOAD to inspect cold rewind options.")
 
     def watch_pause_requests(self):

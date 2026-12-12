@@ -58,6 +58,29 @@ def _record():
 
 
 class HandoffTests(unittest.TestCase):
+    def test_recover_one_verified_pull_for_finish_only(self):
+        prior = _record()
+        samples = [deepcopy(prior["exit"]) for _ in range(2)]
+        for index, sample in enumerate(samples):
+            state, mmu, watch = sample["state"], sample["mmu"], sample["watch"]
+            state.update(webhooks=dict(state="ready"), virtual_sdcard=dict(is_active=False, file_path=None))
+            state["toolhead"].update(homed_axes="", position=[0.] * 4, print_time=0., estimated_print_time=31.)
+            mmu.update(reason_for_pause="START signed reverse travel outside 1 to 32 mm",
+                       ttg_map=[0, 1, 2, 3], print_state="pause_locked")
+            mmu["cfs_gates"].update(buffer=2, wheel=-494.46, captured_at=25. + 2*index)
+            mmu["cfs_sensor_levels"]["toolhead_runout_pin"] = False
+            watch.update(level=False, edges=[[19., False]])
+        evidence = dict(arrival=prior, after_start=samples, observed_stop=True, recorded=time.time())
+        _, result = handoff._validate_pulled(evidence, _IDENTITY, time.time())
+        self.assertAlmostEqual(result["reverse_mm"], 35.28)
+        self.assertEqual((result["gate"], result["buffer"]), (2, 2))
+        for change in ({"buffer": 0}, {"wheel": -493.}, {"wheel": -495.}, {"hub_mask": 8}, {"captured_at": 25.}):
+            with self.subTest(change=change):
+                broken = deepcopy(evidence)
+                broken["after_start"][1]["mmu"]["cfs_gates"].update(change)
+                with self.assertRaises(CfsError):
+                    handoff._validate_pulled(broken, _IDENTITY, time.time())
+
     def test_only_pre_update_arrival_evidence_is_returned(self):
         edge, result = handoff._validate(_record(), _IDENTITY, time.time())
         self.assertEqual(edge, 13.5)

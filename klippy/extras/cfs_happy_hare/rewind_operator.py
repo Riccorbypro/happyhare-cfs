@@ -122,7 +122,7 @@ class AttendedSupervisor:
         if len(proof) != 64 or not proof.isascii():
             return False
         if operation not in ("rewind", "arrival", "grip", "nozzle", "continue", "prime", "roundtrip", "after_pull",
-                             "mmu_cycle"):
+                             "mmu_cycle", "after_arrival"):
             return False
         path = Path.home() / (".cfs-hh-attended-" + operation)
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)

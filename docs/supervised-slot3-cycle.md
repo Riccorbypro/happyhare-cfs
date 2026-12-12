@@ -1,6 +1,11 @@
 # Johnny supervised Happy Hare slot 3 cycle
 
-**Result on 12 December 2026.** Slot 3 completed a cut, rewind, reload
+**First paired-command result on 12 December 2026.** The cut, geared
+rewind and arrival ran under one permit. The first live command pair
+stopped after stage 6, before grip and purge. See the [measurements and
+recovery conditions](#first-live-command-pair).
+
+**Earlier result on 12 December 2026.** Slot 3 completed a cut, rewind, reload
 and purge in two supervised runs. The [earlier nozzle prime](supervised-slot3-load.md#completed-attended-prime-on-johnny)
 established the loaded starting state. The [completed cycle](#completed-geared-rewind-reload-and-purge)
 left filament in the gears and nozzle. Treat it as loaded even though
@@ -9,7 +14,7 @@ gear engagement.
 
 ## Paired Happy Hare commands
 
-**Tested offline only.** The next supervised trial uses one local permit
+The supervised trial uses one local permit
 for the two lines below. Kalico dispatches them under one G-code lock
 through the registered Happy Hare external filament handlers. The helper
 supplies the lines. Pasting them into a console cannot start a cycle.
@@ -112,6 +117,60 @@ handoff. PRINT can exit to IDLE once on a healthy link. There is no
 automatic retry, recovery move or return to the original XYZ position.
 A restart always discards the selection. Do not start a print from
 this supervised trial.
+
+### First live command pair
+
+On 12 December 2026 the original installed [paired-command version](https://github.com/Riccorbypro/happyhare-cfs/commit/da64637c9f154633406f816ccca6facd2fd9ac71)
+matched the prior slot 3 record, homed cold and ran both registered
+commands. AFC was absent. The normal command lock remained in force.
+
+* The cutter triggered at full depth and released. START replied in
+  0.615 s with 14.744 mm of net reverse travel and 0.116 mm of measured
+  relaxation. The one-second window passed. The gears released 12 mm.
+* FINISH replied in 9.560 s after 1,028.746 mm of additional reverse
+  movement. PC14 cleared, the hub emptied and Happy Hare committed
+  Unloaded before dispatching the load.
+* The controller saw 102 stage 5 replies. It sent stage 6 just 27.7 ms
+  after the fresh PC14 edge and received a valid reply 98.8 ms after
+  the edge. The peak displacement from the last pre-edge sample was
+  17.891 mm. All 23 post-reply checks reported hub 4 and compression.
+* The final wheel sample was at 2.483148 s. The final buffer reply came
+  at 2.500266 s, beyond the 2.5 s deadline. The last quiet window was
+  still short of a full second. The controller paused with the path
+  unknown, closed the port and kept heater targets off. There was no
+  grip, PRINT mode or purge in this attempt.
+
+The operator confirmed only slot 3 moved and stopped quietly with power
+on. Separate pinned checks returned −267.309967 mm with zero span, for a
+net reload of 1,042.265 mm. The wheel had backed off 0.030 mm from its
+lowest reading. With the operator's clearance the head exited straight
+to X188 Y285 Z40. PC14 remained present, the cutter released, and the
+buffer compressed. The tip must be treated as at the inlet. Do not
+repeat a load from an empty path.
+
+### Passive rebound and separate completion
+
+The updated K1 trial can spend up to 1.5 extra seconds reading the
+encoder and sensors after a valid stage 6. This option requires continuous
+presence and compression, hub 4, at least 0.5 s already within 0.003 mm,
+and no more than 0.05 mm of recoil. The controller must qualify the
+extension before the original deadline. Further advance or recoil above
+0.003 mm stops the check. The 24.1 mm limit, 350 ms sampling limit and
+full one-second stationary window remain in force. No new motor frames
+are permitted. The [replay](../tests/test_arrival_rebound.py) separates
+the recorded samples from the synthetic tail. The hardware stopped
+recording before the full dwell could be observed.
+
+The `after_arrival` helper accepts only this interrupted stage and three
+subsequent pinned records. The protected files must be less than 30
+minutes old. Its single command is `MMU_LOAD TOOL=2 RESTORE=0`. It
+requires a new operator authorization, cold homing and current evidence
+of the same stationary compressed arrival both before parking and over
+the bucket. It cannot cut, retract, send a feed stage or clear the lock.
+Only the guarded extruder grip and purge remain, with stock PRINT refills
+and one exit to IDLE. A final OUTPUT confirmation and a new pinned
+check are required to report Loaded. Completion across two permits is a
+recovery, and leaves an uninterrupted cycle to be demonstrated.
 
 ## Attended geared unload, reload and purge
 

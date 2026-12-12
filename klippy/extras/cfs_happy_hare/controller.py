@@ -18,7 +18,7 @@ from .protocol import CfsError
 from .read_first import MOTION_LOCKED, ReactorClock, ReadFirstCfs, valid_uid, valid_version
 from .rewind_check import check_rewind_start
 from .rewind_operator import AttendedSupervisor, RewindOperator
-from .slot3_trial import OPERATIONS, Slot3Trial
+from .slot3_trial import MMU_STEPS, OPERATIONS, Slot3Trial
 from .toolhead_config import ToolheadConfig
 from .unit import ExternalCfsUnit, Path, Selection
 
@@ -220,7 +220,8 @@ class CfsReadOnlyController:
 
     def _dispatch_cycle_command(self, line, unit):
         trial = self._slot3_trial
-        if (trial is None or trial.state != "running" or trial._operation != "MMU_CYCLE"
+        if (trial is None or trial.state != "running" or trial._operation not in MMU_STEPS
+                or (trial._operation == "AFTER_ARRIVAL" and line != "MMU_LOAD TOOL=2 RESTORE=0")
                 or self._motion is not None or self._pending_filament is not None):
             raise CfsError(MOTION_LOCKED)
         trial._check_deadline()

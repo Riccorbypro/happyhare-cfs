@@ -33,6 +33,7 @@ from klippy.extras.cfs_happy_hare.slot3_rewind import RewindQualification
 from klippy.extras.cfs_happy_hare.slot3_trial import QualifiedSlot3Backend
 from klippy.extras.cfs_happy_hare.unit import Action, Extrusion
 from sim import CALIBRATION, PROFILE, Rig, SimTransport
+from test_arrival_recovery import arrival_record
 from test_mmu_cycle import history
 from test_read_first import Clock, Endpoint, REPLIES, TX, UID, VERSION
 
@@ -611,6 +612,131 @@ class PinnedLifecycleTests(unittest.TestCase):
                                  [] if fault in bad_start
                                  else [b"\x04\x00"] if fault == "lost_print"
                                  else [b"\x04\x00", b"\x00\x01"])
+
+    def test_single_load_from_stationary_arrival(self):
+        # Exercise the local client, proof, native dispatch, live sensor owners
+        # and actual recovery validator together. All I/O ends in this fixture.
+        with patch.object(sys, "path", [str(EXAMPLE.parents[1] / "tools"), *sys.path]):
+            import cfs_load_operator as helper
+        for fault in ("none", "wheel", "neutral", "lost_after_park", "no_grip", "abort"):
+            with self.subTest(fault=fault), TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
+                record = arrival_record()
+                source = Path(home) / "cycle.json"
+                files = [("cycle.json", dict(complete=False, mmu=record["mmu"]))]
+                files.extend(zip(("after-stage6-0.json", "after-stage6-1.json", "settled-after-exit.json"),
+                                 record["checks"]))
+                for name, data in files:
+                    path = Path(home) / name
+                    path.write_text(json.dumps(data))
+                    path.chmod(0o600)
+                os.utime(source, (record["recorded"], record["recorded"]))
+                p = FixturePrinter(pinned=True, ttg_map=(0, 1, 2, 3), unit_options=(
+                    "hardware_backend: klippy\nk1_purge_bucket: True\nsafe_z: 40\nsafe_y: 285\n"
+                    "toolhead_runout_pin: !ToolHead:PC14\ncutter_pin: ToolHead:PC13\n"
+                    "toolhead_sensor: toolhead_sensor\ncutter_button: Cutter\n"
+                    "cut_start_position: 39, 290\ncut_position: 39, 302\npurge_position: 188, 303.5\n"),
+                    extra_config=("\n[filament_switch_sensor toolhead_sensor]\nswitch_pin: !ToolHead:PC14\n"
+                                  "[gcode_button Cutter]\npin: ToolHead:PC13\n"))
+                pos, moves, heat = [153., 153., 3., 0.], [], []
+                box = Rig().box
+                box.uid, box.version = UID, VERSION
+                box.inlet_mask, box.connected_mask, box.buffer_state = 15, 4, int(fault != "neutral")
+                box.wheel_position = record["checks"][-1]["reading"]["wheel"] + (.01 if fault == "wheel" else 0)
+                sensor = dict(filament_detected=True, enabled=True, smart=False)
+                p.objects["filament_switch_sensor toolhead_sensor"] = SimpleNamespace(
+                    get_status=lambda now: sensor, runout_helper=SimpleNamespace(sensor_enabled=True, min_event_systime=0.))
+                p.objects["gcode_button Cutter"] = SimpleNamespace(get_status=lambda now: {"state": "RELEASED"})
+                p.gcode.register_command("SET_FILAMENT_SENSOR", lambda cmd: sensor.update(smart=bool(cmd.get_int("SMART"))))
+                hot = dict(temperature=35., target=0.)
+                def set_temp(value):
+                    self.assertIn(value, (0., 260.))
+                    heat.append(value)
+                    hot.update(target=value, temperature=value or hot["temperature"])
+                heater = SimpleNamespace(set_temp=set_temp, can_extrude=True,
+                                         get_temp=lambda now: (hot["temperature"], hot["target"]))
+                def move(target, speed):
+                    old_e = pos[3]
+                    for i, value in enumerate(target):
+                        if value is not None:
+                            pos[i] = value
+                    self.assertEqual(pos[2], 40.)
+                    if pos[3] == old_e:
+                        moves.append(tuple(pos[:3]))
+                        if fault == "lost_after_park" and pos[1] == 303.5:
+                            sensor["filament_detected"] = False
+                            p.send_event("filament:runout", p.clock.now(), "toolhead_sensor")
+                        return
+                    self.assertEqual(pos[:3], [188.,303.5,40.])
+                    self.assertTrue(0 < pos[3] - old_e <= 2.)
+                    self.assertEqual(hot["target"], 260.)
+                    p.clock.time += (pos[3] - old_e) / speed
+                    if not box.print_enabled:
+                        if fault != "no_grip":
+                            box.buffer_state = 0
+                    elif (pos[3] - 1) % 27 == 0:
+                        box.wheel_position -= 27
+                        box.buffer_state = 1
+                    else:
+                        box.buffer_state = 0
+                p.objects["toolhead"] = SimpleNamespace(get_position=lambda: pos, manual_move=move,
+                    get_status=lambda now: dict(homed_axes="xyz", axis_minimum=(-2.,-2.,-10.),
+                                                axis_maximum=(306.5,306.,300.)),
+                    wait_moves=lambda: None, get_extruder=lambda: p.objects["extruder"])
+                for name, state in (("extruder",hot), ("heater_bed",dict(target=0.)),
+                                    ("idle_timeout",dict(state="Ready")), ("print_stats",dict(state="standby"))):
+                    p.objects[name] = SimpleNamespace(get_status=lambda now, s=state: s)
+                p.objects["extruder"].get_heater = lambda: heater
+                p.ready()
+                port = MotionPort(box.handle)
+                p.mmu.hardware.opener = port.open
+                def query(sock, name, params=None, **kwargs):
+                    if name == "objects/query":
+                        return dict(status={"mmu": p.mmu.get_status(0), "extruder": hot, "heater_bed": dict(target=0.),
+                            "pause_resume": dict(is_paused=p.pause.is_paused), "print_stats": dict(state="standby"),
+                            "virtual_sdcard": dict(file_path=None, is_active=False), "webhooks": dict(state="ready"),
+                            "motion_report": dict(live_velocity=0.,live_extruder_velocity=0.)})
+                    return p.webhooks.request(name, **(params or {}))
+                def observe():
+                    prompt = p.webhooks.request("cfs_rewind/stop_prompt")
+                    if prompt["pending"]:
+                        self.assertEqual(prompt["stage"], "OUTPUT")
+                        self.assertEqual((pos, hot["target"]), ([188.,285.,40.,150.], 0.))
+                        args = SimpleNamespace(klippy_socket=None, action="confirm", after_arrival=True, mmu_cycle=False,
+                            stage="OUTPUT", challenge=prompt["challenge"], answer="ABORT" if fault == "abort" else "PURGED")
+                        self.assertTrue(helper._operator_prompt(args)["accepted"])
+                    p.clock.callback = observe
+                p.clock.callback = observe
+                with (patch.object(helper, "_preflight"), patch.object(helper, "assert_released"),
+                      patch.object(helper, "query", side_effect=query)):
+                    def run():
+                        return helper.run_local(None, "AFTER_ARRIVAL", from_arrival=source, watching_both_stops=True)
+                    if fault == "none":
+                        mmu = run()
+                        self.assertEqual(mmu["cfs_load"]["cycle"]["commands"], [LOAD])
+                        self.assertAlmostEqual(prior_wheel(json.dumps(dict(recorded=time.time(),mmu=mmu)),
+                                                          p.mmu.hardware.layout), box.wheel_position, places=3)
+                        self.assertEqual((mmu["filament"], mmu["tool"], mmu["gate"]), ("Loaded", 2, 2))
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            run()
+                        self.assertEqual(p.mmu.get_status(0)["filament"], "Unknown")
+                    with self.assertRaisesRegex(RuntimeError, "already been consumed"):
+                        run()
+                self.assertEqual(port.closed, len(port.opened))
+                self.assertTrue(p.mmu.get_status(0)["motion_locked"])
+                self.assertFalse(sensor["smart"] or hot["target"] or box.print_enabled)
+                allowed = (0xA2, 0x14, Command.BUFFER_STATE, Command.MEASURING_WHEEL, Command.FILAMENT_SENSORS,
+                           Command.BOX_STATE, Command.BOX_MODE)
+                self.assertTrue(all(frame.function in allowed for frame in port.frames))
+                modes = [frame.data for frame in port.frames if frame.function == Command.BOX_MODE]
+                self.assertEqual(modes, [b"\x04\x00", b"\x00\x01"] if fault in ("none", "abort") else [])
+                expected = [(153.,153.,40.), (188.,153.,40.), (188.,303.5,40.)]
+                if fault in ("neutral", "wheel"):
+                    self.assertFalse(heat or moves)
+                elif fault in ("none", "abort"):
+                    self.assertEqual(moves, expected + [(188.,285.,40.)])
+                else:
+                    self.assertEqual(moves, expected)
 
     def test_paired_mmu_commands(self):
         self._roundtrip_cases(paired=True, faults=("none", "no_cutoff", "bad_history", "stale_wheel",

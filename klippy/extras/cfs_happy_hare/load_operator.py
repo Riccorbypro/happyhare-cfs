@@ -14,6 +14,7 @@ from .protocol import CfsError, Session
 from .read_first import ADDRESS, INITIAL_QUIET, REPLY_TIMEOUT
 from .rewind_operator import AttendedSupervisor
 from .slot3_rewind import STOPPED_SPAN_MM
+from .slot3_trial import MMU_STEPS
 from .unit import Action, Extrusion, Path, Selection
 
 
@@ -31,11 +32,11 @@ PROFILE = WireProfile(REPLY_TIMEOUT, 6., (0, 0, 0, 0, 0))
 # (1042.5 mm) and initial pull (24.09 mm), rounded up. These diagnostic
 # thresholds cannot stop an in-flight drive. The operator owns the cutoff.
 MAX_FEED_MM = 1043.
-SETTLING = SettlingLimits(STOPPED_SPAN_MM, 2.5, 24.1)
+SETTLING = SettlingLimits(STOPPED_SPAN_MM, 2.5, 24.1, rebound_seconds=1.5)
 PETG_TARGET = 260.
 NOZZLE_RECORDS = {"NOZZLE": "grip_record", "CONTINUE": "stopped_record", "PRIME": "refill_record"}
 CYCLE_STEPS = {"ROUNDTRIP": "LOADED_AT_CUTOFF", "AFTER_PULL": "QUIET_AT_CUTOFF",
-               "MMU_CYCLE": "LOADED_AT_CUTOFF"}
+               **dict.fromkeys(MMU_STEPS, "LOADED_AT_CUTOFF")}
 
 
 class _LoadDriver(_TrialDriver):
@@ -164,11 +165,17 @@ class AttendedLoad:
                         or not 0 < self._status("extruder")["temperature"] <= 50.):
                     raise CfsError("Round trip requires a fresh cold controller with PC14 occupied")
                 self.pull = None
-                if op == "MMU_CYCLE":
-                    from .mmu_cycle import prior_wheel
+                if op in MMU_STEPS:
                     if request.get_str("supervision") != "WATCHING_BOTH_STOPS":
                         raise CfsError("The continuous cycle requires supervision at both stops")
-                    self.starting_wheel = prior_wheel(request.get_str("loaded_record"), host.hardware.layout)
+                    if op == "AFTER_ARRIVAL":
+                        from .arrival_recovery import recover_arrival
+                        self.cycle, self.result, self.starting_wheel = recover_arrival(
+                            request.get_str("arrival_record"), host.hardware.layout)
+                        self.inlets = 15
+                    else:
+                        from .mmu_cycle import prior_wheel
+                        self.starting_wheel = prior_wheel(request.get_str("loaded_record"), host.hardware.layout)
                 elif op == "AFTER_PULL":
                     self.pull = require_pull(request.get_str("pull_record"), host.hardware.layout)
                 else:
@@ -189,7 +196,8 @@ class AttendedLoad:
                   or self.clock.now() - self.arrived_at > 600.):
                 raise CfsError("A recent compressed, settled arrival is required")
             self.issued = self.clock.now()
-            deadline = self.issued + (930. if op in CYCLE_STEPS else {"ARRIVAL": 42., "GRIP": 190.}.get(op, 320.))
+            timeout = 930. if op in CYCLE_STEPS else 320.
+            deadline = self.issued + {"ARRIVAL": 42., "GRIP": 190., "AFTER_ARRIVAL": 570.}.get(op, timeout)
             permit = host._offer_slot3_trial(op, self, deadline=deadline)
             if self.refilled or op in CYCLE_STEPS:
                 self._witness_proof = request.get_str("proof")
@@ -205,9 +213,12 @@ class AttendedLoad:
         try:
             with host.gcode.get_mutex():
                 host._require_slot3_host_idle()
+                operation = request.get_str("operation", "MMU_CYCLE")
+                if operation not in MMU_STEPS:
+                    raise CfsError("Expected a reserved Happy Hare command")
                 self._cycle_client = request.get_client_connection()
                 try:
-                    host._slot3_trial.run("MMU_CYCLE", request.get_str("permit", ""))
+                    host._slot3_trial.run(operation, request.get_str("permit", ""))
                 finally:
                     self._cycle_client = None
         except (CfsError, OSError, ImportError, host.gcode.error) as error:
@@ -226,9 +237,9 @@ class AttendedLoad:
         if op in CYCLE_STEPS:
             from .roundtrip import round_trip
             try:
-                if op == "MMU_CYCLE":
+                if op in MMU_STEPS:
                     from .mmu_cycle import SupervisedCycle
-                    return SupervisedCycle(self, adapter, deadline).run()
+                    return SupervisedCycle(self, adapter, deadline, after_arrival=op == "AFTER_ARRIVAL").run()
                 return round_trip(self, adapter, deadline)
             finally:
                 self._witness_proof = None

@@ -22,7 +22,8 @@ else:
 OPERATIONS = {"ARRIVAL": ("CLEAR_AT_CUTOFF", 50), "GRIP": ("QUIET_AT_CUTOFF", 210),
               "NOZZLE": ("AT_CUTOFF", 350), "CONTINUE": ("AT_CUTOFF", 350), "PRIME": ("AT_CUTOFF", 350),
               "ROUNDTRIP": ("LOADED_AT_CUTOFF", 960), "AFTER_PULL": ("QUIET_AT_CUTOFF", 960),
-              "MMU_CYCLE": ("LOADED_AT_CUTOFF", 960)}
+              "MMU_CYCLE": ("LOADED_AT_CUTOFF", 960), "AFTER_ARRIVAL": ("LOADED_AT_CUTOFF", 600)}
+CYCLE_ENDPOINT_OPERATIONS = ("MMU_CYCLE", "AFTER_ARRIVAL")
 ROUNDTRIP_STAGES = ("START", "FINISH", "ARRIVAL")
 OBSERVATIONS = (*ROUNDTRIP_STAGES, "OUTPUT")
 MMU_FIELDS = ["cfs_load", "filament", "tool", "gate", "ttg_map", "motion_locked",
@@ -206,11 +207,50 @@ def _check_cycle(mmu, *, historical=False):
         raise ValueError("Expected a complete slot 3 unload, reload and idle stop with the cutter released")
 
 
+def _after_arrival(path, recorded, failure):
+    """Only a completed stage 6 interrupted during its stationary check can continue."""
+    if not isinstance(failure, dict) or failure.get("complete") is not False:
+        raise ValueError("Expected the original failed MMU cycle record")
+    mmu = failure["mmu"]
+    load, levels = mmu["cfs_load"], mmu["cfs_sensor_levels"]
+    cycle = load["cycle"]
+    replies = [event for event in load["trace"] if event["event"] == "stage6_reply"]
+    if not (mmu["motion_locked"] is True and mmu["cfs_serial_open"] is False
+            and mmu["cfs_slot3_trial"] == "failed" and mmu["filament"] == "Unknown"
+            and mmu["reason_for_pause"] == "Slot 3 settling deadline elapsed before confirmation"
+            and levels["toolhead_runout_pin"] is True and levels["cutter_pin"] is False
+            and cycle["stage"] == "feed" and cycle["cleared"] is True
+            and cycle["commands"] == ["MMU_UNLOAD RESTORE=0", "MMU_LOAD TOOL=2 RESTORE=0"]
+            and load["arrival"] == load["grip"] == load["nozzle"] == {}
+            and len(replies) == 1 and replies[0]["valid"] is True and replies[0]["raw"] == ""):
+        raise ValueError("Expected the slot 3 stage 6 settling timeout before grip or purge")
+
+    checks = []
+    previous = recorded
+    for name in ("after-stage6-0.json", "after-stage6-1.json", "settled-after-exit.json"):
+        _, check = _private_record(path.with_name(name))
+        watch, reading = check["printer"]["cfs_pc14_watch"], check["reading"]
+        edges = watch["edges"]
+        if not (time.time() - 1800. <= recorded <= previous < check["recorded"] <= time.time()
+                and _stationary_slot3(reading, (1,))
+                and watch["available"] is True and watch["level"] is True and watch["edge_count"] == 2
+                and len(edges) == 2 and all(len(edge) == 2 and isfinite(edge[0]) for edge in edges)
+                and edges[0][0] < edges[1][0] and edges[0][1] is False and edges[1][1] is True
+                and all(sample["printer"]["cfs_pc14_watch"]["edges"] == edges
+                        and abs(sample["reading"]["wheel"] - reading["wheel"]) <= .003 for sample in checks)):
+            raise ValueError(f"Expected a subsequent stationary slot 3 check with unchanged PC14 in {name}")
+        previous = check["recorded"]
+        checks.append(check)
+    return dict(recorded=recorded, mmu=mmu, checks=checks)
+
+
 def _load_record(path, operation):
     if operation == "MMU_CYCLE":
         recorded, mmu = _private_record(path, cycle_history=True)
     else:
         recorded, mmu = _private_record(path)
+    if operation == "AFTER_ARRIVAL":
+        return json.dumps(_after_arrival(path, recorded, mmu), allow_nan=False)
     if not isinstance(mmu, dict) or not isinstance(mmu.get("cfs_load"), dict):
         raise ValueError("Expected the original MMU JSON from the load helper")
     record = {"recorded": recorded, "mmu": mmu}
@@ -264,17 +304,19 @@ def _consume(path):
 
 
 def run_local(sock, operation, *, from_grip=None, from_stopped_test=None, from_refill=None, from_prime=None,
-              from_pull=None, from_cycle=None, watching_both_stops=False):
+              from_pull=None, from_cycle=None, from_arrival=None, watching_both_stops=False):
     confirmation, timeout = OPERATIONS[operation]
     params = {"operation": operation, "confirmation": confirmation}
-    if operation == "MMU_CYCLE":
-        if watching_both_stops is not True or from_cycle is None:
-            raise ValueError("MMU_CYCLE requires a previous cycle record and continuous supervision at both stops")
+    if operation in CYCLE_ENDPOINT_OPERATIONS:
+        source = from_cycle if operation == "MMU_CYCLE" else from_arrival
+        if watching_both_stops is not True or source is None:
+            raise ValueError(f"{operation} requires a previous cycle record and continuous supervision at both stops")
         params["supervision"] = "WATCHING_BOTH_STOPS"
     device = _preflight(sock, operation)
     sources = {"NOZZLE": ("grip_record", from_grip), "CONTINUE": ("stopped_record", from_stopped_test),
                "PRIME": ("refill_record", from_refill), "ROUNDTRIP": ("loaded_record", from_prime),
-               "AFTER_PULL": ("pull_record", from_pull), "MMU_CYCLE": ("loaded_record", from_cycle)}
+               "AFTER_PULL": ("pull_record", from_pull), "MMU_CYCLE": ("loaded_record", from_cycle),
+               "AFTER_ARRIVAL": ("arrival_record", from_arrival)}
     nozzle_move = operation in sources
     if nozzle_move:
         key, source = sources[operation]
@@ -296,8 +338,11 @@ def run_local(sock, operation, *, from_grip=None, from_stopped_test=None, from_r
             raise RuntimeError("Malformed attended load permit")
         if nozzle_move:
             _consume(used)
-        if operation == "MMU_CYCLE":
-            reply = query(sock, "cfs_load/run_cycle", {"permit": result["permit"]}, timeout=timeout)
+        if operation in CYCLE_ENDPOINT_OPERATIONS:
+            dispatch = {"permit": result["permit"]}
+            if operation == "AFTER_ARRIVAL":
+                dispatch["operation"] = operation
+            reply = query(sock, "cfs_load/run_cycle", dispatch, timeout=timeout)
             if not isinstance(reply, dict) or reply.get("complete") is not True:
                 reason = reply.get("reason") if isinstance(reply, dict) else None
                 raise RuntimeError(reason or "Klippy did not confirm completion of the MMU cycle")
@@ -317,7 +362,7 @@ def run_local(sock, operation, *, from_grip=None, from_stopped_test=None, from_r
                 or state["mmu"]["cfs_load"]["nozzle"].get("idle_verified") is not True
                 or not all(abs(velocities[k]) < 1.e-12 for k in ("live_velocity", "live_extruder_velocity"))):
             raise RuntimeError("Nozzle operation did not finish idle")
-    if operation == "MMU_CYCLE":
+    if operation in CYCLE_ENDPOINT_OPERATIONS:
         _check_cycle(state["mmu"])
     return state["mmu"]
 
@@ -333,10 +378,10 @@ def _operator_prompt(args):
         return {k: prompt[k] for k in ("pending", "stage", "challenge", "seconds_remaining")}
     if not pending or (prompt["stage"], prompt["challenge"]) != (args.stage, args.challenge):
         return {"accepted": False}
-    if args.mmu_cycle:
+    if args.mmu_cycle or args.after_arrival:
         if args.stage != "OUTPUT" or args.answer not in ("PURGED", "ABORT"):
             return {"accepted": False}
-        suffix = "mmu_cycle"
+        suffix = "after_arrival" if args.after_arrival else "mmu_cycle"
     else:
         if args.stage not in ROUNDTRIP_STAGES or args.answer not in ("STOPPED", "ABORT"):
             return {"accepted": False}
@@ -361,6 +406,7 @@ def main():
     selector = confirm.add_mutually_exclusive_group()
     selector.add_argument("--after-pull", action="store_true", help="Use only the active AFTER_PULL credential")
     selector.add_argument("--mmu-cycle", action="store_true", help="Confirm final output or abort an MMU cycle")
+    selector.add_argument("--after-arrival", action="store_true", help="Confirm final output or abort AFTER_ARRIVAL")
     for operation, (confirmation, _) in OPERATIONS.items():
         sub = actions.add_parser(operation.lower(), allow_abbrev=False)
         sub.add_argument("--" + confirmation.lower().replace("_", "-"), action="store_true", required=True)
@@ -380,9 +426,13 @@ def main():
         if operation == "MMU_CYCLE":
             sub.add_argument("--from-cycle", type=Path, required=True,
                              help="Private MMU JSON saved by a completed after_pull or mmu_cycle")
+        if operation == "AFTER_ARRIVAL":
+            sub.add_argument("--from-arrival", type=Path, required=True,
+                             help="Failed MMU cycle JSON beside the three stationary stage 6 observations")
+        if operation in CYCLE_ENDPOINT_OPERATIONS:
             sub.add_argument("--watching-both-stops", action="store_true", required=True,
                              help="Confirm continuous supervision at the printer stop and CFS power cutoff")
-        sub.add_argument("--output", type=Path, required=operation == "MMU_CYCLE",
+        sub.add_argument("--output", type=Path, required=operation in CYCLE_ENDPOINT_OPERATIONS,
                          help="Write the resulting MMU status to a new JSON file")
     args = parser.parse_args()
     output = None
@@ -400,16 +450,17 @@ def main():
                                from_prime=getattr(args, "from_prime", None),
                                from_pull=getattr(args, "from_pull", None),
                                from_cycle=getattr(args, "from_cycle", None),
+                               from_arrival=getattr(args, "from_arrival", None),
                                watching_both_stops=getattr(args, "watching_both_stops", False))
             code = 0
         except (OSError, RuntimeError, ValueError, TypeError, KeyError, IndexError) as error:
-            if args.action in ("nozzle", "continue", "prime", "roundtrip", "after_pull", "mmu_cycle"):
+            if args.action in ("nozzle", "continue", "prime", "roundtrip", "after_pull", "mmu_cycle", "after_arrival"):
                 print("If autonomous feed may still be active, cut CFS power immediately.", file=sys.stderr, flush=True)
             print(f"Attended {args.action} stopped. Check the printer before any further action. {error}",
                   file=sys.stderr, flush=True)
             # A failed RPC can still have moved filament. Retrieve observations only.
             status = _status(args.klippy_socket)["mmu"]
-            if args.action == "mmu_cycle":
+            if args.action.upper() in CYCLE_ENDPOINT_OPERATIONS:
                 # An ambiguous reply must not create reusable cycle evidence.
                 status = {"complete": False, "mmu": status}
             code = 1

@@ -14,6 +14,7 @@ from .unit import Calibration, ExternalCfsUnit, Mechanism, Path, Selection
 
 
 LOAD_STEPS = ("ARRIVAL", "GRIP", "NOZZLE", "CONTINUE", "PRIME", "ROUNDTRIP", "AFTER_PULL")
+MMU_STEPS = ("MMU_CYCLE", "AFTER_ARRIVAL")
 OPERATIONS = ("UNLOAD", "CYCLE", "REWIND", *LOAD_STEPS)
 
 
@@ -59,9 +60,9 @@ class Slot3Trial:
                 or (operation == "GRIP" and not following_arrival)):
             raise CfsError("A slot 3 permit cannot be issued again in this Klippy session")
         # The paired MMU commands have a private, mutex-held entry only.
-        if operation not in OPERATIONS and operation != "MMU_CYCLE":
+        if operation not in OPERATIONS + MMU_STEPS:
             raise CfsError("Unknown slot 3 operation")
-        if (operation in LOAD_STEPS or operation == "MMU_CYCLE") and backend is not self.host._attended_load:
+        if operation in LOAD_STEPS + MMU_STEPS and backend is not self.host._attended_load:
             raise CfsError("The load requires the local attended supervisor")
         if operation == "REWIND" and backend.rewind is None:
             raise CfsError("The slot 3 rewind requires qualified PC14-only evidence and an independent cutoff")
@@ -135,7 +136,7 @@ class Slot3Trial:
 
     def _run_operation(self):
         backend = self._backend
-        if self._operation in LOAD_STEPS or self._operation == "MMU_CYCLE":
+        if self._operation in LOAD_STEPS + MMU_STEPS:
             backend.run(self._operation, self._deadline)
             self._check_deadline()
             return

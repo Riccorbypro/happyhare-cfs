@@ -33,6 +33,8 @@ _STAGE6_MAX_POLL_AGE = 0.25
 _WHEEL_DWELL = 1.0
 _WHEEL_POLL_INTERVAL = 0.1
 _WHEEL_MAX_SAMPLE_GAP = 0.35
+_REBOUND_QUIET_SECONDS = 0.5
+_REBOUND_MAX_MM = 0.05
 
 
 def _require_interlock(interlock):
@@ -45,6 +47,7 @@ class SettlingLimits:
     stationary_band_mm: float
     max_arrival_seconds: float
     max_travel_mm: float
+    rebound_seconds: float = 0.
 
     def __post_init__(self):
         if (not all(isfinite(value) for value in (self.stationary_band_mm, self.max_arrival_seconds,
@@ -53,6 +56,10 @@ class SettlingLimits:
                 or self.max_arrival_seconds <= _WHEEL_DWELL):
             raise ValueError("Settling needs a finite travel cap above the stationary band "
                              "and an arrival deadline longer than the dwell")
+        if (not 0 <= self.rebound_seconds <= 1.5
+                or (self.rebound_seconds and (self.stationary_band_mm > .003
+                    or self.max_arrival_seconds > 2.5 or self.max_travel_mm > 24.1))):
+            raise ValueError("Passive rebound checks require the bounded slot 3 arrival profile")
 
 
 class _ArrivalTrace:
@@ -188,7 +195,7 @@ class _EncoderArrivalUnit(ExternalCfsUnit):
         last_stage5 = [sample for sample in trace.events if sample["event"] == "stage5_reply"]
         # Once forward progress and a fresh PC14 are confirmed, finish the
         # active feed promptly. Trace quality must not delay that handoff.
-        deadline = edge + limits.max_arrival_seconds
+        deadline = arrival_deadline = edge + limits.max_arrival_seconds
         previous = last_stage5[-1]["time"]
         trace.deadline = min(deadline, previous + _WHEEL_MAX_SAMPLE_GAP)
         self.driver.feed(gate, Feed.CAPTURE)
@@ -206,7 +213,11 @@ class _EncoderArrivalUnit(ExternalCfsUnit):
         if high - low >= limits.max_travel_mm:
             raise CfsError("Slot 3 wheel reached the arrival travel cap before stage 6")
 
+        # The driver rejects any invalid CAPTURE reply. The transport is now
+        # read-only. A longer dwell must never extend CAPTURE or allow a retry.
         window = deque()
+        compressed = True
+        rebound_anchor = None
         while True:
             wheel = self.driver.wheel_position()
             sampled = trace.events[-1]["time"]
@@ -216,6 +227,14 @@ class _EncoderArrivalUnit(ExternalCfsUnit):
             reverse = max(reverse, wheel - low)
             if high - low >= limits.max_travel_mm:
                 raise CfsError("Slot 3 wheel reached the arrival travel cap after stage 6")
+            if rebound_anchor is not None:
+                # Forward feed decreases the reading. Bound cumulative changes
+                # from admission, not just adjacent sample differences.
+                if rebound_peak - wheel > limits.stationary_band_mm:
+                    raise CfsError("Renewed advance during passive slot 3 rebound")
+                rebound_peak = max(rebound_peak, wheel)
+                if reverse > _REBOUND_MAX_MM or wheel - rebound_anchor > limits.stationary_band_mm:
+                    raise CfsError("Excessive recoil during passive slot 3 rebound")
             trace.deadline = min(deadline, sampled + _WHEEL_MAX_SAMPLE_GAP)
             self._check_pc14(arrival)
             hub_mask = self.driver.connection_mask()
@@ -224,6 +243,9 @@ class _EncoderArrivalUnit(ExternalCfsUnit):
                 raise CfsError("Slot 3 hub presence was lost or another slot appeared after stage 6")
             buffer_state = self.driver.buffer_state()
             trace.record("buffer_state", value=buffer_state)
+            compressed = compressed and buffer_state == 1
+            if rebound_anchor is not None and not compressed:
+                raise CfsError("Compression lost during passive slot 3 rebound")
             self._check_pc14(arrival)
             if self.clock.now() >= trace.deadline:
                 raise CfsError("Slot 3 settling deadline elapsed before confirmation")
@@ -246,7 +268,19 @@ class _EncoderArrivalUnit(ExternalCfsUnit):
                     "max_reverse_excursion_mm": reverse,
                     "wheel_span_mm": high - low,
                 }
+                if rebound_anchor is not None:
+                    self.settling_report["rebound_seconds"] = max(0., self.clock.now() - arrival_deadline)
                 return
+            # Allow for one gap to the next wheel reply and a second for
+            # its hub/buffer replies. Decide on a complete poll before those
+            # reads could straddle the original deadline. Neither gap grows.
+            if (limits.rebound_seconds and rebound_anchor is None and compressed
+                    and sampled + 2 * _WHEEL_MAX_SAMPLE_GAP >= arrival_deadline
+                    and sampled - stable_since >= _REBOUND_QUIET_SECONDS and reverse <= _REBOUND_MAX_MM):
+                rebound_anchor, rebound_peak = wheel, max(positions)
+                deadline = arrival_deadline + limits.rebound_seconds
+                trace.deadline = min(deadline, sampled + _WHEEL_MAX_SAMPLE_GAP)
+                trace.record("passive_rebound", wheel=wheel, quiet_seconds=sampled-stable_since)
             self.clock.wait_until(min(trace.deadline, sampled + _WHEEL_POLL_INTERVAL))
             if self.clock.now() >= deadline:
                 raise CfsError("Slot 3 filament did not settle before the PC14 deadline")

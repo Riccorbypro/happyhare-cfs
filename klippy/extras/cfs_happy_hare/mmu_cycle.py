@@ -8,7 +8,7 @@ from .load_operator import MAX_FEED_MM, PROFILE
 from .nozzle_trial import NozzleDriver, NozzleSerial, PRIME_TOTAL, REFILL_LIMIT
 from .protocol import CfsError
 from .read_first import REPLY_TIMEOUT
-from .roundtrip import (Observation, _UnloadSerial, _connected, _print_job_runout,
+from .roundtrip import (Observation, _UnloadSerial, _connected, _grip_and_purge, _print_job_runout,
                         _prompt, _reload, _route, _source, _unload)
 from .slot3_rewind import MAX_SAMPLE_GAP, POLL_SECONDS, QUIET_SECONDS, STOPPED_SPAN_MM
 from .unit import Path, Selection
@@ -38,8 +38,10 @@ def prior_wheel(record, layout):
     cycle, arrival, nozzle = load["cycle"], load["arrival"], load["nozzle"]
     after_pull = (mmu["filament"] == "Unknown" and cycle.get("continued") is True
                   and mmu["tool"] == mmu["gate"] == -1)
+    recovered = (cycle.get("after_arrival") is True and cycle.get("previous_commands") == [UNLOAD, LOAD]
+                 and cycle.get("commands") == [LOAD] and arrival.get("settled_after_deadline") is True)
     paired = (mmu["filament"] == "Loaded" and mmu["tool"] == mmu["gate"] == 2
-              and cycle.get("output_confirmed") is True and cycle.get("commands") == [UNLOAD, LOAD])
+              and cycle.get("output_confirmed") is True and (cycle.get("commands") == [UNLOAD, LOAD] or recovered))
     if not ((after_pull or paired) and mmu["cfs_slot3_trial"] == "complete"
             and cycle["stage"] == "complete" and cycle["cleared"] is True
             and all(cycle[k] is True for k in ("released_before_cut", "full_depth", "released_after_cut"))
@@ -69,10 +71,14 @@ class SupervisedCycle:
     continuously supervises the independent printer and CFS stops.
     """
 
-    def __init__(self, owner, adapter, deadline):
+    def __init__(self, owner, adapter, deadline, *, after_arrival=False):
         self.owner, self.host = owner, owner.host
         self.adapter, self.deadline = adapter, deadline
         self.report = owner.cycle
+        self.after_arrival = after_arrival
+        if after_arrival:
+            self.report.update(previous_commands=self.report["commands"], previous_windows=self.report["windows"],
+                               after_arrival=True, stage="occupied")
         self.report.update(commands=[], windows={}, hub_idle_confirmed=False)
 
     def _window(self, name, driver, wheel, hub, buffers, *, tolerance=STOPPED_SPAN_MM):
@@ -105,11 +111,11 @@ class SupervisedCycle:
                         Observation.ARRIVAL: (4, (1,))}[stage]
         self._window(stage.name, driver, wheel, hub, buffers)
 
-    def _read_loaded(self, name, wheel, **kwargs):
+    def _read_loaded(self, name, wheel, *, buffer=0, **kwargs):
         owner, hw = self.owner, self.host.hardware
         # Never arm PRINT on this independent pinned connection.
         with _connected(owner, NozzleSerial(hw.path, owner.clock, owner._active, hw.opener)) as session:
-            return self._window(name, NozzleDriver(session, PROFILE), wheel, 4, (0,), **kwargs)
+            return self._window(name, NozzleDriver(session, PROFILE), wheel, 4, (buffer,), **kwargs)
 
     def run(self):
         owner, host = self.owner, self.host
@@ -124,16 +130,21 @@ class SupervisedCycle:
                 not lo <= value <= hi for point in (layout.cut_start_position, layout.cut_position)
                 for value, lo, hi in zip(point, geometry["axis_minimum"], geometry["axis_maximum"])):
             raise CfsError("Check the starting position and cutter clearance before the cycle")
-        self.baseline = self._read_loaded("initial", owner.starting_wheel, tolerance=.05)
+        if self.after_arrival:
+            self.baseline = self._read_loaded("held", owner.starting_wheel, buffer=1)
+        else:
+            self.baseline = self._read_loaded("initial", owner.starting_wheel, tolerance=.05)
         with _print_job_runout(owner):
-            host.commit(LOADED)
-            host._dispatch_cycle_command(UNLOAD, self)
-            owner._active()
-            if host.selection != EMPTY or self.report["commands"] != [UNLOAD]:
-                raise CfsError("MMU_UNLOAD did not commit a clear path")
+            if not self.after_arrival:
+                host.commit(LOADED)
+                host._dispatch_cycle_command(UNLOAD, self)
+                owner._active()
+                if host.selection != EMPTY or self.report["commands"] != [UNLOAD]:
+                    raise CfsError("MMU_UNLOAD did not commit a clear path")
             host._dispatch_cycle_command(LOAD, self)
         owner._active()
-        if self.report["commands"] != [UNLOAD, LOAD] or self.report["stage"] != "exited":
+        expected = [LOAD] if self.after_arrival else [UNLOAD, LOAD]
+        if self.report["commands"] != expected or self.report["stage"] != "exited":
             raise CfsError("MMU_LOAD did not finish the purge and exit")
         # Ask for physical output only once the sequence has finished. A G-code
         # acknowledgement cannot establish nozzle delivery or hopper return.
@@ -144,7 +155,7 @@ class SupervisedCycle:
         host.commit(LOADED)
 
     def unload(self, *, restore):
-        if restore or self.host.selection != LOADED or self.report["commands"]:
+        if self.after_arrival or restore or self.host.selection != LOADED or self.report["commands"]:
             raise CfsError("Expected one slot 3 unload without position restore")
         self.report["commands"].append(UNLOAD)
         owner = self.owner
@@ -159,13 +170,24 @@ class SupervisedCycle:
     def load(self, tool, *, purge, restore):
         owner = self.owner
         owner._active()
-        if (tool != 2 or self.host.ttg_map[tool] != 2 or not purge or restore or self.host.selection != EMPTY
-                or self.report["commands"] != [UNLOAD] or self.report.get("cleared") is not True
-                or owner.clear_checkpoint is None or owner.filament.level is not False
-                or owner.filament.edges_after(owner.clear_checkpoint)):
-            raise CfsError("Expected immediate slot 3 load from the verified empty path")
-        self.report["commands"].append(LOAD)
-        _reload(owner, self.adapter, self.deadline, check_boundary=self._boundary)
+        if tool != 2 or self.host.ttg_map[tool] != 2 or not purge or restore:
+            raise CfsError("Only a slot 3 load with purge and no restore is allowed")
+        if self.after_arrival:
+            if (self.report["commands"] or self.host.selection != Selection(Path.UNKNOWN)
+                    or owner.result.get("settled_after_deadline") is not True or owner.checkpoint is None
+                    or owner.filament.level is not True or owner.filament.edges_after(owner.checkpoint)):
+                raise CfsError("The verified arrival is no longer available")
+            self.report["commands"].append(LOAD)
+            self.adapter.park_for_load(self.deadline)
+            owner.parked = tuple(owner.head.get_position()[:3])
+            _grip_and_purge(owner, self.adapter, self.deadline, check_boundary=self._boundary)
+        else:
+            if (self.host.selection != EMPTY or self.report["commands"] != [UNLOAD]
+                    or self.report.get("cleared") is not True or owner.clear_checkpoint is None
+                    or owner.filament.level is not False or owner.filament.edges_after(owner.clear_checkpoint)):
+                raise CfsError("Expected immediate slot 3 load from the verified empty path")
+            self.report["commands"].append(LOAD)
+            _reload(owner, self.adapter, self.deadline, check_boundary=self._boundary)
         if not _full_prime(owner.grip, owner.nozzle):
             raise CfsError("The slot 3 purge was incomplete or not neutral")
         self.report["stage"] = "exited"

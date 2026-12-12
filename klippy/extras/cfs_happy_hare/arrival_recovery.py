@@ -1,0 +1,181 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Read-only validation of Johnny's interrupted MMU_CYCLE at slot 3 arrival."""
+
+from math import isfinite
+import time
+
+from .arrival_trial import _REBOUND_MAX_MM, _REBOUND_QUIET_SECONDS, _STAGE6_MAX_POLL_AGE
+from .driver import Driver
+from .load_operator import MAX_FEED_MM, SETTLING
+from .mmu_cycle import LOAD, UNLOAD
+from .protocol import CfsError
+from .roundtrip import _source
+from .slot3_rewind import MAX_SAMPLE_GAP, QUIET_SECONDS, STOPPED_SPAN_MM
+
+
+_FAULT = "Slot 3 settling deadline elapsed before confirmation"
+_CYCLE_FIELDS = {
+    "stage", "commands", "windows", "hub_idle_confirmed", "baseline", "released_before_cut",
+    "full_depth", "released_after_cut", "start_seconds", "start_wheel", "start_mm", "start_settle",
+    "gear_release_mm", "finish_seconds", "finish_wheel", "finish_mm", "finish_settle", "cleared",
+}
+
+
+def _number(value):
+    if type(value) not in (float, int) or not isfinite(value):
+        raise CfsError("Invalid slot 3 evidence measurement")
+    return value
+
+
+def _failed(mmu):
+    levels = mmu["cfs_sensor_levels"]
+    if not (mmu["motion_locked"] is True and mmu["cfs_serial_open"] is False
+            and mmu["filament"] == "Unknown" and mmu["tool"] == mmu["gate"] == -1
+            and mmu["cfs_slot3_trial"] == "failed" and mmu["reason_for_pause"] == _FAULT
+            and levels["toolhead_runout_pin"] is True and levels["cutter_pin"] is False
+            and levels.get("bypass_runout_pin", False) is False):
+        raise CfsError("Expected the failed slot 3 settling check with PC14 still present")
+
+
+def _unloaded(cycle):
+    base, pull, parked = (_number(cycle[key]) for key in ("baseline", "start_wheel", "finish_wheel"))
+    windows = cycle["windows"]
+    if not (set(cycle) == _CYCLE_FIELDS and cycle["stage"] == "feed"
+            and cycle["commands"] == [UNLOAD, LOAD] and cycle["hub_idle_confirmed"] is False
+            and all(cycle[key] is True for key in ("released_before_cut", "full_depth",
+                                                  "released_after_cut", "cleared"))
+            and 0 < _number(cycle["start_seconds"]) <= 7. and 0 < _number(cycle["finish_seconds"]) <= 30.
+            and 1. <= _number(cycle["start_mm"]) == pull-base <= 32.
+            and cycle["gear_release_mm"] == 12. and 950. <= cycle["finish_mm"] == parked-pull <= 1120.
+            and set(windows) == {"initial", "before_cut", "START", "FINISH"}):
+        raise CfsError("Incomplete or repeated slot 3 geared unload")
+    for key, expected in (("initial", base), ("before_cut", base), ("START", pull), ("FINISH", parked)):
+        window = windows[key]
+        if not (_number(window["seconds"]) >= QUIET_SECONDS and 0 <= window["span_mm"] <= STOPPED_SPAN_MM
+                and abs(_number(window["wheel"]) - expected) <= STOPPED_SPAN_MM):
+            raise CfsError("Inconsistent slot 3 unload window")
+    for key, expected in (("start_settle", pull), ("finish_settle", parked)):
+        settle = cycle[key]
+        if not (settle["wheel"] == expected and 0 < settle["max_gap_seconds"] <= MAX_SAMPLE_GAP
+                and QUIET_SECONDS <= settle["quiet_seconds"] <= settle["seconds"] <= 12.
+                and 0 <= settle["span_mm"] <= STOPPED_SPAN_MM):
+            raise CfsError("Missing settled slot 3 retract endpoint")
+    return parked
+
+
+def _later_checks(data, trace_start, edge):
+    checks, previous, now = data["checks"], _number(data["recorded"]), time.time()
+    if not isinstance(checks, list) or len(checks) != 3:
+        raise CfsError("Expected three pinned slot 3 checks")
+    cleared = None
+    wheels = []
+    for check, y in zip(checks, (303.5, 303.5, 285.)):
+        printer, reading = check["printer"], check["reading"]
+        _failed(printer["mmu"])
+        when, watch = _number(check["recorded"]), printer["cfs_pc14_watch"]
+        edges = watch["edges"]
+        if not (previous < when <= now and watch["available"] is True and watch["level"] is True
+                and watch["edge_count"] == len(edges) == 2 and len(edges[0]) == len(edges[1]) == 2
+                and edges[0][1] is False and edges[1][1] is True and edges[1][0] == edge
+                and 0 < _number(edges[0][0]) < trace_start and (cleared is None or edges[0][0] == cleared)):
+            raise CfsError("Stale check or inconsistent slot 3 PC14 history")
+        previous, cleared = when, edges[0][0]
+        if not (printer["toolhead"]["position"] == [188., y, 40., -12.]
+                and 0 < _number(printer["extruder"]["temperature"]) <= 270.
+                and printer["extruder"]["target"] == printer["heater_bed"]["target"] == 0.
+                and reading["permit"] == "failed" and reading["slot3_path_present"] is True
+                and reading["pc14_present"] is True and reading["inlet_mask"] == 15
+                and reading["hub_mask"] == 4 and _number(reading["buffer"]) == 1
+                and _number(reading["wheel_span"]) == 0.):
+            raise CfsError("Changed route, heat, toolhead or wheel during slot 3 checks")
+        wheels.append(_number(reading["wheel"]))
+    return wheels
+
+
+def _sample(event):
+    raw = event["raw"]
+    position = _number(event["position_mm"])
+    if len(raw) != 8 or Driver._decode_wheel(bytes.fromhex(raw)) != position:
+        raise CfsError("Inconsistent slot 3 encoder bytes")
+    return position
+
+
+def _arrival(data, trace, parked):
+    # Only this interrupted capture is eligible. Its last stage-5 poll was
+    # already in flight when the MCU timestamped the PC14 rising edge.
+    feed_events = ["baseline", "start_reply", "prepare_reply"] + ["stage5_reply"] * 102
+    expected = (feed_events + ["pc14_edge", "stage6_write", "stage6_reply"]
+                + ["wheel_reply", "hub_mask", "buffer_state"] * 23)
+    if [e["event"] for e in trace] != expected:
+        raise CfsError("Incomplete or out-of-order slot 3 feed trace")
+    baseline, start, prepare = trace[:3]
+    polls = trace[3:len(feed_events)]
+    switch, write, reply, *tail = trace[len(feed_events):]
+    edge, origin = _number(switch["time"]), _number(baseline["wheel"])
+    times = [_number(e["time"]) for e in trace if e is not switch]
+    if not (times[0] > 0 and all(a < b for a, b in zip(times, times[1:]))
+            and baseline["inlets"] == 15 and baseline["buffer"] == 2
+            and abs(origin - parked) <= STOPPED_SPAN_MM and start["raw"] == "00" and prepare["raw"] == ""
+            and switch["present"] is True and polls[-2]["time"] <= edge < polls[-1]["time"]
+            and write["time"] - polls[-1]["time"] < _STAGE6_MAX_POLL_AGE
+            and reply["valid"] is True and reply["raw"] == ""):
+        raise CfsError("Invalid slot 3 feed, PC14 or stage-6 reply")
+    samples = tail[::3]
+    samples_at = [e["time"] for e in [prepare, *polls, *samples]]
+    deadline = edge + SETTLING.max_arrival_seconds
+    if not (all(b-a <= MAX_SAMPLE_GAP for a, b in zip(samples_at, samples_at[1:]))
+            and all(status["time"] - sample["time"] <= MAX_SAMPLE_GAP for sample, status in zip(samples, tail[2::3]))
+            and samples[-1]["time"] < deadline <= tail[-1]["time"]
+            and all(e["value"] == 4 for e in tail[1::3]) and all(_number(e["value"]) == 1 for e in tail[2::3])):
+        raise CfsError("Unexpected slot 3 timing, hub or compression during settling")
+    feed, after = list(map(_sample, polls)), list(map(_sample, samples))
+    readings = _later_checks(data, times[0], edge)
+    # The measured wheel advanced for two post-6 readings, then relaxed
+    # monotonically by about 0.03 mm. No renewed advance is eligible.
+    pre_edge, low = feed[-2], after[1]
+    forward = [origin, *feed, *after[:2]]
+    end = after[1:] + readings
+    held = [after[-1], *readings]
+    if not (all(a > b for a, b in zip(forward, forward[1:]))
+            and 0 < origin-low <= MAX_FEED_MM and 0 < pre_edge-low < SETTLING.max_travel_mm
+            and all(a <= b for a, b in zip(after[1:], after[2:]))
+            and min(end) == low and max(end)-low <= _REBOUND_MAX_MM
+            and max(held)-min(held) <= STOPPED_SPAN_MM):
+        raise CfsError("Unexpected slot 3 travel or rebound after arrival")
+    # A full quiet second in any *completed* poll would have ended this
+    # operation successfully. Require the recorded partial dwell at timeout.
+    first = 1
+    for i in range(1, len(samples)):
+        while after[i]-after[first] > STOPPED_SPAN_MM:
+            first += 1
+        dwell = samples[i]["time"] - samples[first]["time"]
+        if i < len(samples)-1 and dwell >= QUIET_SECONDS:
+            raise CfsError("Recorded wheel already settled before the reported timeout")
+    if dwell < _REBOUND_QUIET_SECONDS:
+        raise CfsError("Missing partial quiet window at the slot 3 settling deadline")
+    # A check_rewind_start reading covers one full quiet second. The three
+    # later windows do not establish continuous sampling since the timeout.
+    wheel = readings[-1]
+    return dict(stage6_completed=True, pc14="present", hub_mask="0x04", buffer_state=1,
+                wheel=wheel, forward_mm=origin-wheel, hub_idle_confirmed=False,
+                settled_after_deadline=True, stable_since_seconds_from_pc14=None,
+                wheel_settled_seconds=QUIET_SECONDS, settled_span_mm=max(readings)-min(readings),
+                max_forward_mm_from_last_pre_edge_sample=pre_edge-low,
+                max_reverse_excursion_mm=max(end)-low, wheel_span_mm=pre_edge-low,
+                parked=(188., 303.5, 40.))
+
+
+def recover_arrival(record, layout):
+    """Return prior evidence only. The caller must recheck the current path."""
+    try:
+        data = _source(record, layout)
+        mmu = data["mmu"]
+        _failed(mmu)
+        load = mmu["cfs_load"]
+        if not (load["motion_attempted"] is True and load["arrival"] == load["grip"] == load["nozzle"] == {}):
+            raise CfsError("Expected a stopped slot 3 feed before grip or nozzle motion")
+        cycle = load["cycle"]
+        arrival = _arrival(data, load["trace"], _unloaded(cycle))
+        return cycle.copy(), arrival, arrival["wheel"]
+    except (AttributeError, IndexError, KeyError, OverflowError, TypeError, ValueError) as error:
+        raise CfsError("Malformed slot 3 arrival evidence") from error

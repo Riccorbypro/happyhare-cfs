@@ -395,7 +395,6 @@ class _ReloadSerial(_TrialSerial):
 
 
 def _reload(owner, adapter, deadline, *, check_boundary=None):
-    hw, clock = owner.host.hardware, owner.clock
     owner._active()
     adapter._require_parked(deadline)
     owner.cycle["stage"] = "feed"
@@ -404,6 +403,14 @@ def _reload(owner, adapter, deadline, *, check_boundary=None):
         owner._arrival(_LoadDriver(session, PROFILE, owner.trace))
     if check_boundary is None:
         _prompt(owner, Observation.ARRIVAL, deadline)
+    _grip_and_purge(owner, adapter, deadline, check_boundary=check_boundary)
+
+
+def _grip_and_purge(owner, adapter, deadline, *, check_boundary):
+    """From a separately confirmed, compressed arrival. No feed or retract transport."""
+    hw, clock = owner.host.hardware, owner.clock
+    owner._active()
+    adapter._require_parked(deadline)
     link = NozzleSerial(hw.path, clock, owner._active, hw.opener)
     with _connected(owner, link) as session:
         driver = NozzleDriver(session, PROFILE)

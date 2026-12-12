@@ -1,6 +1,6 @@
 # Manual Happy Hare commands on the original CFS
 
-**Offline tested.** This opt-in mode lets Fluidd and KlipperScreen Happy Hare
+**Supervised testing in progress.** This opt-in mode lets Fluidd and KlipperScreen Happy Hare
 Edition send normal Happy Hare commands. After initial empty-path verification,
 Load, Unload and Change Tool run without an operator helper, receipt file or
 per-move permit. A command can heat the nozzle and move the printer immediately.
@@ -181,6 +181,12 @@ E. It never automatically returns XY to the previous position.
   removes the overlay separately.
 
 ## Verification scope
+
+A supervised slot 3 test completed a hot cut, gear release and rewind.
+The normal reload reached the toolhead switch and received the stage 6
+reply. The encoder was still easing back at the settling deadline, so
+the driver paused before grip and purge. This leaves the path unknown.
+Do not repeat the feed into an occupied switch or declare it loaded.
 
 `tests/pinned_lifecycle.py` uses the actual patched Happy Hare dispatcher
 and pinned Kalico parser. Simulated hardware exercises all four material

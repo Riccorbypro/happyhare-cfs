@@ -11,7 +11,38 @@ With the default configuration, use the read-only controls and optional
 one-shot tests below. With an explicitly configured gate list, follow
 [normal Happy Hare commands](native-commands.md) instead. That mode uses
 the same native controls, adds empty-path setup and allows manual tool
-changes without the per-move operator client. It has offline coverage only.
+changes without the per-move operator client. A supervised single-gate
+test verified the hot cut and rewind. The subsequent load paused after
+arrival, before grip and purge. Cross-gate changes have offline coverage only.
+
+## Cancel in Fluidd
+
+[Fluidd's configuration check](https://github.com/fluidd-core/fluidd/blob/v1.38.2/src/store/printer/getters.ts#L1055-L1080)
+looks for a section named `[gcode_macro CANCEL_PRINT]` even if the printer
+already exposes a working command. The [example config](../config/cfs-read-only.cfg)
+includes this section. For an existing installation, update the controller
+first, then add the section once, outside any other section.
+
+```ini
+[gcode_macro CANCEL_PRINT]
+description: Cancel through Happy Hare without parking or restoring position
+rename_existing: _CFS_CANCEL_PRINT
+gcode:
+    _CFS_CANCEL_PRINT
+```
+
+Keep `[pause_resume]`. Remove other cancel macros and leave the alias and
+body exactly as shown. After Klippy connects, both names invoke the same
+guarded cancel handler. It cancels the virtual SD job, invalidates the
+native CFS path and leaves motion locked. It never parks, restores a
+position, retracts or starts a feed. A queued software cancel can be
+delayed. Keep both physical stops available for any supervised move.
+
+When the printer is idle and clear of the bucket, restart Klippy and
+reconnect Fluidd. Check the warning list and configuration without sending
+a cancel command to a printer in recovery. To roll back, remove this section
+before restoring an older controller. Older installations without this
+section still accept `CANCEL_PRINT`, but Fluidd can display the warning.
 
 ## Native Happy Hare controls
 

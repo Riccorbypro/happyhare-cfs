@@ -27,6 +27,8 @@ from .unit import ExternalCfsUnit, Path, Selection
 
 
 OVERRIDES = ("PAUSE", "RESUME", "CLEAR_PAUSE", "CANCEL_PRINT", "M24", "SDCARD_PRINT_FILE")
+CANCEL_ALIAS = "_CFS_CANCEL_PRINT"
+CANCEL_HELP = "Cancel through Happy Hare without parking or restoring position"
 READ_COMMANDS = ("CFS_READ", "MMU_STATUS", "MMU_CHANGE_TOOL", "T0", "T1", "T2", "T3")
 SLOT3_COMMAND = "CFS_SUPERVISED_TRIAL"
 REWIND_CHECK = "CFS_REWIND_CHECK"
@@ -124,12 +126,22 @@ class CfsReadOnlyController:
         if not config.has_section("pause_resume"):
             raise config.error("Read-only CFS requires [pause_resume]")
         protected = LOCKED_COMMANDS.union(OVERRIDES, READ_COMMANDS, FILAMENT_COMMANDS, GATE_COMMANDS,
-                                          (SLOT3_COMMAND, REWIND_CHECK, CONFIRM))
+                                          (SLOT3_COMMAND, REWIND_CHECK, CONFIRM, CANCEL_ALIAS))
+        cancel_macro = False
         for section in config.get_prefix_sections(""):
             name = section.get_name().upper()
             if name == "AFC" or name.startswith(("AFC_", "AFC ", "CREALITY_CFS", "CFS_KLIPPER")):
                 raise config.error(f"Disable [{section.get_name()}] before enabling Happy Hare CFS")
-            if name.startswith("GCODE_MACRO ") and name.split()[1] in protected:
+            if section.get_name() == "gcode_macro CANCEL_PRINT":
+                # Fluidd looks for this exact section even when Klippy already
+                # has the command. Only accept the literal pass-through.
+                if (section.get("rename_existing", None) != CANCEL_ALIAS
+                        or section.get("gcode", "").strip() != CANCEL_ALIAS):
+                    raise config.error(f"CANCEL_PRINT requires rename_existing and gcode set to {CANCEL_ALIAS}")
+                cancel_macro = True
+                continue
+            parts = name.split()
+            if len(parts) >= 2 and parts[0] == "GCODE_MACRO" and parts[1] in protected:
                 raise config.error(f"Disable [{section.get_name()}] for read-only CFS")
             if name.startswith("DELAYED_GCODE _MMU"):
                 raise config.error(f"Disable [{section.get_name()}] for read-only CFS")
@@ -197,6 +209,8 @@ class CfsReadOnlyController:
             self.printer.lookup_object("webhooks").register_endpoint("cfs_load/run_cycle", self._attended_load.run_cycle)
             self.printer.lookup_object("webhooks").register_endpoint("cfs_load/witness", self._attended_load.witness)
         self.printer.register_event_handler("klippy:connect", self.handle_connect)
+        if cancel_macro:
+            self.printer.register_event_handler("klippy:ready", self._bind_fluidd_cancel)
         self.printer.register_event_handler("klippy:disconnect", self.stop)
         self.printer.register_event_handler("klippy:shutdown", self.stop)
         self.printer.register_event_handler("gcode:request_restart", self.stop)
@@ -346,7 +360,15 @@ class CfsReadOnlyController:
             self.cancel, self.reject_motion, self.reject_motion,
         )):
             self.gcode.register_command(name, None)
-            self.gcode.register_command(name, handler, desc=MOTION_LOCKED)
+            self.gcode.register_command(name, handler, desc=CANCEL_HELP if name == "CANCEL_PRINT" else MOTION_LOCKED)
+
+    def _bind_fluidd_cancel(self):
+        # Kalico applies rename_existing on connect, in include order. Once
+        # every rename has run, neither spelling may reach raw pause_resume
+        # or execute a template changed by RELOAD_GCODE_MACROS.
+        for name in ("CANCEL_PRINT", CANCEL_ALIAS):
+            self.gcode.register_command(name, None)
+            self.gcode.register_command(name, self.cancel, desc=CANCEL_HELP)
 
     def pause_unknown(self, reason):
         if self.native:
@@ -384,6 +406,9 @@ class CfsReadOnlyController:
 
     def _cancel_slot3_trial(self):
         if self.native:
+            if self.native.empty_prompt:
+                self.native.empty_prompt = False
+                self.gcode.respond_info("action:prompt_end")
             self.native.invalidate()
         elif self.panel:
             self.panel.clear()

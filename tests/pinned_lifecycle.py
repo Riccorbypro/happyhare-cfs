@@ -23,7 +23,7 @@ from klippy import compat, configfile, gcode, reactor
 
 compat.install()
 
-from klippy.extras import mmu_machine, pause_resume
+from klippy.extras import gcode_macro, mmu_machine, pause_resume
 from klippy.extras.cfs_happy_hare.driver import Command, Retract
 from klippy.extras.cfs_happy_hare.fluidd_cycle import prior_path
 from klippy.extras.cfs_happy_hare.klippy_backend import KlippyHardwareBackend, KlippyToolhead
@@ -42,6 +42,7 @@ from test_read_first import Clock, Endpoint, REPLIES, TX, UID, VERSION
 
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "config/cfs-read-only.cfg"
+CANCEL_SECTION = "gcode_macro CANCEL_PRINT"
 
 
 class Webhooks:
@@ -111,7 +112,8 @@ class MotionPort:
 class FixturePrinter:
     config_error = configfile.error
 
-    def __init__(self, *, pinned=False, extra_config="", unit_options="", ttg_map=(2, 0, 3, 1)):
+    def __init__(self, *, pinned=False, extra_config="", unit_options="", ttg_map=(2, 0, 3, 1),
+                 cancel_macro="before"):
         self.handlers = {}
         self.clock = Clock()
         self.clock.mutex = nullcontext
@@ -134,14 +136,27 @@ class FixturePrinter:
         if pinned:
             content = content.replace("identity_mode: discover", "identity_mode: pinned")
             content += f"\nexpected_uid_hex: {UID.hex()}\nexpected_version_serial_hex: {VERSION.hex()}\n"
-        parser.read_string(content + "\n" + unit_options + "\n[pause_resume]\n" + extra_config)
+        parser.read_string(content + "\n" + unit_options + "\n[pause_resume]\n")
+        if cancel_macro is None:
+            parser.remove_section(CANCEL_SECTION)
+        if extra_config:
+            parser.read_string(extra_config)
         config = configfile.ConfigWrapper(self, parser, {}, "mmu_machine")
         # Native Klippy pause module first. Register handlers that would expose
         # any unexpected position save, restore, sync, print launch or motion.
         self.pause = self.objects["pause_resume"] = pause_resume.load_config(config.getsection("pause_resume"))
         for name in ("SAVE_GCODE_STATE", "RESTORE_GCODE_STATE", "G1", "M24", "SDCARD_PRINT_FILE"):
             self.gcode.register_command(name, self.unexpected_motion)
+
+        def load_cancel():
+            self.objects["gcode_macro"] = gcode_macro.load_config(config)
+            self.objects[CANCEL_SECTION] = gcode_macro.load_config_prefix(config.getsection(CANCEL_SECTION))
+
+        if cancel_macro == "before":
+            load_cancel()
         self.machine = self.objects["mmu_machine"] = mmu_machine.load_config(config)
+        if cancel_macro == "after":
+            load_cancel()
         self.mmu = self.lookup_object("mmu")
         self.endpoint = Endpoint(self.clock)
         self.mmu.cfs.opener = self.endpoint.open
@@ -160,6 +175,8 @@ class FixturePrinter:
         return self.clock
 
     def load_object(self, _config, name):
+        if name == "gcode_macro":
+            return self.objects[name]
         if name != "buttons":
             raise AssertionError(name)
         return SimpleNamespace(register_buttons=lambda pins, callback: self.buttons.update({tuple(pins): callback}))
@@ -965,6 +982,19 @@ class NativeCommandTests(unittest.TestCase):
         self.assertTrue(self.status()["motion_locked"])
         self.assertEqual((self.moves, self.writes, self.heat), ([], [], []))
 
+    def test_native_cancel_dismisses_only_its_own_empty_prompt(self):
+        self.run_code("MMU_RECOVER")
+        self.assertTrue(self.p.mmu.native.empty_prompt)
+        self.p.webhooks.endpoints["pause_resume/cancel"](None)
+        self.assertFalse(self.p.mmu.native.empty_prompt)
+        self.assertIn("// action:prompt_end", self.p.output)
+        self.p.gcode.respond_info("action:prompt_begin Another dialog")
+        self.p.output.clear()
+        self.run_code("_CFS_CANCEL_PRINT")
+        self.assertNotIn("// action:prompt_end", self.p.output)
+        self.assertEqual((self.moves, self.writes, self.heat), ([], [], []))
+        self.assertTrue(self.status()["motion_locked"])
+
     def test_native_cancel_during_active_feed(self):
         self.empty()
         queued = []
@@ -973,6 +1003,12 @@ class NativeCommandTests(unittest.TestCase):
         self.rejected("T0")
         self.assertEqual(queued, ["CANCEL_PRINT"])
         self.assertEqual([w[2] for w in self.writes if w[2] != 5], [0, 4, 6])
+        before = (list(self.writes), list(self.moves))
+        self.run_code(queued.pop())
+        self.assertEqual(self.status()["print_state"], "cancelled")
+        self.assertEqual(self.status()["filament"], "Unknown")
+        self.rejected("RESUME", "MMU_LOAD", "MMU_RECOVER LOADED=0")
+        self.assertEqual((self.writes, self.moves), before)
         self.assertEqual(self.heat, [])
         self.assertTrue(self.status()["cfs_faulted"])
         self.clean()
@@ -3497,6 +3533,39 @@ purge_position: 3, 200
             with self.subTest(name=name), self.assertRaisesRegex(configfile.error, "Disable"):
                 FixturePrinter(extra_config=f"\n[{name}]\n")
 
+    def test_fluidd_cancel_macro_order_and_legacy_configs(self):
+        for order in ("before", "after", None):
+            with self.subTest(order=order):
+                p = FixturePrinter(cancel_macro=order)
+                p.ready()
+                if order:
+                    # Even a subsequent template reload must not redirect cancel.
+                    p.objects[CANCEL_SECTION].template.reload("gcode", "G1 X99")
+                commands = ["CANCEL_PRINT", None] + (["_CFS_CANCEL_PRINT"] if order else [])
+                for command in commands:
+                    p.vsd.current_file = "printing"
+                    p.run("PAUSE")
+                    if command:
+                        p.run(command)
+                    else:
+                        p.webhooks.endpoints["pause_resume/cancel"](None)
+                    self.assertFalse(p.pause.is_paused)
+                    self.assertEqual(p.mmu.get_status(0)["print_state"], "cancelled")
+                    self.assertTrue(p.mmu.get_status(0)["motion_locked"])
+                self.assertEqual(p.vsd.calls, ["pause", "cancel"] * len(commands))
+                self.assertEqual(p.endpoint.opened, 0)
+
+    def test_fluidd_rejects_other_cancel_macros(self):
+        for alias, body in (("CANCEL_PRINT_BASE", "_CFS_CANCEL_PRINT"),
+                            ("_CFS_CANCEL_PRINT", "_CFS_CANCEL_PRINT\n    G1 Y300"),
+                            ("_CFS_CANCEL_PRINT", "_CFS_CANCEL_PRINT {rawparams}"),
+                            ("_CFS_CANCEL_PRINT", "RESTORE_GCODE_STATE NAME=PAUSE_STATE MOVE=1")):
+            with self.subTest(body=body), self.assertRaisesRegex(configfile.error, "CANCEL_PRINT"):
+                FixturePrinter(cancel_macro="after", extra_config=(
+                    f"[{CANCEL_SECTION}]\nrename_existing: {alias}\ngcode:\n    {body}\n"))
+        with self.assertRaisesRegex(configfile.error, "_CFS_CANCEL_PRINT"):
+            FixturePrinter(extra_config="[gcode_macro _CFS_CANCEL_PRINT]\ngcode: G1 X99\n")
+
     @unittest.skipUnless(os.environ.get("CFS_KALICO_DICTIONARY"), "Set CFS_KALICO_DICTIONARY for full Klippy startup")
     def test_full_klippy_starts_with_dummy_mcu_and_no_cfs_device(self):
         self._full_klippy(False)
@@ -3538,7 +3607,7 @@ max_accel: 300
             root = Path(temporary)
             config, commands = root / "printer.cfg", root / "commands.gcode"
             config.write_text(header + example, encoding="utf-8")
-            commands.write_text(script + "MMU_STATUS\nPAUSE\nMMU_STATUS\n", encoding="utf-8")
+            commands.write_text(script + "MMU_STATUS\nPAUSE\nMMU_STATUS\nCANCEL_PRINT\nMMU_STATUS\n", encoding="utf-8")
             result = subprocess.run([
                 sys.executable, "-m", "klippy", str(config),
                 "-d", os.environ["CFS_KALICO_DICTIONARY"],
@@ -3548,6 +3617,7 @@ max_accel: 300
             self.assertEqual(result.returncode, 0, log)
             self.assertIn("link=unread; print_state=ready", log)
             self.assertIn("link=unread; print_state=pause_locked", log)
+            self.assertIn("link=unread; print_state=cancelled", log)
             if panel:
                 self.assertNotIn("action:prompt_begin", log)
                 self.assertIn("map_saves=1", log)

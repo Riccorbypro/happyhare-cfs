@@ -587,6 +587,8 @@ class CfsReadOnlyController:
         # which supplies the confirmed path for all physical operations.
         confirmed = TOOL_GATE_UNKNOWN if selection.gate is None else selection.gate
         gate = confirmed if selection.gate is not None else panel.get("cfs_selected_gate", TOOL_GATE_UNKNOWN)
+        if self.native and self.native.current:
+            gate = panel["cfs_sensor_gate"]
         locked = self.locked()
         normal_serial_open = self.hardware is not None and self.hardware.motion_transport is not None
         label, position = {

@@ -269,6 +269,26 @@ class FluiddGateTests(unittest.TestCase):
                 self.assertEqual(self.status()["gate_status"], [-1]*4)
                 self.assertEqual((port.opened, port.closed, port.writes), (1, 1, list(GATE_REQUESTS)))
 
+    def test_fluidd_sensor_channel_without_selection(self):
+        # A strand may still occupy the hub after clearing the spool inlet.
+        for command, hub, gate, entry, exit_level in (
+            ("MMU_CHECK_GATES", 4, 2, False, True),
+            ("MMU_CHECK_GATE GATE=0", 4, 0, True, False),
+            ("MMU_CHECK_GATE ALL=1", 0, -1, None, None),
+        ):
+            port = self.port(inlet=9, hub=hub)
+            self.p.run(command)
+            status = self.status()
+            sensors = status["sensors"]
+            self.assertEqual(status["cfs_sensor_gate"], gate)
+            self.assertEqual((status["gate"], status["cfs_selected_gate"], status["cfs_confirmed_gate"]), (-1,)*3)
+            self.assertIs(sensors["mmu_pre_gate"], entry)
+            self.assertIs(sensors["mmu_entry"], entry)
+            self.assertIs(sensors["mmu_exit"], exit_level)
+            self.assertIs(sensors["mmu_gate"], bool(hub))
+            self.assertIs(sensors["mmu_shared_exit"], bool(hub))
+            self.assertEqual((port.closed, port.writes), (1, list(GATE_REQUESTS)))
+
     def test_fluidd_bad_refresh_discards_stale_occupancy(self):
         self.port()
         self.p.run("MMU_CHECK_GATE")
@@ -945,6 +965,98 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
         self.assertEqual(self.writes, [])
         self.run_code("MMU_LOAD")
         self.assertEqual((self.status()["tool"], self.status()["gate"]), (3, 2))
+        self.clean()
+
+    def test_native_sensor_views_during_mapped_load_change_and_unload(self):
+        def cycle():
+            self.empty()
+            self.run_code("MMU_LOAD TOOL=0")
+            self.run_code("MMU_CHANGE_TOOL TOOL=1")
+            self.run_code("MMU_UNLOAD")
+            self.clean()
+
+        cycle()
+        frames = list(self.port.frames)
+        self.setup_printer()
+        original = self.port.respond
+        seen = set()
+        idle_samples = {0: 0, 2: 0}
+
+        def observe(frame):
+            move = self.p.mmu.native.current
+            stage = move.cycle["stage"]
+            if (frame.function == Command.FEED and frame.data[1] == 5
+                    or frame.function == Command.RETRACT):
+                hub = None
+            elif stage == "purge" and move.nozzle.get("idle_ack"):
+                stage = "idle_check"
+                hub = True if idle_samples[move.gate] else None
+                if frame.function == Command.MEASURING_WHEEL:
+                    idle_samples[move.gate] += 1
+            elif stage == "gear_release" or (stage in ("grip", "purge") and self.hot["target"]):
+                hub = True
+            else:
+                return original(frame)
+            gate = move.gate
+            s = self.status()
+            seen.add((gate, stage))
+            self.assertTrue(s["motion_locked"])
+            self.assertEqual((s["filament"], s["tool"], s["cfs_confirmed_gate"]), ("Unknown", -1, -1))
+            self.assertEqual((s["gate"], s["cfs_sensor_gate"]), (gate, gate))
+            self.assertIsNone(self.p.mmu.panel.snapshot)
+            for name in ("mmu_pre_gate", "mmu_entry"):
+                self.assertIs(s["sensors"][name], True)
+            for name in ("mmu_gate", "mmu_exit", "mmu_shared_exit"):
+                self.assertIs(s["sensors"][name], hub)
+            if hub is None:
+                self.assertEqual(s["cfs_gates"], {})
+                self.assertIsNone(s["sensors"]["filament_compression"])
+            else:
+                self.assertEqual(s["gate_status"], [1, 0, 1, 0])
+                self.assertEqual(s["cfs_gates"]["hub_gate"], gate)
+                s["cfs_gates"]["inlet_present"][gate] = False
+                self.assertTrue(self.status()["sensors"]["mmu_pre_gate"])
+            return original(frame)
+
+        self.port.respond = observe
+        cycle()
+        self.assertEqual(seen, {(g, stage) for g in (0, 2)
+                                for stage in ("feed", "grip", "purge", "idle_check", "pull", "gear_release", "reel")})
+        self.assertEqual(self.port.frames, frames)
+        self.assertTrue(all(n > 1 for n in idle_samples.values()))
+        sensors = self.status()["sensors"]
+        self.assertIs(sensors["mmu_gate"], False)
+        self.assertIs(sensors["mmu_pre_gate"], True)
+        self.p.clock.time += 121.
+        self.assertIsNone(self.status()["sensors"]["mmu_pre_gate"])
+        self.assertIsNone(self.status()["sensors"]["mmu_gate"])
+
+    def test_native_sensor_readings_clear_on_warmup_wheel_fault(self):
+        self.setup_printer(gates="2")
+        self.empty()
+        self.assertEqual(self.status()["gate"], -1)
+        self.assertIs(self.status()["sensors"]["mmu_pre_gate"], True)
+        self.assertIs(self.status()["sensors"]["mmu_gate"], False)
+        original = self.port.respond
+        def drift(frame):
+            if self.hot["target"] and frame.function == Command.MEASURING_WHEEL:
+                s = self.status()
+                self.assertEqual(s["gate"], 2)
+                self.assertIs(s["sensors"]["mmu_gate"], True)
+                self.assertIs(s["sensors"]["filament_compression"], True)
+                self.box.wheel_position += .007
+            return original(frame)
+        self.port.respond = drift
+        self.rejected("MMU_LOAD TOOL=0")
+        s = self.status()
+        self.assertTrue(s["motion_locked"] and s["cfs_faulted"])
+        self.assertEqual((s["gate"], s["filament"], s["cfs_gates"]), (-1, "Unknown", {}))
+        self.assertIs(s["sensors"]["toolhead"], True)
+        self.assertIsNone(s["sensors"]["mmu_gate"])
+        self.assertIsNone(s["sensors"]["mmu_pre_gate"])
+        self.assertEqual(s["cfs_load"]["capture"]["phase"], "warmup")
+        self.assertGreater(s["cfs_load"]["capture_samples"][-1]["span_mm"], .003)
+        self.assertEqual((self.pos[3], self.hot["target"]), (66.5, 0.))
         self.clean()
 
     def test_native_mode_change_during_grip_heating(self):

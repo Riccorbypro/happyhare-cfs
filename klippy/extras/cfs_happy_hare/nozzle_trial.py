@@ -214,6 +214,7 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
     watch = (_RefillWatch(report, supervisor.start_buffer, fresh_load=previous == 0, gate=gate)
              if supervisor.refilled else None)
     guard = getattr(supervisor, "flowguard", None)
+    show_gates = getattr(supervisor, "show_gates", None)
     total = PRIME_TOTAL if watch else SENSOR_TO_NOZZLE + WITNESS_PRIME
     budget = total - supervisor.grip["extruded_mm"] - previous
     best = 0.
@@ -228,7 +229,8 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
             if driver.connection_mask() != mask or driver.inlet_mask() != supervisor.inlets:
                 raise CfsError(f"Slot {gate + 1} route changed in PRINT")
             state = driver.buffer_state()
-            progress = origin - driver.wheel_position()
+            wheel = driver.wheel_position()
+            progress = origin - wheel
             moved = report["commanded_mm"]
             now = clock.now()
             report["samples"].append(dict(t=now, buffer=state, forward_mm=progress, e=moved))
@@ -237,7 +239,10 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
                     raise CfsError(f"Gap in slot {gate + 1} refill observations")
                 supervisor._active()
                 last = now
-                if watch.observe(report["samples"][-1], window_start=start):
+                ready = watch.observe(report["samples"][-1], window_start=start)
+                if show_gates:
+                    show_gates(mask, state, wheel)
+                if ready:
                     return
                 clock.sleep(.05)
                 continue
@@ -323,6 +328,7 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
 def _idle_window(supervisor, driver, origin, peak, *, gate=2):
     """Allow bounded spring-back only in verified IDLE. End on a full quiet second."""
     clock, report = supervisor.clock, supervisor.nozzle
+    show_gates = getattr(supervisor, "show_gates", None)
     mask = slot_mask(gate)
     start = last = clock.now()
     stable = None
@@ -338,6 +344,8 @@ def _idle_window(supervisor, driver, origin, peak, *, gate=2):
         last = now
         if state == 2 or not -.003 <= wheel - (origin - peak) <= .25:
             raise CfsError("Unexpected tension or wheel travel in IDLE")
+        if show_gates:
+            show_gates(mask, state, wheel)
         if stable is None:
             stable, low, high = now, wheel, wheel
         low, high = min(low, wheel), max(high, wheel)

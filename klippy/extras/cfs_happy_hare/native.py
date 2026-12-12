@@ -270,6 +270,7 @@ class _NativeMove(AttendedLoad):
     def __init__(self, native, operation, old, tool, target):
         super().__init__(native.host)
         self.native, self.operation = native, operation
+        self.display = self.display_stage = None
         self.flowguard = self.host.flowguard
         self.destination, self.target = tool, target
         self.expected_map = tuple(self.host.ttg_map)
@@ -414,11 +415,29 @@ class _NativeMove(AttendedLoad):
             if not self.host.printer.is_shutdown():
                 move.cmd_G92(self.host.gcode.create_gcode_command("G92", "G92", {"E": str(e)}))
 
+    def show_gates(self, hub, buffer, wheel):
+        # Only called after the owner has checked both physical masks.
+        # This view cannot supply the recovery snapshot or path anchor.
+        self.display = self.host.panel.sample(dict(inlet_mask=self.expected_inlets, hub_mask=hub,
+                                                   buffer=buffer, wheel=wheel))
+        self.display_stage = self._sensor_stage()
+
+    def _sensor_stage(self):
+        if self.cycle["stage"] == "purge" and self.nozzle.get("idle_ack"):
+            return "idle_check"
+        return self.cycle["stage"]
+
+    def route_in_transition(self):
+        stage = self._sensor_stage()
+        return stage in ("feed", "pull", "reel", "idle_check") and stage != self.display_stage
+
     def _observe(self, driver, **kwargs):
         # Recheck IDLE throughout heating and immediately before grip steps.
         # prime() monitors PRINT separately after the one allowed mode change.
         driver.mode(0)
-        return super()._observe(driver, **kwargs)
+        state = super()._observe(driver, **kwargs)
+        self.show_gates(slot_mask(self.gate), state, self.observed_wheel)
+        return state
 
     def _clear(self):
         if (self.clear_checkpoint is None or self.filament.level is not False
@@ -428,7 +447,7 @@ class _NativeMove(AttendedLoad):
     def execute(self):
         adapter = KlippyToolhead(self.head, self.clock, self.host.hardware.layout, self.host.hardware.inputs,
                                  permit_motion=self._active, xy_speed=60., z_speed=10.)
-        cycle = SupervisedCycle(self, adapter, self.deadline)
+        cycle = SupervisedCycle(self, adapter, self.deadline, on_sample=self.show_gates)
         self.snapshot = cycle.snapshot
         cycle.check_geometry()
         reading = read_gates(self.host.hardware)
@@ -447,6 +466,7 @@ class _NativeMove(AttendedLoad):
             self.starting_wheel = self.prior_reading["wheel"]
         if abs(reading["wheel"] - self.starting_wheel) > STOPPED_SPAN_MM:
             raise CfsError("Encoder changed before CFS preflight")
+        self.display = self.host.panel.sample(reading)
         if self.loaded:
             cycle.baseline = cycle._read_loaded("initial", self.starting_wheel)
         else:

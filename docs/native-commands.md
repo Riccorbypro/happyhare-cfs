@@ -174,6 +174,14 @@ E. It never automatically returns XY to the previous position.
   `motion_locked`. During a transaction the previous path is hidden.
   Restart, a contradictory reading or an uncertain result leaves the path
   unknown. A missing destination alone preserves a rechecked source.
+* For a stop before or during grip, save `mmu.cfs_load` before restarting.
+  `capture` reports the phase, wheel anchor, span limit, prior extrusion
+  and attempted and completed millimetres of grip in the current call.
+  `capture_samples` retains up to 32 recent wheel readings, including the
+  reading that crossed the limit. Each includes the running low, high and
+  span. Buffer and heater values appear only when actually sampled.
+  Starting the nozzle phase replaces this history. The final grip result
+  and purge counters remain under `grip` and `nozzle`.
 * General slicer files, in-print tool changes,
   automatic runout substitution, bypass motion, skip options, gear sync
   and automatic position restore remain outside this mode. A G-code sender
@@ -187,7 +195,9 @@ E. It never automatically returns XY to the previous position.
 A supervised slot 3 test completed a hot cut, gear release and rewind.
 The normal reload reached the toolhead switch and received the stage 6
 reply. The encoder was still easing back at the settling deadline, so
-the driver paused before grip and purge. This leaves the path unknown.
+the driver paused before grip and purge. A later supervised load from
+an empty path passed arrival settling but exceeded the stationary wheel
+band during warmup, before any extruder step. Both stops leave the path unknown.
 Do not repeat the feed into an occupied switch or declare it loaded.
 
 `tests/pinned_lifecycle.py` uses the actual patched Happy Hare dispatcher

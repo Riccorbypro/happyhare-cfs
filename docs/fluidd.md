@@ -150,12 +150,31 @@ unloaded. Such an assertion cannot resolve an unknown path.
 
 ## Interpreting readings
 
+**Pre-gate** shows the inlet of one physical slot. **Gate** shows the shared
+hub. On Happy Hare KlipperScreen, the entry, per-slot exit and shared exit
+refer to the same two sensor banks. For example, a parked spool in slot 3
+with an empty hub should show Pre-gate on and Gate off when viewing gate 2.
+
+During a native load or unload the diagram follows the physical gate in use.
+A tool change shows the source during rewind and the destination during feed.
+While the box serves only encoder replies or is busy rewinding, the last
+fresh inlet reading remains visible. The hub and buffer are unknown until
+the controller reads them again. A blank or grey sensor means unavailable.
+The diagram uses existing checks and adds no serial requests.
+
+With no gate selected, a single-gate check such as `MMU_CHECK_GATE GATE=2`
+identifies the inlet to display. A check of all gates uses the occupied hub
+channel, or the sole enabled native gate if the hub is empty. If multiple
+gates are possible, select one to see its inlet. `mmu.cfs_sensor_gate`
+identifies the channel used by the diagram. These display choices leave
+Happy Hare's tool selection and motion permissions unchanged.
+
 Each occupied slot has an inlet or hub presence bit. A remaining strand may
 still be in the hub when its inlet is empty. Presence does not establish grip,
 clearance, motor idle or delivery at the nozzle. The CFS buffer reports
 neutral, compression or tension independently. The panel returns to unknown
-after 120 seconds, on restart, or when a check fails. Run another gate check
-for fresh readings. Investigate a failed identity or transport check before
+after 120 seconds, on restart, or when a check fails. When idle and clear
+of faults, run another gate check for fresh readings. Investigate a failed identity or transport check before
 restarting. A failed link stays locked.
 
 Moonraker exposes the sampled values under `mmu.cfs_gates`. The fields

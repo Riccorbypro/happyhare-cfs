@@ -104,8 +104,9 @@ class SupervisedCycle:
     continuously supervises the independent printer and CFS stops.
     """
 
-    def __init__(self, owner, adapter, deadline, *, after_arrival=False):
+    def __init__(self, owner, adapter, deadline, *, after_arrival=False, on_sample=None):
         self.owner, self.host = owner, owner.host
+        self.on_sample = on_sample
         self.adapter, self.deadline = adapter, deadline
         self.snapshot = {}
         self.report = owner.cycle
@@ -143,6 +144,8 @@ class SupervisedCycle:
             low, high = min(low, current), max(high, current)
             if high - low > STOPPED_SPAN_MM:
                 raise CfsError(f"Filament moved during {name}")
+            if self.on_sample:
+                self.on_sample(hub, buffer, current)
             if now - first >= QUIET_SECONDS:
                 self.owner._active()
                 self.snapshot.update(inlet_mask=self.owner.expected_inlets, hub_mask=hub, buffer=buffer, wheel=current)

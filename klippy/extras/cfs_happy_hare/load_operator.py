@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Independent, single-use permits for Johnny's supervised slot 3 load."""
 
+from collections import deque
 from dataclasses import dataclass
 from hmac import compare_digest
 from math import isfinite
@@ -93,6 +94,8 @@ class AttendedLoad:
         self.result = {}
         self.grip = {}
         self.grip_samples = []
+        self.capture = {}
+        self.capture_samples = deque(maxlen=32)
         self.nozzle = {}
         self.previous_e = 0
         self.start_buffer = None
@@ -112,6 +115,7 @@ class AttendedLoad:
     def status(self):
         return dict(arrival=self.result.copy(), grip=self.grip.copy(), cycle=self.cycle.copy(),
                     grip_samples=[point.copy() for point in self.grip_samples],
+                    capture=self.capture.copy(), capture_samples=[point.copy() for point in self.capture_samples],
                     nozzle={k: list(v) if k == "samples" else v for k, v in self.nozzle.items()},
                     trace=list(self.trace.events), motion_attempted=self.trace.motion_attempted)
 
@@ -368,27 +372,44 @@ class AttendedLoad:
         self.arrived_at = self.clock.now()
         self.result = dict(result, forward_mm=unit.origin - result["wheel"], parked=self.parked)
 
-    def _observe(self, driver, *, allow_tension=False, grip_e=None):
+    def _observe(self, driver, *, allow_tension=False, grip_e=None, capture=False):
         self._active()
         if driver.connection_mask() != slot_mask(self.gate) or driver.inlet_mask() != self.inlets:
             raise CfsError(f"Slot {self.gate + 1} route changed during capture")
         wheel = driver.wheel_position()
         self.observed_wheel = wheel
         self.low, self.high = min(self.low, wheel), max(self.high, wheel)
+        if capture or grip_e is not None:
+            sampled = self.clock.now()
+        if capture:
+            # Record the wheel before the limit check. Buffer and temperature
+            # belong to this sample only if their existing reads are reached.
+            self.capture["sample_count"] += 1
+            self.capture_samples.append(dict(t=sampled, phase=self.capture["phase"],
+                                             e=self.capture["completed_mm"], wheel=wheel,
+                                             low=self.low, high=self.high, span_mm=self.high-self.low))
         if grip_e is not None:
             # Preserve the actual failing sample. A later quiet endpoint
             # cannot establish either the peak or the direction of a pulse.
-            point = dict(t=self.clock.now(), e=grip_e, wheel=wheel, low=self.low, high=self.high)
+            point = dict(t=sampled, e=grip_e, wheel=wheel, low=self.low, high=self.high)
             self.grip_samples.append(point)
         if self.high - self.low > STOPPED_SPAN_MM:
             raise CfsError("CFS wheel changed during gear capture")
         state = driver.buffer_state()
+        if capture:
+            self.capture_samples[-1]["buffer"] = state
         if grip_e is not None:
             point["buffer"] = state
         self._active()
         if state == 2 and not allow_tension:
             raise CfsError("Buffer reached tension")
         return state
+
+    def _record_capture_heat(self, temp, target):
+        # Keep an invalid heater reading out of the JSON status as NaN/Inf.
+        point = self.capture_samples[-1]
+        for name, value in (("temperature", temp), ("target", target)):
+            point[name] = value if type(value) in (float, int) and isfinite(value) else None
 
     def _neutral_grip(self, driver, adapter, heater, deadline):
         """Draw from neutral in IDLE, stopping at the first sign of tension."""
@@ -402,7 +423,8 @@ class AttendedLoad:
         def sample():
             nonlocal low, high, worst
             driver.mode(0)
-            state = self._observe(driver, allow_tension=True, grip_e=self.grip.get("extruded_mm", previous))
+            state = self._observe(driver, allow_tension=True, grip_e=self.grip.get("extruded_mm", previous),
+                                  capture=True)
             if measured:
                 worst = max(worst, self.high - self.low)
                 low, high = min(low, self.low), max(high, self.high)
@@ -411,7 +433,8 @@ class AttendedLoad:
             if state not in (0, 2):
                 raise CfsError("Unexpected compression during neutral grip")
             temp, target = heater.get_temp(self.clock.now())
-            self.grip_samples[-1]["temperature"] = temp
+            self._record_capture_heat(temp, target)
+            self.grip_samples[-1]["temperature"] = self.capture_samples[-1]["temperature"]
             if not isfinite(temp) or abs(temp - PETG_TARGET) > 2. or target != PETG_TARGET:
                 raise CfsError("The PETG temperature left its capture band")
             return state, temp
@@ -424,7 +447,9 @@ class AttendedLoad:
                 # Compare the entire step and dwell to the last stationary
                 # sample. Retain a separate peak-to-peak bound across steps.
                 self.low = self.high = self.observed_wheel
+            self.capture["attempted_mm"] = step - previous
             adapter.execute(Action.CAPTURE_FIRST, Extrusion(1., 1.), deadline)
+            self.capture["completed_mm"] = step - previous
             self.grip = dict(extruded_mm=step, temperature=temp, neutral=False, neutral_to_tension=False)
             # Sample immediately, and again before moving. Only the final
             # step gets an extended wait for late buffer tension.
@@ -466,15 +491,25 @@ class AttendedLoad:
         expected = self.start_buffer if nozzle is not None else (0 if neutral_grip else 1)
         self.low = self.high = (self.anchor if nozzle is not None
                                 else self.cycle.get("grip_anchor", self.result["wheel"]))
+        # Local E counters describe only this capture call. A previous partial
+        # grip or nozzle test must never look like an E move during warmup.
+        prior = self.cycle.get("prior_draw_mm", self.cycle.get("partial_grip_mm", 0))
+        if nozzle is not None:
+            prior = self.previous_e + self.grip.get("extruded_mm", 0)
+        self.capture_samples.clear()
+        self.capture = dict(kind="nozzle" if nozzle is not None else "neutral_grip" if neutral_grip else "grip",
+                            phase="preheat", anchor=self.low, limit_mm=STOPPED_SPAN_MM, sample_count=0,
+                            prior_e_mm=prior, attempted_mm=0, completed_mm=0)
         heater = self.head.get_extruder().get_heater()
         for _ in range(6):
             if neutral_grip:
                 driver.mode(0)
-            if self._observe(driver, allow_tension=expected == 2) != expected:
+            if self._observe(driver, allow_tension=expected == 2, capture=True) != expected:
                 raise CfsError("Buffer changed before heating")
             self.clock.sleep(.2)
         self._active()
         try:
+            self.capture["phase"] = "warmup"
             self.heating = True
             heater.set_temp(self.heat_target)
             stable = None
@@ -483,10 +518,11 @@ class AttendedLoad:
             while True:
                 if neutral_grip:
                     driver.mode(0)
-                if self._observe(driver, allow_tension=expected == 2) != expected:
+                if self._observe(driver, allow_tension=expected == 2, capture=True) != expected:
                     raise CfsError("Buffer changed during heating")
                 now = self.clock.now()
                 temp, target = heater.get_temp(now)
+                self._record_capture_heat(temp, target)
                 if not isfinite(temp) or temp <= 0. or temp > self.heat_ceiling or target != self.heat_target:
                     raise CfsError("Unexpected hotend temperature or target")
                 if abs(temp - self.heat_target) > 2.:
@@ -503,22 +539,27 @@ class AttendedLoad:
                 self.clock.sleep(.25)
 
             if nozzle is not None:
+                self.capture["phase"] = "prime"
                 return prime(self, driver, nozzle, adapter, heater, deadline)
+            self.capture["phase"] = "grip"
             if neutral_grip:
                 return self._neutral_grip(driver, adapter, heater, deadline)
             for i in range(1, 6):
-                if self._observe(driver) != 1:
+                if self._observe(driver, capture=True) != 1:
                     raise CfsError("Lost compression before a capture step")
                 temp, target = heater.get_temp(self.clock.now())
+                self._record_capture_heat(temp, target)
                 if not isfinite(temp) or abs(temp - self.heat_target) > 2. or target != self.heat_target:
                     raise CfsError(f"The {self.material} temperature left its capture band")
+                self.capture["attempted_mm"] = i
                 adapter.execute(Action.CAPTURE_FIRST, Extrusion(1., 1.), deadline)
+                self.capture["completed_mm"] = i
                 self.grip = dict(extruded_mm=i, temperature=temp, neutral=False)
                 self.clock.sleep(.15)
-                if self._observe(driver) == 0:
+                if self._observe(driver, capture=True) == 0:
                     for _ in range(5):
                         self.clock.sleep(.1)
-                        if self._observe(driver) != 0:
+                        if self._observe(driver, capture=True) != 0:
                             raise CfsError("The neutral buffer indication was transient")
                     self.grip.update(neutral=True, wheel_span=self.high - self.low)
                     return

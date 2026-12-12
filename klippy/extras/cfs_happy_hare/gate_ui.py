@@ -222,13 +222,14 @@ class GatePanel:
                 if not quiet:
                     gcmd.respond_info(f"CFS slot {self.target+1} selected in the panel. Filament path unchanged.")
             elif command == "MMU_CHECK_GATE" or (command == "MMU_CHECK_GATES" and not keys):
+                checked_gate = None
                 if keys:
                     gcmd.get_int("QUIET", 0, minval=0, maxval=1)
                     if keys - {"QUIET"} == {"GATE"}:
-                        gcmd.get_int("GATE", minval=0, maxval=3)
+                        checked_gate = gcmd.get_int("GATE", minval=0, maxval=3)
                     elif keys - {"QUIET"} != {"ALL"} or gcmd.get("ALL") != "1":
                         raise CfsError("Choose one gate or check all gates")
-                self._check(gcmd)
+                self._check(gcmd, checked_gate)
             else:
                 raise CfsError("Use MMU_CHECK_GATE or MMU_CHECK_GATES without arguments")
         except (CfsError, OSError, ImportError) as error:
@@ -301,7 +302,7 @@ class GatePanel:
         if self.host.native:
             self.host.native.offer_empty(self.snapshot)
 
-    def _check(self, gcmd):
+    def _check(self, gcmd, checked_gate=None):
         self.snapshot = None
         try:
             reading = read_gates(self.host.hardware)
@@ -315,19 +316,24 @@ class GatePanel:
             self.clear()
             raise
         self.counts["checks"] += 1
+        if checked_gate is not None:
+            reading["checked_gate"] = checked_gate
         self.publish(reading)
         gcmd.respond_info(self.route())
         gcmd.respond_info(self.describe(self.host.reactor.monotonic()))
 
     def publish(self, reading):
+        self.snapshot = self.sample(reading)
+
+    def sample(self, reading):
         now = self.host.reactor.monotonic()
         inlet, hub = reading["inlet_mask"], reading["hub_mask"]
         # Occupied means a strand is detected at an inlet or in the hub.
         # A hub bit alone can be the tail of a spool. No bit proves grip.
-        self.snapshot = dict(reading, captured_at=now, expires_at=now+SNAPSHOT_SECONDS,
-                             inlet_present=[bool(inlet & (1 << i)) for i in range(4)],
-                             hub_gate=hub.bit_length()-1,
-                             buffer_name=("neutral", "compression", "tension")[reading["buffer"]])
+        return dict(reading, captured_at=now, expires_at=now+SNAPSHOT_SECONDS,
+                    inlet_present=[bool(inlet & (1 << i)) for i in range(4)],
+                    hub_gate=hub.bit_length()-1,
+                    buffer_name=("neutral", "compression", "tension")[reading["buffer"]])
 
     def describe(self, eventtime):
         reading = self.status(eventtime)["cfs_gates"]
@@ -342,21 +348,26 @@ class GatePanel:
 
     def status(self, eventtime):
         # Never open the adapter on a status subscription, restart or timer.
-        current = self.snapshot
+        native = self.host.native
+        move = native.current if native and not native.failed else None
+        current = move.display if move else self.snapshot
         if (self.host._motion is not None or not self._can_read()
                 or self.host.cfs.state not in ("unread", "matched")):
             current = None
         if current and not current["captured_at"] <= eventtime < current["expires_at"]:
             current = None
-        if current:
-            mask = current["inlet_mask"] | current["hub_mask"]
-            gates = [GATE_AVAILABLE if mask & (1 << i) else GATE_EMPTY for i in range(4)]
-            current = dict(current, inlet_present=current["inlet_present"].copy())
-        else:
-            gates = [GATE_UNKNOWN] * 4
         gate = self.host.selection.gate
         if gate is None:
             gate = self.target
+        if move and move.gate is not None:
+            gate = move.gate
+        # A checked channel or a single occupied hub can identify an inlet
+        # for the diagram without selecting a tool or claiming a loaded path.
+        if current and gate not in range(4):
+            gate = current.get("checked_gate", current["hub_gate"])
+            if gate not in range(4) and native and len(native.gates) == 1:
+                gate = native.gates[0]
+        gates = [GATE_UNKNOWN] * 4
         sensors = dict(mmu_pre_gate=None, mmu_gate=None, filament_compression=None, filament_tension=None)
         if "toolhead_runout_pin" in self.host.cfs_inputs:
             sensors["toolhead"] = self.host.cfs_inputs["toolhead_runout_pin"].level
@@ -366,6 +377,15 @@ class GatePanel:
         if current:
             if gate in range(4):
                 sensors["mmu_pre_gate"] = current["inlet_present"][gate]
+            if move and move.route_in_transition():
+                # Never carry a prior hub or buffer reading across a feed,
+                # retract or PRINT-to-IDLE transition.
+                gates = [GATE_AVAILABLE if present else GATE_UNKNOWN for present in current["inlet_present"]]
+                current = None
+        if current:
+            mask = current["inlet_mask"] | current["hub_mask"]
+            gates = [GATE_AVAILABLE if mask & (1 << i) else GATE_EMPTY for i in range(4)]
+            current = dict(current, inlet_present=current["inlet_present"].copy())
             sensors.update(mmu_gate=bool(current["hub_mask"]), filament_compression=current["buffer"] == 1,
                            filament_tension=current["buffer"] == 2)
             feedback = BUFFER_NAMES[current["buffer"]]
@@ -378,5 +398,6 @@ class GatePanel:
         sensors.update(mmu_entry=sensors["mmu_pre_gate"], mmu_shared_exit=sensors["mmu_gate"],
                        mmu_exit=bool(current["hub_mask"] & (1 << gate)) if current and gate in range(4) else None)
         return {"gate_status": gates, "cfs_gates": current or {}, "cfs_selected_gate": self.target,
+                "cfs_sensor_gate": gate,
                 "sensors": sensors, "sync_feedback_state": feedback, "spoolman_support": "off",
                 "cfs_counts": self.counts.copy()}

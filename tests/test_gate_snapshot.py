@@ -1,0 +1,139 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Exercise the one-shot gate check with split, scheduled, synthetic serial replies."""
+
+from struct import pack
+import unittest
+from unittest.mock import Mock
+
+from klippy.extras.cfs_happy_hare.gate_snapshot import read_gates
+from klippy.extras.cfs_happy_hare.protocol import CfsError, Frame
+from klippy.extras.cfs_happy_hare.read_first import ReadFirstCfs, ReadResult
+from test_read_first import Clock, Endpoint, TX, UID, VERSION
+
+
+INLET = Frame(1, 0xff, 8, bytes([0])).encode()
+BUFFER = Frame(1, 0xff, 5).encode()
+WHEEL = Frame(1, 0xff, 14, bytes([1])).encode()
+REQUESTS = (*TX[:2], INLET, TX[2], BUFFER, WHEEL, INLET, TX[2])
+
+
+class GatePort(Endpoint):
+    def write(self, data):
+        index = len(self.writes)
+        self.writes.append(data)
+        if self.closed or index >= len(REQUESTS) or data != REQUESTS[index]:
+            raise AssertionError("Unexpected serial dispatch")
+        if self.partial:
+            return len(data)-1
+        reply = self.replies[index]
+        if reply is not None:
+            self.pending.extend([(self.clock.now()+.01, reply[:4]), (self.clock.now()+.02, reply[4:])])
+        return len(data)
+
+
+class GateSnapshotTests(unittest.TestCase):
+    def fixture(self, inlet=15, hub=4, buffer=0):
+        clock = Clock()
+        masks = (bytes([inlet]), bytes([hub]))
+        payloads = (UID, VERSION, *masks, bytes([buffer]), pack(">f", -12.5), *masks)
+        port = GatePort(clock, [Frame(1, 0, wire[4], payload).encode() for wire, payload in zip(REQUESTS, payloads)])
+        return ReadFirstCfs(None, clock, "fixture", (UID, VERSION), opener=port.open), port
+
+    def test_raw_masks_with_all_routes_including_missing_inlet(self):
+        for inlet, hub, buffer in ((0, 0, 0), (1, 1, 1), (3, 2, 2), (11, 4, 0), (15, 8, 1)):
+            with self.subTest(inlet=inlet, hub=hub):
+                cfs, port = self.fixture(inlet, hub, buffer)
+                self.assertEqual((port.opened, port.writes), (0, []))
+                self.assertEqual(read_gates(cfs), dict(inlet_mask=inlet, hub_mask=hub, buffer=buffer, wheel=-12.5))
+                self.assertEqual(port.writes, list(REQUESTS))
+                self.assertEqual((port.opened, port.closed, cfs.transport), (1, 1, None))
+                self.assertEqual((cfs.state, cfs.result), ("unread", None))
+                with self.assertRaisesRegex(CfsError, "motion locked"):
+                    cfs.change_tool(0)
+
+    def test_serial_is_reserved_during_read_and_prior_handshake_is_preserved(self):
+        cfs, port = self.fixture()
+        previous = ReadResult(UID, VERSION, 0)
+        cfs.state, cfs.result = "matched", previous
+
+        def check_owner():
+            self.assertEqual(cfs.state, "reading")
+            self.assertIsNotNone(cfs.transport)
+            with self.assertRaises(CfsError):
+                read_gates(cfs)
+
+        cfs.clock.callback = check_owner
+        self.assertEqual(read_gates(cfs)["hub_mask"], 4)
+        self.assertEqual((port.opened, port.closed, cfs.state), (1, 1, "matched"))
+        self.assertIs(cfs.result, previous)
+
+    def test_ineligible_read_does_not_touch_the_bus(self):
+        for key, value in (("expected_identity", None), ("expected_identity", (UID, b"114-invalid")),
+                           ("state", "failed"), ("state", "stopped"), ("state", "reading"),
+                           ("motion_transport", object()), ("transport", object())):
+            with self.subTest(key=key, value=value):
+                cfs, port = self.fixture()
+                setattr(cfs, key, value)
+                with self.assertRaises(CfsError):
+                    read_gates(cfs)
+                self.assertIs(getattr(cfs, key), value)
+                self.assertEqual((port.opened, port.closed, port.writes), (0, 0, []))
+
+    def test_bad_identity_payloads_or_inconsistent_masks_fail_closed(self):
+        cases = ((0, UID[::-1]), (1, b"113 OTHER"), (2, bytes([16])), (2, b""),
+                 (3, bytes([3])), (3, bytes([16])), (4, bytes([3])), (4, bytes([1, 2])),
+                 (5, pack(">f", float("nan"))), (5, pack(">f", float("inf"))), (5, b"bad"),
+                 (6, bytes([7])), (7, bytes([8])), (7, bytes([12])))
+        for index, payload in cases:
+            with self.subTest(index=index, payload=payload):
+                cfs, port = self.fixture()
+                cfs.state, cfs.result = "matched", ReadResult(UID, VERSION, 0)
+                port.replies[index] = Frame(1, 0, REQUESTS[index][4], payload).encode()
+                with self.assertRaises(CfsError):
+                    read_gates(cfs)
+                self.assertEqual(port.writes, list(REQUESTS[:index+1]))
+                self.assertEqual((cfs.state, cfs.result, cfs.transport), ("failed", None, None))
+                with self.assertRaises(CfsError):
+                    read_gates(cfs)
+                self.assertEqual((port.opened, port.closed), (1, 1))
+
+    def test_wire_errors_and_shutdown_do_not_retry(self):
+        for fault, count in (("shutdown", 0), ("stale", 0), ("partial", 1), ("timeout", 6),
+                             ("duplicate", 6), ("crc", 6), ("address", 6)):
+            with self.subTest(fault=fault):
+                cfs, port = self.fixture()
+                if fault == "shutdown":
+                    cfs.clock.callback = cfs.stop
+                elif fault == "stale":
+                    port.pending.append((.2, port.replies[0]))
+                elif fault == "partial":
+                    port.partial = True
+                elif fault == "timeout":
+                    port.replies[5] = None
+                elif fault == "duplicate":
+                    port.replies[5] *= 2
+                elif fault == "crc":
+                    reply = port.replies[5]
+                    port.replies[5] = reply[:-1] + bytes([reply[-1] ^ 1])
+                else:
+                    port.replies[5] = Frame(2, 0, 14, pack(">f", -12.5)).encode()
+                with self.assertRaises(CfsError):
+                    read_gates(cfs)
+                self.assertEqual(port.writes, list(REQUESTS[:count]))
+                self.assertEqual((port.opened, port.closed, cfs.transport), (1, 1, None))
+                self.assertEqual(cfs.state, "stopped" if fault == "shutdown" else "failed")
+                self.assertLess(cfs.clock.now(), 2.)
+
+    def test_open_and_close_faults_leave_no_result(self):
+        for fault in ("open", "close"):
+            with self.subTest(fault=fault):
+                cfs, port = self.fixture()
+                failing_io = Mock(side_effect=OSError("unavailable"))
+                if fault == "open":
+                    cfs.opener = failing_io
+                else:
+                    port.close = failing_io
+                with self.assertRaises(CfsError):
+                    read_gates(cfs)
+                failing_io.assert_called_once()
+                self.assertEqual((cfs.state, cfs.result, cfs.transport), ("failed", None, None))

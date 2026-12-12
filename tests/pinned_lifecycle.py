@@ -28,12 +28,13 @@ from klippy.extras.cfs_happy_hare.driver import Command, Retract
 from klippy.extras.cfs_happy_hare.klippy_backend import KlippyHardwareBackend, KlippyToolhead
 from klippy.extras.cfs_happy_hare.mmu_cycle import LOAD, UNLOAD, prior_wheel
 from klippy.extras.cfs_happy_hare.read_first import ReactorClock, ReadFirstCfs
-from klippy.extras.cfs_happy_hare.protocol import CfsError, FrameParser
+from klippy.extras.cfs_happy_hare.protocol import CfsError, Frame, FrameParser
 from klippy.extras.cfs_happy_hare.slot3_rewind import RewindQualification
 from klippy.extras.cfs_happy_hare.slot3_trial import QualifiedSlot3Backend
 from klippy.extras.cfs_happy_hare.unit import Action, Extrusion
 from sim import CALIBRATION, PROFILE, Rig, SimTransport
 from test_arrival_recovery import arrival_record
+from test_gate_snapshot import GatePort, REQUESTS as GATE_REQUESTS
 from test_mmu_cycle import history
 from test_partial_grip import draw_record, partial_grip_record
 from test_read_first import Clock, Endpoint, REPLIES, TX, UID, VERSION
@@ -181,6 +182,190 @@ class FixturePrinter:
 
     def unexpected_motion(self, gcmd):
         raise AssertionError(f"Unexpected fallback to {gcmd.get_command()}")
+
+
+class FluiddGateTests(unittest.TestCase):
+    """Dispatch the same extended G-code that Fluidd sends to Kalico."""
+
+    edit = ("""MMU_GATE_MAP MAP="{2: {'status':1,'spool_id':-1,'material':'PETG',"""
+            """'color':'ffa500ff','name':'Orange Fillamentum PETG','temp':260,'speed_override':100}}" QUIET=1""")
+
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.profiles = root / "cfs-gate-profiles.json"
+        self.enterContext(patch.object(FixturePrinter, "get_start_args",
+                                       return_value={"config_file": str(root / "printer.cfg")}))
+        self.start()
+
+    def start(self):
+        self.p = FixturePrinter(pinned=True, unit_options="hardware_backend: klippy\nsafe_z: 40\n")
+        self.p.ready()
+        self.assertEqual(self.p.endpoint.opened, 0)
+        self.assertEqual(self.status()["gate_status"], [-1]*4)
+        self.assertEqual(self.status()["cfs_gates"], {})
+        self.assertEqual(self.status()["cfs_slot3_trial"], "unavailable")
+        self.assertTrue(self.status()["motion_locked"])
+
+    def status(self):
+        return self.p.mmu.get_status(self.p.clock.now())
+
+    def port(self, inlet=9, hub=4, final_hub=None):
+        def mask(value):
+            return Frame(1, 0, 8, bytes([value])).encode()
+
+        replies = [*REPLIES[:2], mask(inlet), mask(hub), Frame(1, 0, 5, bytes([1])).encode(),
+                   Frame(1, 0, 14, bytes.fromhex("c1480000")).encode(),
+                   mask(inlet), mask(hub if final_hub is None else final_hub)]
+        port = GatePort(self.p.clock, replies)
+        self.p.mmu.cfs.opener = port.open
+        return port
+
+    def test_fluidd_refresh_and_expiry_without_automatic_reads(self):
+        for command, inlet, hub, expected in (
+                ("MMU_CHECK_GATE", 9, 4, [1, 0, 1, 1]),
+                ("MMU_CHECK_GATES", 2, 0, [0, 1, 0, 0])):
+            with self.subTest(command=command):
+                port = self.port(inlet, hub)
+                self.p.run(command)
+                status = self.status()
+                self.assertEqual(status["gate_status"], expected)
+                snapshot = status["cfs_gates"]
+                self.assertEqual((snapshot["inlet_mask"], snapshot["hub_mask"], snapshot["buffer"],
+                                  snapshot["wheel"]), (inlet, hub, 1, -12.5))
+                self.assertEqual(snapshot["hub_gate"], 2 if hub else -1)
+                self.assertEqual(snapshot["inlet_present"], [bool(inlet & (1 << i)) for i in range(4)])
+                self.assertEqual((status["filament"], status["tool"], status["gate"]), ("Unknown", -1, -1))
+                self.assertFalse(status["cfs_serial_open"])
+                self.p.clock.time += 117.
+                self.assertEqual(self.status()["gate_status"], expected)
+                self.p.clock.time += 4.
+                self.assertEqual(self.status()["cfs_gates"], {})
+                self.assertEqual(self.status()["gate_status"], [-1]*4)
+                self.assertEqual((port.opened, port.closed, port.writes), (1, 1, list(GATE_REQUESTS)))
+
+    def test_fluidd_bad_refresh_discards_stale_occupancy(self):
+        self.port()
+        self.p.run("MMU_CHECK_GATE")
+        self.assertEqual(self.status()["gate_status"], [1, 0, 1, 1])
+        port = self.port(final_hub=8)
+        with self.assertRaises(gcode.CommandError):
+            self.p.run("MMU_CHECK_GATES")
+        self.assertEqual((port.closed, port.writes), (1, list(GATE_REQUESTS)))
+        status = self.status()
+        self.assertEqual((status["cfs_gates"], status["gate_status"]), ({}, [-1]*4))
+        self.assertEqual(status["cfs_read_state"], "failed")
+        self.assertTrue(status["motion_locked"])
+        self.assertFalse(status["cfs_serial_open"])
+
+    def test_fluidd_status_is_passive_and_pause_drops_preference(self):
+        port = self.port()
+        self.p.run("MMU_STATUS")
+        self.assertEqual(port.opened, 0)
+        self.p.run("MMU_SELECT GATE=2")
+        self.p.run("MMU_CHECK_GATES")
+        self.p.run("MMU_STATUS")
+        self.assertIn("Hub: 3", self.p.output[-1])
+        self.assertIn("Buffer: compression", self.p.output[-1])
+        self.status()["cfs_gates"]["inlet_present"][0] = False
+        self.assertTrue(self.status()["cfs_gates"]["inlet_present"][0])
+        self.p.run("PAUSE")
+        self.assertEqual(self.status()["cfs_selected_gate"], -1)
+        self.assertEqual(self.status()["cfs_gates"], {})
+        for command in ("MMU_CHECK_GATES", "MMU_SELECT GATE=2", self.edit, "MMU_LOAD", "MMU_UNLOCK"):
+            with self.assertRaises(gcode.CommandError):
+                self.p.run(command)
+        self.assertEqual(port.opened, 1)
+        self.assertFalse(self.profiles.exists())
+
+    def test_fluidd_sd_job_and_unpinned_config_are_ineligible(self):
+        commands = ("MMU_SELECT GATE=1", "MMU_CHECK_GATE", "MMU_CHECK_GATES", self.edit)
+        self.p.vsd.current_file = "queued"
+        unpinned = FixturePrinter()
+        unpinned.ready()
+        for printer in (self.p, unpinned):
+            for command in commands:
+                with self.assertRaises(gcode.CommandError):
+                    printer.run(command)
+            self.assertEqual(printer.endpoint.opened, 0)
+        self.assertFalse(self.profiles.exists())
+
+    def test_fluidd_selection_and_profile_persistence_are_not_motion(self):
+        defaults = self.status()
+        fields = ("gate_material", "gate_color", "gate_filament_name", "gate_temperature",
+                  "gate_spool_id", "gate_speed_override")
+        original = {key: list(defaults[key]) for key in fields}
+        selected = self.p.mmu.selection
+        self.p.run("MMU_SELECT GATE=2")
+        self.p.run(self.edit)
+        self.assertTrue(self.profiles.is_file())
+        status = self.status()
+        self.assertEqual((status["gate"], status["cfs_selected_gate"], status["tool"]), (2, 2, -1))
+        self.assertEqual(status["cfs_confirmed_gate"], -1)
+        self.assertEqual((status["filament"], status["gate_status"]), ("Unknown", [-1]*4))
+        self.assertEqual(status["ttg_map"], [2, 0, 3, 1])
+        self.assertEqual(self.p.mmu.selection, selected)
+        self.assertEqual(status["gate_material"][2], "PETG")
+        self.assertEqual(status["gate_color"][2], "ffa500ff")
+        self.assertEqual(status["gate_filament_name"][2], "Orange Fillamentum PETG")
+        self.assertEqual(status["gate_temperature"][2], 260)
+        self.assertEqual(self.p.endpoint.opened, 0)
+        self.p.run("RESTART")
+        self.start()
+        for key in fields:
+            self.assertEqual(self.status()[key], status[key])
+        self.assertEqual((self.status()["gate"], self.status()["tool"]), (-1, -1))
+        self.assertEqual(self.status()["filament"], "Unknown")
+        port = self.port()
+        self.p.run("MMU_CHECK_GATES")
+        self.p.run("MMU_SELECT GATE=2")
+        self.assertEqual(self.status()["cfs_confirmed_gate"], -1)
+        profiles = {i: dict(status=0, spool_id=-1, material="PLA", color="00ff00ff",
+                            name=f"Green PLA {i}", temp=210+i, speed_override=100) for i in range(4)}
+        self.p.run(f'MMU_GATE_MAP MAP="{profiles}" QUIET=1')
+        self.assertEqual(self.status()["gate_filament_name"], [f"Green PLA {i}" for i in range(4)])
+        self.assertEqual(self.status()["gate_temperature"], [210, 211, 212, 213])
+        self.assertEqual(self.status()["gate_status"], [1, 0, 1, 1])
+        saved = self.profiles.read_bytes()
+        for bad in ("MMU_SELECT GATE=4", "MMU_SELECT TOOL=2", "MMU_CHECK_GATE GATE=2",
+                    "MMU_CHECK_GATES LOAD=1", 'MMU_GATE_MAP MAP="invalid"',
+                    'MMU_GATE_MAP MAP="{0: {\'name\': \'bad\'}, 4: {\'temp\': 210}}"'):
+            with self.subTest(command=bad), self.assertRaises(gcode.CommandError):
+                self.p.run(bad)
+        self.assertEqual(self.profiles.read_bytes(), saved)
+        self.assertEqual(self.status()["gate_filament_name"][0], "Green PLA 0")
+        self.p.run("MMU_GATE_MAP RESET=1")
+        reset = self.status()
+        self.assertEqual({key: reset[key] for key in fields}, original)
+        self.assertEqual((reset["gate"], reset["tool"], reset["filament"]), (2, -1, "Unknown"))
+        self.assertEqual((reset["gate_status"], reset["ttg_map"]), ([1, 0, 1, 1], [2, 0, 3, 1]))
+        self.assertEqual((port.opened, port.closed), (1, 1))
+        self.p.run("RESTART")
+        self.start()
+        self.assertEqual({key: self.status()[key] for key in fields}, original)
+
+    def test_fluidd_commands_respect_bus_ownership_and_motion_lock(self):
+        port = self.port()
+        trial = self.p.mmu._slot3_trial
+        commands = ("MMU_CHECK_GATE", "MMU_CHECK_GATES", "MMU_SELECT GATE=2", self.edit)
+        guarded = (LOAD, UNLOAD, "T2", "MMU_CHANGE_TOOL TOOL=2", "MMU_TTG_MAP TOOL=2 GATE=1",
+                   "MMU_PRELOAD", "MMU_SYNC_GEAR_MOTOR", "MMU_RECOVER LOADED=1")
+        for line in (*guarded, "CFS_SUPERVISED_TRIAL OP=ARRIVAL PERMIT=none"):
+            with self.subTest(line=line), self.assertRaises(gcode.CommandError):
+                self.p.run(line)
+        self.assertEqual(trial.state, "unavailable")
+        self.p.mmu._offer_slot3_trial("ARRIVAL", self.p.mmu._attended_load, deadline=self.p.clock.now()+60.)
+        for state in ("offered", "running"):
+            with patch.object(trial, "state", state), patch.object(trial, "busy", state == "running"):
+                for line in (*commands, *guarded):
+                    with self.subTest(state=state, line=line), self.assertRaises(gcode.CommandError):
+                        self.p.run(line)
+                self.assertEqual(trial.state, state)
+        self.assertEqual((port.opened, port.writes), (0, []))
+        self.assertFalse(self.profiles.exists())
+        status = self.status()
+        self.assertEqual((status["gate"], status["tool"], status["filament"]), (-1, -1, "Unknown"))
+        self.assertEqual(status["ttg_map"], [2, 0, 3, 1])
+        self.assertTrue(status["motion_locked"])
 
 
 class PinnedLifecycleTests(unittest.TestCase):

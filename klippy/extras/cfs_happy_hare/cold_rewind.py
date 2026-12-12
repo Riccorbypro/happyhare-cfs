@@ -244,7 +244,8 @@ class ColdRewind:
             raise CfsError("Unexpected CFS retract reply")
         self.observations[stroke.name] = {"seconds": self.clock.now()-sent}
         hub = self.mask if start else 0
-        self.reference = _settle(self, driver, hub, (0, 2), pull_from=origin if start else None)
+        self.reference = _settle(self, driver, hub, (0, 2), pull_from=origin if start else None,
+                                 allow_clear_tip=start and self.arrival.get("settled_travel_fault") is True)
         self.buffer = _route(self, driver, hub, (0, 2))
         self.observations[stroke.name]["reverse_mm"] = self.reference-origin
         if start:

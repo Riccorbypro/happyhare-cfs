@@ -1556,6 +1556,47 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
         self.assertEqual((self.writes, self.heat, self.moves), ([], [], []))
         self.assertEqual(self.status()["cfs_cold_rewind"], {})
 
+    def test_cold_legacy_arrival_can_pull_35_mm_only_with_a_fresh_clear_tip(self):
+        for fault in ("none", "present", "neutral", "overtravel"):
+            with self.subTest(fault=fault):
+                self.setup_printer(profiles=self.profiles, gates="0, 1, 2, 3", mapping=(0, 1, 2, 3))
+                self.box.inlet_mask, self.box.connected_mask, self.box.buffer_state = 14, 4, 1
+                self.geometry["homed_axes"] = ""
+                self.pos[:] = [0.] * 4
+                self.p.objects["stepper_enable"] = SimpleNamespace(get_status=lambda _: {"steppers": {"extruder": False}})
+                sensor = self.p.mmu.cfs_inputs["toolhead_runout_pin"]
+                sensor.level = True
+                sensor._count = 0
+                sensor._edges.clear()
+                evidence = dict(gate=2, tool=2, travel=1043.31, wheel=self.box.wheel_position,
+                                inlets=14, buffer=1, settled_travel_fault=True)
+                with patch("klippy.extras.cfs_happy_hare.arrival_handoff.consume", return_value=evidence):
+                    self.run_code("MMU_UNLOAD RECOVERY_GATE=2 CONFIRM=IMPORT_ARRIVAL")
+                original = self.port.respond
+                writes = []
+                def respond(frame):
+                    if frame.function in (Command.RETRACT, Command.BOX_MODE):
+                        writes.append((frame.function, *frame.data))
+                        if frame.function == Command.RETRACT:
+                            self.assertEqual(frame.data, bytes((4, 0)))
+                            self.box.wheel_position += 37. if fault == "overtravel" else 35.28
+                            self.box.buffer_state = 0 if fault == "neutral" else 2
+                            if fault != "present":
+                                self.pc14(False)
+                        return Frame(1, 0, frame.function)
+                    self.assertNotEqual(frame.function, Command.FEED)
+                    return original(frame)
+                self.port.respond = respond
+                self.run_code("MMU_UNLOAD")
+                if fault == "none":
+                    self.run_code(self.cold_button())
+                    self.assertEqual(self.status()["cfs_cold_rewind"]["stage"], "FINISH")
+                else:
+                    self.rejected(self.cold_button())
+                    self.assertFalse(self.status()["cfs_cold_rewind"])
+                self.assertEqual(writes, [(Command.BOX_MODE, 0, 1), (Command.RETRACT, 4, 0)])
+                self.assertEqual((self.moves, self.heat), ([], []))
+
     def test_cold_rewind_imported_pull_sends_finish_once_and_verifies_empty(self):
         self.setup_printer(profiles=self.profiles, gates="0, 1, 2, 3", mapping=(0, 1, 2, 3))
         self.box.inlet_mask, self.box.connected_mask, self.box.buffer_state = 14, 4, 2

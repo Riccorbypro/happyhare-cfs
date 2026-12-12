@@ -9,13 +9,14 @@ import time
 
 from .arrival_recovery import _number, _sample
 from .arrival_trial import _REBOUND_MAX_MM, _STAGE6_MAX_POLL_AGE
-from .load_operator import MAX_FEED_MM, SETTLING
+from .load_operator import MAX_FEED_MM, SETTLING, _CAPTURE_PEAK_MM
 from .protocol import CfsError
 from .slot3_rewind import MAX_SAMPLE_GAP, QUIET_SECONDS, STOPPED_SPAN_MM
 from .warmup_recovery import identity_tag, incident_path
 
 
 _FAULT = "Slot 3 filament did not settle before the PC14 deadline"
+_TRAVEL_FAULT = "Missing stable compression or unexpected slot 3 travel or sensors"
 _MAX_AGE = 1800.
 _MAX_BYTES = 262144
 
@@ -25,7 +26,7 @@ def _check(ok):
         raise CfsError("Inconsistent slot 3 arrival handoff")
 
 
-def _held(entry, y, edge, last):
+def _held(entry, y, edge, last, *, settled=False):
     state, mmu, watch = entry["state"], entry["mmu"], entry["watch"]
     levels, gates = mmu["cfs_sensor_levels"], mmu["cfs_gates"]
     _check(state["stepper_enable"]["steppers"]["extruder"] is False
@@ -33,20 +34,25 @@ def _held(entry, y, edge, last):
            and _number(state["extruder"]["target"]) == _number(state["heater_bed"]["target"]) == 0
            and list(map(_number, state["toolhead"]["position"])) == [188., y, 40., 0.]
            and state["print_stats"]["state"] == "standby" and state["pause_resume"]["is_paused"] is True
-           and mmu["cfs_faulted"] is True and mmu["is_paused"] is True and mmu["reason_for_pause"] == _FAULT
+           and mmu["cfs_faulted"] is True and mmu["is_paused"] is True
+           and mmu["reason_for_pause"] == (_TRAVEL_FAULT if settled else _FAULT)
            and mmu["cfs_serial_open"] is False and mmu["motion_locked"] is True and mmu["filament"] == "Unknown"
            and ("ttg_map" not in mmu or mmu["ttg_map"] == [0, 1, 2, 3])
            and levels["toolhead_runout_pin"] is True and levels["cutter_pin"] is False
            and watch["available"] is True and watch["level"] is True and _number(watch["edge_count"]) == 1
            and len(watch["edges"]) == 1 and len(watch["edges"][0]) == 2
-           and watch["edges"][0][0] == edge and watch["edges"][0][1] is True
-           and gates["hub_mask"] == 4 and gates["inlet_mask"] == 14 and _number(gates["buffer"]) == 1)
+           and watch["edges"][0][0] == edge and watch["edges"][0][1] is True)
+    if settled and y == 303.5 and gates == {}:
+        # The legacy error cleared the UI sample. The original trace
+        # supplies the occupied route, and the exit must supply a pinned read.
+        return last
+    _check(gates["hub_mask"] == 4 and gates["inlet_mask"] == 14 and _number(gates["buffer"]) == 1)
     wheel = _number(gates["wheel"])
     _check(-STOPPED_SPAN_MM <= wheel - last <= .05)
     return wheel
 
 
-def _arrival(load):
+def _arrival(load, *, settled=False):
     cycle, trace = load["cycle"], load["trace"]
     _check(load["motion_attempted"] is True
            and load["arrival"] == load["grip"] == load["capture"] == load["nozzle"] == {}
@@ -67,7 +73,7 @@ def _arrival(load):
     times = [_number(e["time"]) for e in trace if e is not switch]
     _check(0 < times[0] < times[1] < times[2] and times[1]-times[0] <= 8. and edge-times[1] <= 10.
            and all(0 < b-a <= MAX_SAMPLE_GAP for a, b in zip(times[2:], times[3:]))
-           and base["inlets"] == 14 and _number(base["buffer"]) == 0
+           and base["inlets"] == 14 and _number(base["buffer"]) in ((0, 2) if settled else (0,))
            and abs(origin-_number(cycle["finish_wheel"])) <= STOPPED_SPAN_MM
            and start["raw"] == "00" and prepare["raw"] == ""
            and switch["present"] is True and polls[-2]["time"] <= edge <= write["time"]
@@ -77,7 +83,8 @@ def _arrival(load):
 
     samples = tail[::3]
     deadline = edge + SETTLING.max_arrival_seconds
-    _check(deadline - MAX_SAMPLE_GAP <= samples[-1]["time"] < tail[-1]["time"] < deadline
+    _check((settled or deadline - MAX_SAMPLE_GAP <= samples[-1]["time"])
+           and samples[-1]["time"] < tail[-1]["time"] < deadline
            and all(e["value"] == 4 for e in tail[1::3]) and all(_number(e["value"]) == 1 for e in tail[2::3])
            and all(0 < b["time"]-a["time"] <= MAX_SAMPLE_GAP
                    for a, b in zip([polls[-1], *samples], samples)))
@@ -93,14 +100,21 @@ def _arrival(load):
         _check(wheel-low <= .5)
     _check(origin > feed[0] and all(a > b for a, b in zip(feed, feed[1:]))
            and 0 < origin-feed[pre] < MAX_FEED_MM and 950. <= origin-last
-           and 0 < post[0]-low <= max(post)-low < SETTLING.max_travel_mm
-           and _REBOUND_MAX_MM < last-low)
-    # This trace must never have met the required quiet dwell.
+           and 0 < post[0]-low <= max(post)-low < SETTLING.max_travel_mm)
+    if settled:
+        _check(MAX_FEED_MM < origin-last <= origin-low <= _CAPTURE_PEAK_MM and last-low <= _REBOUND_MAX_MM)
+    else:
+        _check(_REBOUND_MAX_MM < last-low)
+    # In the legacy travel case the final samples must already have met the
+    # dwell. A timeout receipt requires the original, unsettled trace.
     first = 0
+    dwell = False
     for j, sample in enumerate(samples):
         while max(after[first:j+1])-min(after[first:j+1]) > STOPPED_SPAN_MM:
             first += 1
-        _check(sample["time"]-samples[first]["time"] < QUIET_SECONDS)
+        dwell = sample["time"]-samples[first]["time"] >= QUIET_SECONDS
+        _check(not dwell or (settled and j == len(samples)-1))
+    _check(not settled or dwell)
     return edge, origin-last, last
 
 
@@ -110,10 +124,14 @@ def _validate(data, identity, now):
     fault, exit_record = data["fault"], data["exit"]
     load = fault["mmu"]["cfs_load"]
     _check(load == exit_record["mmu"]["cfs_load"])
-    edge, travel, last = _arrival(load)
-    _held(fault, 303.5, edge, last)
-    wheel = _held(exit_record, 285., edge, last)
-    return edge, dict(gate=2, tool=2, travel=travel, wheel=wheel, inlets=14, buffer=1)
+    settled = fault["mmu"]["reason_for_pause"] == _TRAVEL_FAULT
+    edge, travel, last = _arrival(load, settled=settled)
+    _held(fault, 303.5, edge, last, settled=settled)
+    wheel = _held(exit_record, 285., edge, last, settled=settled)
+    result = dict(gate=2, tool=2, travel=travel, wheel=wheel, inlets=14, buffer=1)
+    if settled:
+        result["settled_travel_fault"] = True
+    return edge, result
 
 
 def _validate_pulled(data, identity, now):

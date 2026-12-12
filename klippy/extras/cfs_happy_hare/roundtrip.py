@@ -214,7 +214,7 @@ def _route(owner, driver, hub, buffers):
     return buffer
 
 
-def _settle(owner, driver, hub, buffers, *, pull_from=None):
+def _settle(owner, driver, hub, buffers, *, pull_from=None, allow_clear_tip=False):
     """Observe filament settling only. This is not a shaft-speed measurement."""
     clock = owner.clock
     stage = "START" if pull_from is not None else "FINISH"
@@ -224,7 +224,7 @@ def _settle(owner, driver, hub, buffers, *, pull_from=None):
     first = None
     while clock.now() < deadline:
         owner._active()
-        _route(owner, driver, hub, buffers)
+        buffer = _route(owner, driver, hub, buffers)
         position = driver.wheel_position()
         owner._active()
         now = clock.now()
@@ -242,8 +242,12 @@ def _settle(owner, driver, hub, buffers, *, pull_from=None):
         if pull_from is not None:
             # Increasing wheel means reverse. Permit only initial spring-back
             # under tension, never a renewed pull or drift of the quiet band.
-            if not 1. <= position - pull_from <= 32.:
-                raise CfsError("START signed reverse travel outside 1 to 32 mm")
+            # The independently verified cold slot 3 pull can clear the tip
+            # before tension stops it. Apply the extra measured allowance only
+            # while the guarded falling edge and tension are both present.
+            maximum = 36. if allow_clear_tip and buffer == 2 and owner.filament.level is False else 32.
+            if not 1. <= position - pull_from <= maximum:
+                raise CfsError(f"START signed reverse travel outside 1 to {maximum:g} mm")
             peak, trough = max(peak, position), min(trough, position)
             report["relaxation_mm"] = max(report.get("relaxation_mm", 0.), peak - position)
             if peak - position > 1.:

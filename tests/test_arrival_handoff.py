@@ -58,6 +58,39 @@ def _record():
 
 
 class HandoffTests(unittest.TestCase):
+    def test_legacy_travel_fault_requires_full_quiet_dwell_and_verified_exit(self):
+        data = _record()
+        for name in ("fault", "exit"):
+            mmu = data[name]["mmu"]
+            mmu["reason_for_pause"] = "Missing stable compression or unexpected slot 3 travel or sensors"
+            load = mmu["cfs_load"]
+            load["trace"][0].update(buffer=2, wheel=513.1)
+            load["cycle"]["finish_wheel"] = 513.1
+            trace = load["trace"]
+            first_wheel = next(i for i, event in enumerate(trace) if event["event"] == "wheel_reply")
+            del trace[first_wheel + 33:]
+            for i in range(first_wheel, len(trace), 3):
+                trace[i] = _wheel("wheel_reply", trace[i]["time"], -530.)
+        data["fault"]["mmu"]["cfs_gates"] = {}
+        data["exit"]["mmu"]["cfs_gates"]["wheel"] = -529.995
+        _, result = handoff._validate(data, _IDENTITY, time.time())
+        self.assertTrue(result["settled_travel_fault"])
+        for fault in ("short", "overtravel", "hub", "gear"):
+            with self.subTest(fault=fault):
+                invalid = deepcopy(data)
+                load = invalid["fault"]["mmu"]["cfs_load"]
+                invalid["exit"]["mmu"]["cfs_load"] = load
+                if fault == "short":
+                    del load["trace"][-3:]
+                elif fault == "overtravel":
+                    load["trace"][0]["wheel"] = load["cycle"]["finish_wheel"] = 514.1
+                elif fault == "hub":
+                    invalid["exit"]["mmu"]["cfs_gates"]["hub_mask"] = 2
+                elif fault == "gear":
+                    invalid["fault"]["state"]["stepper_enable"]["steppers"]["extruder"] = True
+                with self.assertRaises(CfsError):
+                    handoff._validate(invalid, _IDENTITY, time.time())
+
     def test_recover_one_verified_pull_for_finish_only(self):
         prior = _record()
         samples = [deepcopy(prior["exit"]) for _ in range(2)]

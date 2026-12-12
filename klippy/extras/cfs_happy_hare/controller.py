@@ -256,7 +256,6 @@ class CfsReadOnlyController:
         if (line == "// action:prompt_end" or
                 (line.startswith("// action:prompt_begin") and not self.panel.opening)):
             self.panel.other_dialog = line != "// action:prompt_end"
-            self.panel.visible = False
             if self._fluidd is not None:
                 self._fluidd.dismiss()
 
@@ -445,6 +444,7 @@ class CfsReadOnlyController:
         gcmd.respond_info(f"{MOTION_LOCKED}; link={self.cfs.state}; "
                           f"print_state={self.psm.print_state}; tool_to_gate_map={self.ttg_map}")
         if self.panel and self._motion is None:
+            gcmd.respond_info(self.panel.route())
             gcmd.respond_info(self.panel.describe(self.reactor.monotonic()))
 
     def get_status(self, eventtime):

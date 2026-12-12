@@ -6,7 +6,6 @@ import re
 
 from ..mmu.mmu_constants import GATE_AVAILABLE, GATE_EMPTY, GATE_UNKNOWN, TOOL_GATE_UNKNOWN
 from ..mmu.mmu_utils import MmuColorUtils
-from .fluidd_panel import show
 from .gate_profiles import load_mapping, load_profiles, parse_map, save_mapping, save_profiles, screen_profile
 from .gate_snapshot import read_gates
 from .protocol import CfsError
@@ -21,9 +20,8 @@ COMMANDS = {
     "MMU_SLICER_TOOL_MAP": "Begin a manual Fluidd tool map update",
     "MMU_TTG_MAP": "Save or reset the manual CFS tool map",
     "MMU_ENDLESS_SPOOL": "Save gate groups with the Fluidd map, without automatic substitution",
-    "MMU_STATS": "Report CFS panel and button counts since startup",
+    "MMU_STATS": "Report MMU checks and supervised command counts since startup",
     "MMU_PAUSE": "Lock the CFS path without parking or automatic recovery",
-    "CFS_PANEL": "Show the CFS controls in Fluidd or Happy Hare KlipperScreen",
 }
 MAP_COMMANDS = ("MMU_SLICER_TOOL_MAP", "MMU_TTG_MAP", "MMU_ENDLESS_SPOOL")
 SNAPSHOT_SECONDS = 120.
@@ -36,7 +34,6 @@ class GatePanel:
 
     def __init__(self, host):
         self.host = host
-        self.visible = False
         self.opening = self.other_dialog = False
         self.clear()
         self.defaults = {attr: list(getattr(host.gate_maps, attr)) for attr in FIELDS.values()}
@@ -52,33 +49,14 @@ class GatePanel:
 
     def begin(self, title):
         if self.other_dialog:
-            raise CfsError("Close the other printer dialog before opening CFS controls")
+            raise CfsError("Close the other printer dialog before confirming an MMU action")
         self.opening = True
         try:
             self.host.gcode.respond_info("action:prompt_begin " + title)
         finally:
             self.opening = False
 
-    def close(self):
-        if self.visible:
-            self.visible = False
-            self.host.gcode.respond_info("action:prompt_end")
-
-    def expire_dialog(self):
-        # Only close the same, non-moving snapshot. A later confirmation
-        # prompt may be using the shared dialog by the time this callback runs.
-        dialog = self.visible
-        now = self.host.reactor.monotonic()
-        expiry = self.status(now)["cfs_gates"].get("expires_at", now + 30.)
-
-        def expire(eventtime):
-            if self.visible is dialog:
-                self.close()
-
-        self.host.reactor.register_callback(expire, min(expiry, now + 30.))
-
     def clear(self):
-        self.close()
         self.target = TOOL_GATE_UNKNOWN
         self.snapshot = None
         self.pending = None
@@ -184,19 +162,13 @@ class GatePanel:
             if command == "MMU_STATS":
                 if keys == {"RESET"} and gcmd.get("RESET") == "1":
                     self._require_idle(check=True)
-                    self.close()
                     self.counts = dict.fromkeys(self.counts, 0)
                     self.counts_reset = True
                 elif keys and (keys != {"SHOWCOUNTS"} or gcmd.get("SHOWCOUNTS") != "1"):
                     raise CfsError("Use MMU_STATS SHOWCOUNTS=1")
                 gcmd.respond_info(self._stats())
                 return
-            if command == "CFS_PANEL":
-                if keys - {"VIEW"}:
-                    raise CfsError("Use CFS_PANEL without arguments")
-                return show(self, gcmd, gcmd.get("VIEW", "HOME"))
             self._require_idle(check=command in ("MMU_CHECK_GATE", "MMU_CHECK_GATES", "MMU_RECOVER"))
-            self.close()
             if command in MAP_COMMANDS:
                 self._mapping(gcmd, keys, pending)
             elif command == "MMU_RECOVER":
@@ -252,9 +224,9 @@ class GatePanel:
 
     def _stats(self):
         since = "reset" if self.counts_reset else "Klippy startup"
-        return f"CFS panel since {since}. " + ", ".join(f"{k}={v}" for k, v in self.counts.items())
+        return f"Happy Hare MMU since {since}. " + ", ".join(f"{k}={v}" for k, v in self.counts.items())
 
-    def _route(self):
+    def route(self):
         host = self.host
         parts = ["Path " + host.selection.path.name.lower()]
         for key, title, labels in (
@@ -283,12 +255,11 @@ class GatePanel:
                 if not self.host._fluidd or (s.tool, s.gate, s.path) != (tool, gate, path):
                     raise CfsError("CFS motion locked. Recover cannot override an unverified path.")
         self._check(gcmd)
-        gcmd.respond_info(self._route() + " Read-only recovery check. No path, pause or permit was set.")
+        gcmd.respond_info("Read-only recovery check. No path, pause or permit was set.")
         if keys and self.snapshot["hub_gate"] not in (-1, gate):
             raise CfsError("The shared hub is occupied by another slot")
 
     def _check(self, gcmd):
-        self.close()
         self.snapshot = None
         try:
             reading = read_gates(self.host.hardware)
@@ -308,6 +279,7 @@ class GatePanel:
                              inlet_present=[bool(inlet & (1 << i)) for i in range(4)],
                              hub_gate=hub.bit_length()-1,
                              buffer_name=("neutral", "compression", "tension")[reading["buffer"]])
+        gcmd.respond_info(self.route())
         gcmd.respond_info(self.describe(now))
 
     def describe(self, eventtime):

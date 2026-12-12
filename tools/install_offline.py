@@ -196,8 +196,7 @@ def uninstall(extras):
 
 
 def bundle(target):
-    files = {"LICENSE", "README.md", "config/cfs-read-only.cfg", "config/cfs-fluidd.cfg",
-             "config/cfs-klipperscreen.conf", *(f"patches/{name}" for name in PATCHES)}
+    files = {"LICENSE", "README.md", "config/cfs-read-only.cfg", *(f"patches/{name}" for name in PATCHES)}
     for path in ("klippy/extras/cfs_happy_hare", "tests", "tools"):
         files.update(f"{path}/{name}" for name in python_files(ROOT / path))
     for path, pattern in (("tests/fixtures", "*.json"), ("docs", "*.md")):

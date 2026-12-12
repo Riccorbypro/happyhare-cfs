@@ -5,43 +5,48 @@ with the pinned Klippy backend. Complete the [identity and ownership checks](rea
 first. The panel commands require `hardware_backend: klippy` and a pinned box.
 The discovery configuration keeps these commands locked.
 
-## Shared CFS controls
+## Native Happy Hare controls
 
-Both interfaces can open the same **Happy Hare CFS** dialog. The optional
-shortcuts below need the pinned Klippy integration. The installer bundles
-the files and leaves the printer and screen configurations untouched.
+Use the existing **MMU** controls in either interface. Both clients read
+the same Happy Hare state. Opening a menu leaves the serial port closed.
+Request a gate check when you need a fresh snapshot.
 
-| Client | Optional shortcut after approved installation |
-| --- | --- |
-| Fluidd | Copy [cfs-fluidd.cfg](../config/cfs-fluidd.cfg) beside `printer.cfg`. Add `[include cfs-fluidd.cfg]` to `printer.cfg` once. After a Klippy restart, use **Macros → CFS CONTROLS**. The command is `CFS_CONTROLS`. |
-| [KlipperScreen Happy Hare Edition](https://moggieuk.github.io/Happy-Hare-Doc/KlipperScreen/) | On an existing working Happy Hare Edition setup, copy [cfs-klipperscreen.conf](../config/cfs-klipperscreen.conf) beside `KlipperScreen.conf`. Add `[include cfs-klipperscreen.conf]` there once, then restart the screen. Tap **CFS** on the main menu. This file belongs to the screen only. |
+| Client | Read all four slots | Select physical slot 3 |
+| --- | --- | --- |
+| Fluidd | Open **MMU** on the dashboard and choose **Check All Gates** | Select **gate 2** in the gate menu |
+| [KlipperScreen Happy Hare Edition](https://moggieuk.github.io/Happy-Hare-Doc/KlipperScreen/) | Open **MMU → More → Check All** and confirm the check | Use **MMU → More → Select Gate → Select Gate #2** |
 
-Keep the existing `[respond]` section or add one once to the printer config
-for the dialog's X button. Set `spoolman_support: off` in the existing
-`[mmu_parameters]` section when using local profiles. The example includes
-that setting. Installing or replacing KlipperScreen itself is separate.
-Keep the current display launcher, credentials, service overrides and a
-backup of both configs. To remove a shortcut, remove its include, restart
-that component when idle and remove only the corresponding optional file.
-Remove the shortcuts before rolling back the CFS driver.
+Keep one `[respond]` section in the printer config so the screen can dismiss
+confirmation prompts. For local profiles, use `spoolman_support: off` in
+`[mmu_parameters]` as shown in the [example](../config/cfs-read-only.cfg).
+Installing KlipperScreen Happy Hare Edition itself is separate.
 
-Opening the panel reads cached status only. **Read gates** takes one new
-snapshot. The four buttons use physical slot numbers. **In** means an inlet
-or hub bit is present, **empty** means neither bit is present and **?** means
-no fresh reading. Tap a slot to highlight it. The dialog also reports the
-arrival, cutter and bypass switches when configured. **Tool map** shows
-tool numbers against physical slots. **Stats** shows checks, read errors,
-map saves and completed or incomplete supervised button operations since
-startup or counter reset. Views close after 30 seconds or earlier when the
-sample expires. They never poll. Opening the controls during a verified
-button window offers only the permitted direction. Closing this first view
-leaves the window running. **Cancel** on the subsequent confirmation spends
-the attempt. A prompt replaced by another printer dialog is invalidated.
+Operate one interface at a time. Other connected consoles can see the same
+G-code and prompts. Each [supervised Load or Unload](#supervised-slot-3-buttons)
+requires its own local permit and final operator observation.
 
-The same G-code and prompts are visible to other connected consoles.
-Operate one interface at a time. Keep both physical stops available.
-Neither UI grants a motion permit or replaces the final private observation
-described [below](#supervised-slot-3-buttons).
+## Upgrading from the old shortcuts
+
+1. Back up the printer and screen configurations. Remove
+   `[include cfs-fluidd.cfg]` from `printer.cfg` and
+   `[include cfs-klipperscreen.conf]` from `KlipperScreen.conf` wherever used.
+2. Remove the two obsolete files if present. If you copied their contents
+   inline, remove only the `CFS_CONTROLS` macro and the dedicated **CFS**
+   menu entry. Remove any shortcuts that call `CFS_PANEL`. Keep the native
+   Happy Hare MMU menu, printer configuration, pinned identity, saved
+   profiles and tool map.
+3. When idle, restart Klippy and KlipperScreen. Verify that the native
+   **MMU** controls remain available and the old shortcuts are gone.
+   The adapter starts closed, the path starts unknown and normal motion
+   stays locked. Run a native gate check with AFC absent.
+
+**Johnny deployment check.** The first gate read on Johnny with `8b1601a`
+succeeded and KlipperScreen showed the Happy Hare MMU menu. This check
+took place after AFC service removal and before the dedicated CFS button
+was removed. All four inlets were occupied. Only slot 3 was present at
+the hub. The buffer was neutral and PC14 detected filament. The path
+remained **Unknown** with normal motion locked. That reading cannot
+qualify a load or unload.
 
 ## What to try
 
@@ -59,9 +64,9 @@ described [below](#supervised-slot-3-buttons).
    heater target. Spool ID and speed override are stored as metadata only.
    Fluidd's availability field cannot overwrite the physical sensors.
 
-| Fluidd control | Klippy command | Result |
+| Native control | Klippy command | Result |
 | --- | --- | --- |
-| Check gate or check all gates | `MMU_CHECK_GATE` or `MMU_CHECK_GATES` | One pinned, read-only snapshot of all four slots |
+| Check gate or check all gates | `MMU_CHECK_GATE`, `MMU_CHECK_GATES` or the touchscreen's `MMU_CHECK_GATE ALL=1 QUIET=1` | One pinned, read-only snapshot of all four slots |
 | Select physical slot 3 | `MMU_SELECT GATE=2` | Highlight gate 2 for this session |
 | Save gate map | `MMU_GATE_MAP MAP="…" QUIET=1` | Validate and save the editor's profile rows together |
 | Reset gate map | `MMU_GATE_MAP RESET=1` | Replace saved profiles with the configured Happy Hare defaults |
@@ -74,11 +79,11 @@ described [below](#supervised-slot-3-buttons).
 
 ### Touchscreen differences
 
-Use **CFS** to select and refresh when the path is unknown. The
+Use **MMU → More** to select and check a gate while the path is unknown. The
 [spool tray](https://github.com/moggieuk/KlipperScreen-Happy-Hare-Edition/blob/77e076c8a2bd669199a678887a2f6ec5368b8abf/panels/mmu_main.py#L2728-L2785)
 offers **Load** for a selected unloaded gate and **Unload** for a selected
 loaded gate. These use the same separate slot 3 authorizations as Fluidd.
-Use the CFS shortcut or the tray. The main tool-change button requests
+Use the tray for these actions. The main tool-change button requests
 `MMU_CHANGE_TOOL`, which stays locked. **Manage** can disable controls
 because the external selector has no homing procedure. Its Unload button
 can also turn into Eject. A visible button does not establish eligibility.
@@ -141,7 +146,8 @@ file selects configuration defaults. Neither JSON file holds motion evidence.
 
 Edits and checks require an idle printer and exclusive bus ownership. During
 a trial the gate editor, selection and sensor checks are locked. After a
-successful supervised button action use **Read gates** to recheck the result.
+successful supervised button action use **Check All Gates** in Fluidd or
+**Check All** on the touchscreen to recheck the result.
 Use the dashboard map editor outside a print workflow. Automatic printing,
 tool changes, preload, eject, bypass, automatic substitution, unlock, gear
 commands, LED control and Spoolman synchronization remain unavailable.
@@ -188,7 +194,8 @@ Never change a timestamp, bypass a sensor, or force a loaded state.
   least Z40 before XY travel and exits straight to Y285 at clearance.
 * Use the original private 0600 JSON from this printer, at most 30 minutes
   old. Unload requires a completed supervised reload and purge or a completed
-  Fluidd load. Load requires a completed Fluidd unload with a witnessed stop.
+  Load from either interface. Load requires a completed Unload from either
+  interface with a witnessed stop.
   An interrupted run, a switch level and a panel highlight cannot qualify.
   The helper spends the input before sending its request and records the
   operation digest in a private `.cfs-hh-used-*` file under the host user's
@@ -202,7 +209,8 @@ Never change a timestamp, bypass a sensor, or force a loaded state.
 
 ### Run one action
 
-In the matching project checkout, define this helper in two host terminals.
+Both interfaces use the same `fluidd_load` and `fluidd_unload` supervision
+commands. In the matching project checkout, define this helper in two host terminals.
 
 ```bash
 slot3_operator() {
@@ -219,16 +227,17 @@ output path. Leave that client connected.
 | Unload | `slot3_operator fluidd_unload --from-cycle loaded.json --loaded-at-cutoff --watching-both-stops --output unloaded.json` |
 | Load | `slot3_operator fluidd_load --from-unload unloaded.json --clear-at-cutoff --watching-both-stops --output reloaded.json` |
 
-1. Wait for the matching **Click Unload** or **Click Load** message in
-   Fluidd. The controller checks the pinned identity, IDLE mode, wheel,
-   buffer, hub, PC14 and geometry before presenting the action. It closes
-   the port during the wait.
-2. Click the matching native button or open **CFS** or **CFS CONTROLS**
-   and choose that direction within 90 seconds. Confirm slot 3 in
-   the [Fluidd dialog](https://github.com/fluidd-core/fluidd/blob/v1.38.2/src/components/common/ActionCommandPromptDialog.vue#L68-L80)
-   within 30 seconds and before the original window ends. Use **Cancel**
-   to decline. If the dialog is missing or closes, stop and let the
-   session expire. There is no default confirmation.
+1. Wait for **Slot 3 ready** in the console and check the requested direction.
+   The controller checks the pinned identity, IDLE mode, wheel, buffer, hub,
+   PC14 and geometry before presenting the action. It closes the port during
+   the wait.
+2. Within 90 seconds, choose the matching **Load** or **Unload** button in
+   Fluidd's MMU panel or the selected gate 2 spool tray on KlipperScreen.
+   This sends `MMU_LOAD` or `MMU_UNLOAD`. Confirm **Load slot 3** or
+   **Unload slot 3** in the [confirmation dialog](https://github.com/fluidd-core/fluidd/blob/v1.38.2/src/components/common/ActionCommandPromptDialog.vue#L68-L80)
+   within 30 seconds and before the original window ends. There is no
+   default confirmation. **Cancel** spends the attempt. If the dialog is
+   missing, closes or is replaced, stop and let the session expire.
 3. Unload runs one guarded cutter stroke, START, the 12 mm gear release
    and FINISH. Check for clean take-up, a quiet powered drive and a clear
    straight exit. Load independently checks the empty path, parks, feeds
@@ -257,10 +266,9 @@ Run the [test instructions](../README.md#run-the-tests) with the pinned
 KlipperScreen checkout at `77e076c8a2bd669199a678887a2f6ec5368b8abf`.
 The touchscreen tests execute selected upstream handlers using simulated
 GTK widgets and websocket calls. They cover selection, edits, recovery,
-button sensitivity, grouped prompts, confirmation and dismissal. The
-Kalico suite dispatches the clients' G-code, tests the dialogs during
-simulated unload and load, and starts Klippy with a dummy MCU to verify
-the optional macro and saved mapping.
+button sensitivity, confirmation and dismissal. The Kalico suite dispatches
+the clients' G-code, tests the one-shot prompts during simulated unload
+and load, and starts Klippy with a dummy MCU to verify the saved mapping.
 
 The Fluidd reference is [v1.38.2](https://github.com/fluidd-core/fluidd/tree/875468ac7fa5e7f9518cb9581bab41918cd26cad).
 An additional offline replay used its console prompt parser, state updates,

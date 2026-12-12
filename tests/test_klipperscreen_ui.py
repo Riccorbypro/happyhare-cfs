@@ -7,21 +7,24 @@ at 77e076c8a2bd669199a678887a2f6ec5368b8abf. No Gtk, Moonraker or printer requir
 
 import ast
 from collections import defaultdict
+from configparser import ConfigParser
 from functools import lru_cache
 import hashlib
+import json
 import logging
 import os
 from pathlib import Path
 import re
-import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 
 SOURCE = os.environ.get("CFS_KLIPPERSCREEN_SOURCE")
 # SHA-256 of the upstream files with LF endings, also accepting Windows checkouts.
 HASHES = {
+    "happy_hare/menus.conf": "90905ce00ccf071b40609be71506f3888c9392249f31b52fc9144d4d9b68c70e",
+    "happy_hare/iter_check_gates.conf": "077b2009b0d5826eff41b21de3e614bde238b65e03a5b6fed7629fe4397f7adf",
     "panels/mmu_main.py": "289956815cc10ee6cebdb9b024e01edcb7ecad849ad2ca817cf2e822470a68a7",
     "panels/mmu_manage.py": "98077a70be77f62047553df22efed0e05dfec99de0388050d421c7cba7e501b2",
     "panels/mmu_filaments.py": "b937db90b301d1ac448068543f3357e258b1ee6b88494e077cc9d991b7a32175",
@@ -34,12 +37,16 @@ HASHES = {
 }
 
 
-@lru_cache(maxsize=None)
-def _source(filename):
+def _verified(filename):
     raw = (Path(SOURCE) / filename).read_bytes().replace(b"\r\n", b"\n")
     if hashlib.sha256(raw).hexdigest() != HASHES[filename]:
         raise AssertionError(f"Expected the pinned KlipperScreen 77e076c source for {filename}")
-    return ast.parse(raw, filename)
+    return raw.decode("utf-8")
+
+
+@lru_cache(maxsize=None)
+def _source(filename):
+    return ast.parse(_verified(filename), filename)
 
 
 @unittest.skipUnless(SOURCE, "Set CFS_KLIPPERSCREEN_SOURCE to the pinned touchscreen checkout")
@@ -86,6 +93,24 @@ class TouchscreenTests(unittest.TestCase):
     def respond(self, response):
         _, _, _, callback, *args = self.screen.gtk.Dialog.call_args.args
         callback(self.screen.gtk.Dialog.return_value, response, *args)
+
+    def test_native_gate_checks_status_and_stats_menu(self):
+        menus = ConfigParser(allow_no_value=True, interpolation=None)
+        menus.read_string(_verified("happy_hare/menus.conf"))
+        menus.read_string(_verified("happy_hare/iter_check_gates.conf").replace("{i}", "2"))
+        for key in ("check_all", "check_gates CG2", "status", "print"):
+            item = menus["menu __main,__print mmu " + key]
+            self.assertIn('printer.mmu.action == "Idle"', item["enable"])
+            params = json.loads(item["params"])
+            if key == "check_all":
+                for response in (self.gtk.ResponseType.CANCEL, self.gtk.ResponseType.OK):
+                    self.assertEqual(self.scripts, [])
+                    self.screen._confirm_send_action(None, item["confirm"], item["method"], params)
+                    self.respond(response)
+            else:
+                self.screen._send_action(None, item["method"], params)
+        self.assertEqual(self.scripts, ["MMU_CHECK_GATE ALL=1 QUIET=1", "MMU_CHECK_GATE GATE=2 QUIET=1",
+                                       "MMU_STATUS", "MMU_STATS"])
 
     def test_gate_menu_selection_and_selected_gate_actions(self):
         main = self.panel("main", "select_check_gates select_pending_gate select_tool")
@@ -175,44 +200,10 @@ class TouchscreenTests(unittest.TestCase):
 
     def prompt_handler(self):
         self.env["Prompt"] = self.handlers("ks_includes/widgets/prompts.py", "Prompt",
-            "__init__ decode set_button set_footer_button show _key_press_event close response end")
+            "__init__ decode set_footer_button show _key_press_event close response end")
         handler = self.handlers("ks_includes/notification_handler.py", "NotificationHandler", "_gcode_response")()
         handler._screen = self.screen
         return handler._gcode_response
-
-    def test_grouped_read_button_from_cfs_panel(self):
-        with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
-            from klippy.extras.cfs_happy_hare import fluidd_panel
-        receive = self.prompt_handler()
-        self.screen.enable_widget = Mock()
-        groups = []
-
-        def flow_box(**kwargs):
-            children = []
-            groups.append(children)
-            return Mock(add=children.append, get_children=lambda: children)
-
-        self.gtk.FlowBox.side_effect = flow_box
-        self.screen.gtk.Button.side_effect = lambda *a, **kw: Mock(label=kw.get("label"))
-        panel = Mock(target=2, other_dialog=False)
-        panel.begin.side_effect = lambda title: receive("// action:prompt_begin " + title)
-        panel.host._slot3_trial.state = "unavailable"
-        panel.host.ttg_map = self.mmu["ttg_map"]
-        panel.host.gate_maps.gate_material = ["", "", "PETG", ""]
-        panel.host.gate_maps.gate_temperature = [0, 0, 260, 0]
-        panel.host.gcode.respond_info.side_effect = lambda line: receive("// " + line)
-        panel._route.return_value = "Slot 3"
-        panel.describe.return_value = "All inlets occupied"
-        panel.status.return_value = self.mmu
-        fluidd_panel.show(panel, None, "HOME")
-        self.assertEqual([[b.label for b in row] for row in groups], [
-            ["Slot 1 in", "Slot 2 in", "Slot 3 in", "Slot 4 in"], ["Read gates", "Tool map", "Stats"]])
-        self.assertEqual(self.scripts, [])
-        read = groups[1][0]
-        event, callback, *args = read.connect.call_args.args
-        self.assertEqual(event, "clicked")
-        callback(read, *args)
-        self.assertEqual(self.scripts, ["CFS_PANEL VIEW=CHECK"])
 
     def test_action_prompt_footer_clicks_and_dismissal(self):
         receive = self.prompt_handler()

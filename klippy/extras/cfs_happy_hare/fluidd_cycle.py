@@ -246,14 +246,6 @@ class FluiddOperation(AttendedLoad):
             self.challenge = None
             self.host.gcode.respond_info("action:prompt_end")
 
-    def check_button_wait(self):
-        try:
-            self._waiting()
-        except CfsError:
-            self.phase = "cancelled"
-            self._end_prompt()
-            raise
-
     def button(self, gcmd):
         if self.phase not in ("button", "confirm"):
             raise CfsError("No slot 3 button is available")
@@ -262,9 +254,13 @@ class FluiddOperation(AttendedLoad):
             self.phase = "cancelled"
             self._end_prompt()
             return
-        self.check_button_wait()
+        try:
+            self._waiting()
+        except CfsError:
+            self.phase = "cancelled"
+            self._end_prompt()
+            raise
         if self.phase == "button" and line == "MMU_" + self.verb and not gcmd.get_command_parameters():
-            self.host.panel.close()
             self.phase = "confirm"
             self.expires = min(self.expires, self.clock.now() + CONFIRM_SECONDS)
             self.challenge = token_hex(16)

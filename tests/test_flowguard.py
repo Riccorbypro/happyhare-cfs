@@ -65,7 +65,7 @@ class FlowGuardTests(unittest.TestCase):
 
 
 class StreamTests(unittest.TestCase):
-    def source(self, gate=2):
+    def source(self, gate=2, *, initial_draw=0., first_buffer=0, first_started=.07):
         self.tick, self.e, self.changed = 0, 0., False
         self.gate = gate
         self.queue = object()
@@ -80,8 +80,8 @@ class StreamTests(unittest.TestCase):
         self.extruder = SimpleNamespace(extruder_stepper=SimpleNamespace(stepper=self.stepper),
                                         get_trapq=lambda: self.queue, find_past_position=history)
         self.head = SimpleNamespace(get_extruder=lambda: self.extruder)
-        self.watch = PrintStream(gate, 15, self.head, self.mcu, self.sensor)
-        self.sample(0., 0, 0.)
+        self.watch = PrintStream(gate, 15, self.head, self.mcu, self.sensor, initial_draw=initial_draw)
+        self.sample(0., first_buffer, 0., started=first_started)
 
     def sample(self, e, state, forward, **overrides):
         self.e = e
@@ -119,6 +119,133 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(self.watch.phase, "settling")
         self.assertEqual(self.watch.draw, 27.)
         self.assertFalse(self.watch.trigger)
+
+    def test_handoff_keeps_unspent_draw_during_retract_and_continuous_refill(self):
+        # Last recorded prime ran 96 mm, with the final refill at 82 mm.
+        self.source(initial_draw=14.)
+        self.assertEqual(self.watch.draw, 14.)
+        for i in range(1, 61):
+            self.sample(i*.2, 0, 0.)
+        for e in (11.4, 10.8, 11.5, 12.):
+            self.sample(e, 0, 0.)
+            self.assertEqual(self.watch.draw, 26.)
+        self.sample(12.2, 2, .01)
+        self.sample(12.4, 0, 10.)
+        self.sample(12.6, 0, 20.)
+        self.sample(12.8, 1, 26.5)
+        for i in range(1, 8):
+            self.sample(12.8 + i*.2, 1, 26.5 - .02*i)
+        self.assertEqual(self.watch.report["refill_count"], 1)
+        self.assertAlmostEqual(self.watch.draw, 1.4)
+        self.sample(13.4, 0, 26.36)
+        self.sample(14.2, 0, 26.36)
+        self.assertAlmostEqual(self.watch.draw, 1.4)
+        self.sample(14.6, 0, 26.36)
+        self.assertAlmostEqual(self.watch.draw, 1.8)
+
+    def test_handoff_without_a_fresh_neutral_baseline_or_draw_budget_is_rejected(self):
+        for initial in (-.01, 32., float("nan"), float("inf"), True, None, "14"):
+            with self.subTest(initial=initial), self.assertRaises(CfsError):
+                self.source(initial_draw=initial)
+        for state in (1, 2):
+            with self.subTest(buffer=state), self.assertRaises(CfsError):
+                self.source(initial_draw=14., first_buffer=state)
+        self.source(initial_draw=14.)
+        self.sample(18., 0, 0.)
+        self.assertEqual(self.watch.phase, "refill")
+        with self.assertRaisesRegex(CfsError, "32 mm"):
+            self.sample(18.01, 0, 0.)
+
+    def test_handoff_keeps_a_measured_draw_separate_from_the_fixed_tension_probe(self):
+        self.source(initial_draw=12.5)
+        for i in range(1, 34):
+            self.sample(i*.5, 0, 0.)
+        # This replaces a 29 mm draw, not the historical stopped 26 mm test.
+        for i in range(7):
+            self.sample(16.5 + i*.1, 1, 29.)
+        self.assertEqual(self.watch.report["refill_count"], 1)
+        self.assertAlmostEqual(self.watch.draw, .6)
+
+    def test_per_cycle_tolerance_cannot_accumulate(self):
+        for error in (-3., 3.):
+            with self.subTest(error=error):
+                self.source()
+                for i in range(8):
+                    self.sample(27., 1, 27.+error)
+                self.sample(28., 0, 27.+error)
+                self.assertEqual(self.watch.report["refill_count"], 1)
+                with self.assertRaises(CfsError):
+                    self.sample(54., 1, 54.+2*error)
+                self.assertEqual(self.watch.report["refill_count"], 1)
+                self.assertEqual(self.watch.trigger, "fault")
+
+    def test_no_credit_for_missed_or_abbreviated_compression(self):
+        for hold in (0, 1, 6):
+            with self.subTest(hold=hold):
+                self.source()
+                for _ in range(hold):
+                    self.sample(27., 1, 27.)
+                # Even six polls only span 0.47 s of guaranteed evidence.
+                self.assertEqual(self.watch.report["refill_count"], 0)
+                with self.assertRaises(CfsError):
+                    for _ in range(20):
+                        self.sample(27., 0, 27.)
+                self.assertEqual(self.watch.trigger, "fault")
+
+    def test_compression_detects_readvance_after_rebound_and_draw_before_dwell(self):
+        for problem in ("rebound", "retraction", "stuck"):
+            with self.subTest(problem=problem):
+                self.source()
+                self.sample(26., 1, 26.)
+                self.sample(26., 1, 25.85)
+                with self.assertRaises(CfsError):
+                    if problem == "rebound":
+                        self.sample(26., 1, 25.9)
+                    elif problem == "retraction":
+                        self.sample(20., 1, 25.85)
+                    else:
+                        self.sample(31.1, 1, 25.85)
+                self.assertEqual(self.watch.trigger, "clog" if problem == "stuck" else "fault")
+                self.assertEqual(self.watch.report["refill_count"], 0)
+
+    def test_sensor_age_and_history_failures_latch_even_outside_monitor(self):
+        for failure in ("windows", "edge", "missing", "mcu", "history", "motor"):
+            with self.subTest(failure=failure):
+                # First transaction 0.30 s, next 0.03 s. Finishes are only
+                # 0.1 s apart but individual route snapshots can be 0.4 s apart.
+                self.source(first_started=-.2 if failure == "windows" else .07)
+
+                def unavailable(*args):
+                    raise CfsError("No more switch history")
+
+                if failure == "edge":
+                    self.sensor.edges_after = unavailable
+                elif failure == "missing":
+                    self.sensor.edges_after = lambda n: None
+                elif failure == "mcu":
+                    self.mcu.estimated_print_time = unavailable
+                elif failure == "history":
+                    def failed_stepper(stamp):
+                        raise RuntimeError("Stepper disconnected")
+                    self.extruder.find_past_position = failed_stepper
+                elif failure == "motor":
+                    self.extruder.extruder_stepper.stepper = SimpleNamespace(get_trapq=lambda: self.queue)
+                with self.assertRaises(CfsError):
+                    self.sample(5., 0, 0.)
+                self.assertEqual(self.watch.trigger, "fault")
+                reason = self.watch.reason
+                with self.assertRaises(CfsError):
+                    self.sample(5., 0, 0.)
+                self.assertEqual(self.watch.reason, reason)
+
+    def test_increasing_but_stale_mcu_history_does_not_mask_a_stall(self):
+        self.source()
+        self.mcu.estimated_print_time = lambda now: 100.1 + (now-.1)*.1
+        self.extruder.find_past_position = lambda stamp: 95.
+        with self.assertRaisesRegex(CfsError, "stale MCU"):
+            for _ in range(4):
+                self.sample(.25, 2, 0.)
+        self.assertEqual(self.watch.trigger, "fault")
 
     def test_stalled_tension_gives_negative_level_and_latches(self):
         self.source()

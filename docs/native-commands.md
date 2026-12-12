@@ -4,22 +4,24 @@
 Edition send normal Happy Hare commands. After initial empty-path verification,
 Load, Unload and Change Tool run without an operator helper, receipt file or
 per-move permit. A command can heat the nozzle and move the printer immediately.
-Keep both physical stops within reach and watch each operation. Leave this
-mode off on a machine used for prints or receiving automated G-code.
+Keep both physical stops within reach and watch each operation. Only the optional [monitored SD mode](flowguard.md#supervised-virtual-sd-printing)
+supports a print. Disable automatic job queues and external command scripts.
 
 ## One-time configuration after qualification
 
 1. Check the [pinned installation](../README.md#check-compatibility-first) and
-   [exclusive ownership and identity](read-handshake.md). Keep AFC absent.
+   [exclusive ownership and identity](read-handshake.md).
    Use the pinned address-1 stock CFS with a confirmed device path and both
    complete identity payloads. Store those locally.
-2. Complete the existing `[mmu_unit cfs]` in the [single config](../config/cfs-read-only.cfg).
+2. Edit [mmu_hardware_cfs.cfg](../config/mmu_hardware_cfs.cfg) for the backend and sensors.
+   Set travel geometry in [mmu_macro_vars.cfg](../config/mmu_macro_vars.cfg).
    Select `hardware_backend: klippy` and `k1_purge_bucket: True`. Configure
    the arrival switch above the gears, cutter, optional bypass switch, safe Y,
    safe Z of at least 40 mm, purge point and the two XY cutter points. The
    cutter approach and full-depth points must have the same X, with increasing
    Y behind the clearance line. Check the entire path and travel limits on
-   the specific machine before enabling a gate.
+   the specific machine before enabling a gate. Optional paired `service_min` and
+   `service_max` XYZ values narrow the service route within homed limits.
 3. Use passive inputs. A reused `toolhead_sensor` must stay enabled with no
    `insert_gcode` option or forced check on print start. A reused cutter
    button must have empty press and release scripts. Direct pins can record
@@ -28,7 +30,7 @@ mode off on a machine used for prints or receiving automated G-code.
 4. Check the real spools, the Happy Hare tool map and the temperature for
    each material. Qualify each gate separately for the material, heater,
    path, cutter and rewind length. UI labels cannot authorize a gate.
-5. Set the profiles in the same unit section. Enable only qualified gates
+5. Set the profiles in [mmu_parameters_cfs.cfg](../config/mmu_parameters_cfs.cfg). Enable only qualified gates
    and restart Klippy. The example defines four profiles and enables only
    physical slot 3, which is gate 2.
 
@@ -132,7 +134,7 @@ Check **MMU Status** and the physical result after each action.
 | Action | Console equivalent | Behavior |
 | --- | --- | --- |
 | Check all gates | `MMU_CHECK_GATES` | Refresh the pinned inlet, hub, buffer and wheel snapshot. |
-| Check [FlowGuard](flowguard.md) | `MMU_FLOWGUARD` | Report native purge monitoring, last draw, refill count and any latched cause. |
+| Check [FlowGuard](flowguard.md) | `MMU_FLOWGUARD` | Report native purge and SD print monitoring, last draw, refill count and any latched cause. |
 | Select while empty | `MMU_SELECT GATE=2` or `MMU_SELECT TOOL=2` | Choose a mapped target without motion. An explicit tool preserves its identity if several tools share a gate. |
 | Load | `MMU_LOAD` or `MMU_LOAD TOOL=2` | Park, feed to a fresh arrival, verify gear capture, purge and exit. |
 | Unload | `MMU_UNLOAD` | Cut, release and rewind the confirmed source, verify clearance, exit straight forward and retain the tool for reloading. |
@@ -172,12 +174,11 @@ E. It never automatically returns XY to the previous position.
   `motion_locked`. During a transaction the previous path is hidden.
   Restart, a contradictory reading or an uncertain result leaves the path
   unknown. A missing destination alone preserves a rechecked source.
-* Print jobs, slicer-driven changes, continuous print-time buffer control,
+* General slicer files, in-print tool changes,
   automatic runout substitution, bypass motion, skip options, gear sync
   and automatic position restore remain outside this mode. A G-code sender
   can issue the same commands as a human. Restrict access accordingly.
-* To disable native operation, wait for confirmed idle, remove
-  `native_gates` and restart Klippy. Confirm Unknown, motion locked and
+* To disable native operation, wait for confirmed idle, comment out the print and FlowGuard options, native gates and profiles, then restart Klippy. Confirm Unknown, motion locked and
   a closed port. The [installer rollback](../README.md#install-and-roll-back-in-a-disposable-tree)
   removes the overlay separately.
 

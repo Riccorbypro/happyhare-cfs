@@ -15,11 +15,17 @@ changes without the per-move operator client. A supervised single-gate
 test verified the hot cut and rewind. The subsequent load paused after
 arrival, before grip and purge. Cross-gate changes have offline coverage only.
 
+With [supervised SD mode](flowguard.md#supervised-virtual-sd-printing)
+enabled, the normal **Print** button can launch an eligible file after a
+verified native load. Wait for the Happy Hare result and the final IDLE
+check even if the SD file shows 100%. Pause or Cancel ends the monitored
+session and locks the path. Automatic resume is disabled.
+
 ## Cancel in Fluidd
 
 [Fluidd's configuration check](https://github.com/fluidd-core/fluidd/blob/v1.38.2/src/store/printer/getters.ts#L1055-L1080)
 looks for a section named `[gcode_macro CANCEL_PRINT]` even if the printer
-already exposes a working command. The [example config](../config/cfs-read-only.cfg)
+already exposes a working command. The [example config](../config/mmu.cfg)
 includes this section. For an existing installation, update the controller
 first, then add the section once, outside any other section.
 
@@ -57,7 +63,7 @@ Request a gate check when you need a fresh snapshot.
 
 Keep one `[respond]` section in the printer config so the screen can dismiss
 confirmation prompts. For local profiles, use `spoolman_support: off` in
-`[mmu_parameters]` as shown in the [example](../config/cfs-read-only.cfg).
+`[mmu_parameters]` as shown in [mmu_parameters_cfs.cfg](../config/mmu_parameters_cfs.cfg).
 Installing KlipperScreen Happy Hare Edition itself is separate.
 
 Operate one interface at a time. Other connected consoles can see the same
@@ -77,7 +83,7 @@ requires its own local permit and final operator observation.
 3. When idle, restart Klippy and KlipperScreen. Verify that the native
    **MMU** controls remain available and the old shortcuts are gone.
    The adapter starts closed, the path starts unknown and normal motion
-   stays locked. Run a native gate check with AFC absent.
+   stays locked. Run a native gate check.
 
 **Johnny deployment check.** The first gate read on Johnny with `8b1601a`
 succeeded and KlipperScreen showed the Happy Hare MMU menu. This check
@@ -115,7 +121,7 @@ qualify a load or unload.
 | Recover | `MMU_RECOVER` | Refresh sensors and report the path. No motor, state override, unlock or resume. |
 | Touchscreen pause | `MMU_PAUSE FORCE_IN_PRINT=1` | Lock the path through native pause without parking, restoring position or syncing a gear. A queued software command cannot replace a physical stop. |
 | Console status | `MMU_STATUS` | Report the cached reading and age without opening the port |
-| [FlowGuard](flowguard.md) | `MMU_FLOWGUARD` or `MMU_SYNC_FEEDBACK` | Report the last stock refill observation and any latched fault. The native gauge is active only during a supervised native purge. |
+| [FlowGuard](flowguard.md) | `MMU_FLOWGUARD` or `MMU_SYNC_FEEDBACK` | Report the last stock refill observation and any latched fault. The native gauge is active during a supervised native purge or monitored SD print. |
 
 ### Touchscreen differences
 
@@ -191,7 +197,7 @@ successful supervised button action use **Check All Gates** in Fluidd or
 Use the dashboard map editor outside a print workflow. Automatic printing,
 tool changes, preload, eject, bypass, automatic substitution, unlock, gear
 commands, LED control and Spoolman synchronization remain unavailable.
-Keep AFC disabled.
+Keep exclusive access to the adapter.
 
 ## Supervised slot 3 buttons
 
@@ -210,7 +216,7 @@ replay and is visible in console history. The local proof stays on the host.
 
 ### First installation check
 
-With AFC absent and no supervisor running, check that the printer is idle,
+With no supervisor running, check that the printer is idle,
 both heater targets are zero, and `mmu.motion_locked` is true. Select gate 2
 and use **Check Gate**. Verify the inlet and hub masks, buffer, profile and
 toolhead sensor. With no permit the native button should return a motion

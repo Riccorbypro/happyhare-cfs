@@ -38,10 +38,11 @@ from test_arrival_recovery import arrival_record
 from test_gate_snapshot import GatePort, REQUESTS as GATE_REQUESTS
 from test_mmu_cycle import history
 from test_partial_grip import draw_record, partial_grip_record
+from pinned_print import PrintCases
 from test_read_first import Clock, Endpoint, REPLIES, TX, UID, VERSION
 
 
-EXAMPLE = Path(__file__).resolve().parents[1] / "config/cfs-read-only.cfg"
+EXAMPLE = Path(__file__).resolve().parents[1] / "config/mmu.cfg"
 CANCEL_SECTION = "gcode_macro CANCEL_PRINT"
 
 
@@ -130,13 +131,18 @@ class FixturePrinter:
         self.gcode.register_output_handler(self.output.append)
 
         parser = RawConfigParser()
-        content = EXAMPLE.read_text(encoding="utf-8").replace(
-            "REPLACE_WITH_CONFIRMED_LINUX_DEVICE_PATH", "/dev/fixture-never-opened"
-        ).replace("default_ttg_map: 0, 1, 2, 3", "default_ttg_map: " + ", ".join(map(str, ttg_map)))
+        parser.read(EXAMPLE, encoding="utf-8")
+        for section in parser.sections():
+            if section.startswith("include "):
+                parser.read(EXAMPLE.with_name(section[8:]), encoding="utf-8")
+                parser.remove_section(section)
+        parser.set("mmu_unit cfs", "serial", "/dev/fixture-never-opened")
+        parser.set("mmu_parameters", "default_ttg_map", ", ".join(map(str, ttg_map)))
         if pinned:
-            content = content.replace("identity_mode: discover", "identity_mode: pinned")
-            content += f"\nexpected_uid_hex: {UID.hex()}\nexpected_version_serial_hex: {VERSION.hex()}\n"
-        parser.read_string(content + "\n" + unit_options + "\n[pause_resume]\n")
+            parser.set("mmu_unit cfs", "identity_mode", "pinned")
+            parser.set("mmu_unit cfs", "expected_uid_hex", UID.hex())
+            parser.set("mmu_unit cfs", "expected_version_serial_hex", VERSION.hex())
+        parser.read_string("[mmu_unit cfs]\n" + unit_options + "\n[pause_resume]\n")
         if cancel_macro is None:
             parser.remove_section(CANCEL_SECTION)
         if extra_config:
@@ -538,7 +544,7 @@ class FluiddGateTests(unittest.TestCase):
         self.assertTrue(status["motion_locked"])
 
 
-class NativeCommandTests(unittest.TestCase):
+class NativeCommandTests(PrintCases, unittest.TestCase):
     """Real registered Kalico commands, synthetic printer and serial replies.
 
     Exercise a nonidentity mapping with an alias. The second PETG gate
@@ -553,11 +559,15 @@ class NativeCommandTests(unittest.TestCase):
     def setUp(self):
         self.setup_printer()
 
-    def setup_printer(self, *, profiles=None, gates="0, 2", mapping=(2, 0, 3, 2)):
+    def setup_printer(self, *, profiles=None, gates="0, 2", mapping=(2, 0, 3, 2), sd_root=None):
         options = self.layout + f"native_gates: {gates}\n"
         if profiles is not None:
             options += f"native_profiles: {profiles}\n"
-        self.p = p = FixturePrinter(pinned=True, ttg_map=mapping, unit_options=options)
+        extra = ""
+        if sd_root:
+            extra = f"[virtual_sdcard]\npath: {sd_root}\n"
+            options += "flowguard_print: True\n"
+        self.p = p = FixturePrinter(pinned=True, ttg_map=mapping, unit_options=options, extra_config=extra)
         p.is_shutdown = lambda: False
         self.status = lambda: p.mmu.get_status(p.clock.now())
         self.run_code = p.run
@@ -586,6 +596,8 @@ class NativeCommandTests(unittest.TestCase):
         coords.last_position, coords.base_position = self.pos, [0., 0., 0., 11.]
         coords.get_status = lambda now: dict(gcode_position=coords._get_gcode_position())
         p.objects["gcode_move"] = coords
+        if sd_root:
+            self._sd_objects()
         self.saved_e = coords._get_gcode_position()[3]
         p.ready()
         for role in ("toolhead_runout_pin", "cutter_pin"):
@@ -744,6 +756,30 @@ class NativeCommandTests(unittest.TestCase):
         self.p.gcode.run_script("T0")
         self.assertEqual(self.status()["filament"], "Loaded")
         self.clean()
+
+    def test_sd_flowguard_rejects_conflicting_settings_before_ready(self):
+        base = self.layout + "native_gates: 2\n"
+        enabled = "flowguard_print: True\n"
+        sd = "[virtual_sdcard]\npath: /unused\n"
+        sensor = "[filament_switch_sensor toolhead_sensor]\nswitch_pin: !ToolHead:PC14\n"
+        for options, sections in (
+            (enabled, ""),
+            (enabled + "flowguard_enabled: 0", sd),
+            (enabled + "flowguard_print_sha256: abc", sd),
+            ("flowguard_print_sha256: " + "0"*64, sd),
+            (enabled, sd + "on_error_gcode: G28"),
+            (enabled + "toolhead_sensor: toolhead_sensor", sd + sensor + "runout_gcode: G28"),
+            (enabled, sd + "[gcode_macro G1]\nrename_existing: G101\ngcode: G101"),
+            (enabled, sd + "[gcode_macro M400]\nrename_existing: M440\ngcode: M440"),
+        ):
+            with self.subTest(options=options, sections=sections), self.assertRaises(configfile.error):
+                FixturePrinter(pinned=True, unit_options=base + options, extra_config=sections)
+        p = FixturePrinter()
+        p.ready()
+        status = p.mmu.get_status(0.)
+        self.assertTrue(status["cfs_read_only"])
+        self.assertFalse(status["cfs_print_enabled"])
+        self.assertEqual(status["cfs_print"]["phase"], "disabled")
 
     def test_native_rejects_invalid_configuration(self):
         for listing in ("2,2", "1,4", "-1", "ALL", "", "1,,2"):
@@ -3744,7 +3780,11 @@ purge_position: 3, 200
     def test_full_klippy_native_gates_closed_until_recovery(self):
         self._full_klippy(True, native=True)
 
-    def _full_klippy(self, panel, native=False):
+    @unittest.skipUnless(os.environ.get("CFS_KALICO_DICTIONARY"), "Set CFS_KALICO_DICTIONARY for full Klippy startup")
+    def test_full_klippy_sd_flowguard_startup(self):
+        self._full_klippy(True, native=True, monitor=True)
+
+    def _full_klippy(self, panel, native=False, monitor=False):
         header = """[mcu]
 serial: /dev/null
 
@@ -3755,24 +3795,38 @@ max_accel: 300
 
 [pause_resume]
 """
-        example = EXAMPLE.read_text(encoding="utf-8").replace(
+        files = {p.name: p.read_text(encoding="utf-8") for p in EXAMPLE.parent.glob("mmu*.cfg")}
+        hardware = files["mmu_hardware_cfs.cfg"].replace(
             "REPLACE_WITH_CONFIRMED_LINUX_DEVICE_PATH", "/dev/nonexistent-cfs-offline-fixture"
         )
         script = ""
         if panel:
-            example = example.replace("identity_mode: discover", "identity_mode: pinned")
-            example += (f"\nexpected_uid_hex: {UID.hex()}\nexpected_version_serial_hex: {VERSION.hex()}\n"
-                        "hardware_backend: klippy\nsafe_z: 40\n[respond]\n")
+            header += "\n[respond]\n"
+            hardware = hardware.replace("identity_mode: discover", "identity_mode: pinned")
+            hardware += (f"expected_uid_hex: {UID.hex()}\nexpected_version_serial_hex: {VERSION.hex()}\n"
+                         "hardware_backend: klippy\n")
+            files["mmu_macro_vars.cfg"] += "safe_z: 40\n"
             if native:
-                layout = NativeCommandTests.layout.replace("ToolHead:PC14", "gpio1").replace("ToolHead:PC13", "gpio2")
-                example = example.replace("hardware_backend: klippy\nsafe_z: 40\n[respond]",
-                                          layout + "native_gates: 2\n[respond]")
+                hardware += "toolhead_runout_pin: !gpio1\ncutter_pin: gpio2\n"
+                files["mmu_macro_vars.cfg"] += (
+                    "k1_purge_bucket: True\nsafe_y: 285\ncut_start_position: 39, 290\n"
+                    "cut_position: 39, 302\npurge_position: 188, 303.5\n"
+                    "service_min: 0, 0, 40\nservice_max: 306, 306, 300\n")
+                files["mmu_parameters_cfs.cfg"] += "native_gates: 2\n"
             script = ('MMU_SLICER_TOOL_MAP SKIP_AUTOMAP=0\nMMU_TTG_MAP MAP="0,2,2,3" QUIET=1\n'
                       'MMU_ENDLESS_SPOOL GROUPS="0,0,1,1" QUIET=1\nMMU_SELECT GATE=2\nMMU_STATS SHOWCOUNTS=1\n')
         with TemporaryDirectory(prefix="cfs-full-klippy-") as temporary:
             root = Path(temporary)
             config, commands = root / "printer.cfg", root / "commands.gcode"
-            config.write_text(header + example, encoding="utf-8")
+            if monitor:
+                files["mmu_parameters_cfs.cfg"] += "flowguard_print: True\n"
+                header += f"\n[virtual_sdcard]\npath: {root}\n"
+            files["mmu_hardware_cfs.cfg"] = hardware
+            folder = root / "mmu/cfs"
+            folder.mkdir(parents=True)
+            for name, text in files.items():
+                (folder / name).write_text(text, encoding="utf-8")
+            config.write_text(header + "\n[include mmu/cfs/mmu.cfg]\n", encoding="utf-8")
             commands.write_text(script + "MMU_STATUS\nPAUSE\nMMU_STATUS\nCANCEL_PRINT\nMMU_STATUS\n", encoding="utf-8")
             result = subprocess.run([
                 sys.executable, "-m", "klippy", str(config),

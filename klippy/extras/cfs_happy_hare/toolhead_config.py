@@ -25,6 +25,8 @@ class ToolheadConfig:
     safe_z: float | None
     safe_y: float | None
     k1_purge_bucket: bool
+    service_min: tuple | None = None
+    service_max: tuple | None = None
 
     @classmethod
     def read(cls, config):
@@ -59,7 +61,50 @@ class ToolheadConfig:
         cut_start, cut, _ = positions
         if cut_start is not None and (cut is None or cut_start[:2] == cut[:2]):
             raise config.error("cut_start_position requires a distinct cut_position in XY")
-        return cls(*pins, *positions, safe_z, safe_y, bucket)
+        limits = [config.getfloatlist(option, None) for option in ("service_min", "service_max")]
+        layout = cls(*pins, *positions, safe_z, safe_y, bucket,
+                     *(tuple(values) if values is not None else None for values in limits))
+        try:
+            layout._check_service_limits()
+        except CfsError as error:
+            raise config.error(str(error)) from error
+        return layout
+
+    @property
+    def clearance_z(self):
+        if self.service_min is None:
+            return self.safe_z
+        return max(self.safe_z, self.service_min[2])
+
+    def _check_service_limits(self, status=None, xyz=None):
+        """Check the entire configured route before approaching either service point."""
+        low, high = self.service_min, self.service_max
+        if low is None and high is None:
+            return
+        if (low is None or high is None or len(low) != 3 or len(high) != 3
+                or not all(isfinite(a) and isfinite(b) and a < b for a, b in zip(low, high))):
+            raise CfsError("Set service_min and service_max together with finite, increasing X,Y,Z bounds")
+        if self.safe_z is None or not isfinite(self.safe_z) or self.safe_z > high[2]:
+            raise CfsError("Service bounds require safe_z at or below service_max Z")
+        if self.safe_y is not None and not low[1] <= self.safe_y <= high[1]:
+            raise CfsError("safe_y is outside the CFS service bounds")
+        for name in POSITION_OPTIONS:
+            point = getattr(self, name)
+            if point is not None and (not all(a <= v <= b for a, v, b in zip(low, point, high))
+                                      or len(point) == 3 and point[2] < self.clearance_z):
+                raise CfsError(f"{name} is outside the CFS service bounds or below clearance")
+        if status is not None:
+            lower, upper = status["axis_minimum"], status["axis_maximum"]
+            if (len(lower) < 3 or len(upper) < 3 or not all(
+                    isfinite(a) and isfinite(b) and a <= x < y <= b
+                    for a, x, y, b in zip(lower, low, high, upper))):
+                raise CfsError("CFS service bounds are outside the homed axis limits")
+        if xyz is not None:
+            # Starting below clearance is allowed for the vertical lift only.
+            # A higher bed coordinate must be preserved, never clamped down.
+            x, y, z = xyz
+            if not (low[0] <= x <= high[0] and low[1] <= y <= high[1] and isfinite(z) and z <= high[2]):
+                raise CfsError("Current position is outside the CFS service bounds")
 
     def register_inputs(self, config, *, reused=()):
         pins = {name: getattr(self, name) for name in PIN_OPTIONS
@@ -85,8 +130,9 @@ class ToolheadConfig:
             raise CfsError(f"Configure safe_z and {target} before moving the toolhead")
         self.move_to_point(toolhead, eventtime, point, xy_speed=xy_speed, z_speed=z_speed, direct_xy=direct_xy)
 
-    def require_bucket_route(self, status):
+    def require_bucket_route(self, status, xyz=None):
         """Validate both approach and escape before entering the K1 service strip."""
+        self._check_service_limits(status, xyz)
         if self.safe_z is None or not isfinite(self.safe_z) or self.safe_z < K1_MINIMUM_SAFE_Z:
             raise CfsError("K1 purge bucket requires safe_z of at least 40 mm")
         if self.safe_y is None or not isfinite(self.safe_y) or self.purge_position is None:
@@ -102,21 +148,27 @@ class ToolheadConfig:
                       restore=False, direct_xy=False, before_move=None):
         if self.safe_z is None:
             raise CfsError("Set safe_z before moving the CFS toolhead")
+        if len(point) not in (2, 3) or not all(map(isfinite, point)):
+            raise CfsError("Expected a finite CFS toolhead position")
         status = toolhead.get_status(eventtime)
         if not set("xyz").issubset(status["homed_axes"]):
             raise CfsError("Home X, Y and Z before CFS toolhead travel")
-        if self.k1_purge_bucket:
-            self.require_bucket_route(status)
         x, y, current_z = toolhead.get_position()[:3]
-        target_z = point[2] if len(point) == 3 else max(current_z, self.safe_z)
-        if target_z < self.safe_z and not restore:
-            raise CfsError("A CFS service position is below safe_z")
+        if self.k1_purge_bucket:
+            self.require_bucket_route(status, (x, y, current_z))
+        else:
+            self._check_service_limits(status, (x, y, current_z))
+        clearance = self.clearance_z
+        target_z = point[2] if len(point) == 3 else max(current_z, clearance)
+        if target_z < clearance and not restore:
+            raise CfsError("A CFS service position is below safe_z or service_min Z")
         target_x, target_y = point[:2]
-        if restore and target_z < self.safe_z and self.safe_y is not None and target_y > self.safe_y:
+        if restore and target_z < clearance and self.safe_y is not None and target_y > self.safe_y:
             raise CfsError("Leave the rear CFS service area before restoring below safe_z")
-        crossing_z = max(current_z, target_z, self.safe_z)
-        if self.k1_purge_bucket and not restore:
-            # An explicit K1 service Z is a minimum, never a command to
+        crossing_z = max(current_z, target_z, clearance)
+        guarded = self.k1_purge_bucket or self.service_min is not None
+        if guarded and not restore:
+            # An explicit guarded service Z is a minimum, never a command to
             # bring the bed up under the chute or an already taller print.
             target_z = crossing_z
         lower, upper = status["axis_minimum"], status["axis_maximum"]
@@ -130,6 +182,10 @@ class ToolheadConfig:
                 xy_path.append((target_x, crossing_y))
         if (x, y) != (target_x, target_y):
             xy_path.append((target_x, target_y))
+        if self.service_min is not None:
+            for px, py in [(x, y), *xy_path]:
+                if not all(a <= v <= b for a, v, b in zip(self.service_min, (px, py, crossing_z), self.service_max)):
+                    raise CfsError("CFS travel is outside the configured service bounds")
         for position in ((x, y, current_z), (x, y, crossing_z),
                          *((px, py, crossing_z) for px, py in xy_path), (target_x, target_y, target_z)):
             if not all(isfinite(value) and lo <= value <= hi for value, lo, hi in zip(position, lower, upper)):
@@ -139,17 +195,19 @@ class ToolheadConfig:
         def move(coordinates, speed):
             if before_move is not None:
                 before_move()
-            if self.k1_purge_bucket and not set("xyz").issubset(toolhead.get_status(eventtime)["homed_axes"]):
+            if guarded and not set("xyz").issubset(toolhead.get_status(eventtime)["homed_axes"]):
                 raise CfsError("Home X, Y and Z before CFS toolhead travel")
             toolhead.manual_move(coordinates, speed)
         if crossing_z > current_z:
             move([None, None, crossing_z], z_speed)
-            if self.k1_purge_bucket and xy_path:
+            if guarded and xy_path:
                 toolhead.wait_moves()
+                if self.service_min is not None and tuple(toolhead.get_position()[:3]) != (x, y, crossing_z):
+                    raise CfsError("CFS vertical lift did not reach the planned service clearance")
         for path_x, path_y in xy_path:
             move([path_x, path_y, None], xy_speed)
         if target_z != crossing_z:
-            if self.k1_purge_bucket and xy_path:
+            if guarded and xy_path:
                 toolhead.wait_moves()
             move([None, None, target_z], z_speed)
         toolhead.wait_moves()

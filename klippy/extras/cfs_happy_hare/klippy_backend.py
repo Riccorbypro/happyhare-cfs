@@ -159,8 +159,8 @@ class KlippyToolhead:
         status = self.toolhead.get_status(self.clock.now())
         if not set("xyz").issubset(status["homed_axes"]):
             raise CfsError("Home X, Y and Z before K1 purge bucket travel")
-        self.layout.require_bucket_route(status)
         xyz = tuple(self.toolhead.get_position()[:3])
+        self.layout.require_bucket_route(status, xyz)
         if not all(lo <= v <= hi for lo, v, hi in zip(status["axis_minimum"], xyz, status["axis_maximum"])):
             raise CfsError("K1 toolhead position is outside the homed axis limits")
         return xyz
@@ -168,8 +168,8 @@ class KlippyToolhead:
     def _require_parked(self, deadline):
         x, y, z = self._bucket_position(deadline)
         target = self.layout.purge_position
-        minimum_z = target[2] if len(target) == 3 else self.layout.safe_z
-        if (x, y) != target[:2] or z < self.layout.safe_z or z < minimum_z:
+        minimum_z = target[2] if len(target) == 3 else self.layout.clearance_z
+        if (x, y) != target[:2] or z < self.layout.clearance_z or z < minimum_z:
             raise CfsError("K1 extrusion requires parking at the purge bucket")
 
     def park_for_load(self, deadline):
@@ -186,7 +186,7 @@ class KlippyToolhead:
         x, y, z = self._bucket_position(deadline)
         if y <= self.layout.safe_y:
             return
-        clear = (x, self.layout.safe_y, max(z, self.layout.safe_z))
+        clear = (x, self.layout.safe_y, max(z, self.layout.clearance_z))
         self._move_to(clear, deadline)
         if self._bucket_position(deadline) != clear:
             raise CfsError("K1 toolhead did not clear the purge bucket")
@@ -210,11 +210,11 @@ class KlippyToolhead:
             saved = self._saved
             # Service positions may not be used as a destination below clearance.
             for target in (self.layout.cut_start_position, self.layout.cut_position, self.layout.purge_position):
-                if target is not None and saved[:2] == target[:2] and saved[2] < self.layout.safe_z:
+                if target is not None and saved[:2] == target[:2] and saved[2] < self.layout.clearance_z:
                     raise CfsError("Saved position is below CFS clearance at a service point")
             if self.layout.k1_purge_bucket:
                 self._bucket_position(deadline)
-                if saved[1] > self.layout.safe_y and saved[2] < self.layout.safe_z:
+                if saved[1] > self.layout.safe_y and saved[2] < self.layout.clearance_z:
                     raise CfsError("Cannot restore below safe_z inside the rear CFS service area")
                 self.leave_purge(deadline)
             self._move_to(saved, deadline, restore=True)

@@ -81,7 +81,8 @@ class FlowGuard:
         s = self.status()
         fg, info = s["flowguard"], s["cfs_flowguard"]
         enabled = "enabled" if self.enabled else "disabled"
-        msg = f"CFS FlowGuard {enabled} (stock bang-bang, native purge only), {info['phase']}"
+        source = "SD print" if self.watch and self.watch.stream else "purge"
+        msg = f"CFS FlowGuard {enabled} (stock bang-bang, {source}), {info['phase']}"
         if info["buffer"] is not None:
             msg += (f", last slot {info['gate'] + 1}, {BUFFER_NAMES[info['buffer']]}, "
                     f"draw {info['draw_mm']:.2f} mm, refills {info['refills']}")
@@ -213,7 +214,10 @@ class RefillWatch:
         # continued forward drive. Require a separate full dwell in IDLE.
         if wheel > self.hold[1] + STOPPED_SPAN_MM:
             self._trip("fault", "CFS continued to advance into compression")
-        if now - self.hold[0] < .5:
+        # In a stream the switch may have been read at any point in the
+        # transaction. Count only time between complete observations.
+        observed_until = window_start if self.stream and window_start is not None else now
+        if observed_until - self.hold[0] < .5:
             return False
         # During continuous extrusion, keep all draw since the compression
         # edge for the *next* cycle. The stepped purge holds E stationary.
@@ -222,7 +226,7 @@ class RefillWatch:
             self._trip("clog", f"Slot {self.slot} compression did not release. Possible clog or slip")
         if abs(delta - (edge_e - self.last_e)) > 5. or (not self.stream and self.report["refill_count"] >= REFILL_LIMIT):
             self._trip("fault", "Unexpected refill distance or too many refills")
-        if self.last_e < 0 and not 24. <= delta <= 28.:
+        if self.start_buffer == 2 and self.last_e < 0 and not 24. <= delta <= 28.:
             self._trip("fault", "Initial refill did not match the prior 26 mm draw")
         self.report["refill_count"] += 1
         if not self.stream:
@@ -237,17 +241,21 @@ class RefillWatch:
 
 
 class PrintStream(RefillWatch):
-    """Offline continuous-print observer. No timer, serial port or G-code entry.
+    """Observe one coherent sample at a time from the owning print monitor.
 
-    The caller supplies one coherent set of verified CFS observations. Only
-    the simulator currently owns a print stream. Historical stepper position
-    estimates extruder demand, never actual movement of the filament.
+    Historical stepper position estimates demand, never actual filament travel.
     """
 
     stream = True
 
-    def __init__(self, gate, inlets, toolhead, mcu, arrival):
+    def __init__(self, gate, inlets, toolhead, mcu, arrival, *, initial_draw=0.):
         super().__init__({}, start_buffer=0, fresh_load=True, gate=gate)
+        # A neutral switch does not mean a full buffer. The caller must carry
+        # all E since the last verified purge refill into the first draw.
+        if not _finite(initial_draw) or not 0 <= initial_draw < DRAW_LIMIT:
+            raise CfsError("Invalid CFS draw at print handoff")
+        self.initial_draw = self.draw = initial_draw
+        self.last_e = -initial_draw
         self.mask = slot_mask(gate)
         if type(inlets) is not int or not 0 <= inlets <= 15 or not inlets & self.mask or arrival.level is not True:
             raise CfsError("Missing CFS print source or arrival")
@@ -255,34 +263,89 @@ class PrintStream(RefillWatch):
         self.edge = arrival.checkpoint()
         self.extruder = toolhead.get_extruder()
         self.stepper = getattr(self.extruder, "extruder_stepper", None)
-        if self.stepper is None:
+        self.motor = getattr(self.stepper, "stepper", None)
+        if self.motor is None:
             raise CfsError("Missing extruder stepper history")
         self.queue = self.extruder.get_trapq()
-        self.print_time = self.e0 = self.wheel0 = None
+        self.print_time = self.clock_offset = self.e0 = self.wheel0 = None
+        self.started = self.compressed_min = self.net_e = None
 
     def sample(self, now, *, started, mode, hub, inlets, buffer, wheel):
         if self.trigger:
             raise CfsError(self.reason)
-        if (not all(map(_finite, (now, started, wheel)))
+        # Compare full observation intervals. Close completion times alone
+        # can hide a stale reading early in the preceding transaction.
+        if (type(buffer) is not int or buffer not in (0, 1, 2)
+                or not all(map(_finite, (now, started, wheel)))
                 or not 0 <= now - started <= MAX_SAMPLE_GAP
-                or self.last_time is not None and started < self.last_time):
+                or self.started is not None and (started <= self.started or started < self.last_time
+                                                 or now - self.started > MAX_SAMPLE_GAP)):
             self._trip("fault", "Stale or invalid CFS print sample")
-        if (any(type(x) is not int for x in (mode, hub, inlets))
-                or mode != 2 or hub != self.mask or inlets != self.inlets
-                or self.arrival.level is not True or self.arrival.edges_after(self.edge)):
-            self._trip("fault", "CFS print route or switch history changed")
-        if (self.head.get_extruder() is not self.extruder or self.stepper is None
-                or self.extruder.extruder_stepper is not self.stepper or self.queue is None
-                or self.extruder.get_trapq() is not self.queue or self.stepper.stepper.get_trapq() is not self.queue):
-            self._trip("fault", "Extruder or motion queue changed")
-        stamp = self.mcu.estimated_print_time(now)
-        if (not _finite(stamp) or self.print_time is not None
-                and not 0 < stamp - self.print_time <= MAX_SAMPLE_GAP):
-            self._trip("fault", "Missing or stale MCU print history")
-        e = self.extruder.find_past_position(stamp)
-        if not _finite(e):
-            self._trip("fault", "Missing historical extrusion position")
+        try:
+            stamp, e = self._history(now, mode, hub, inlets)
+        except CfsError as error:
+            self.fault("fault", str(error))
+            raise
+        except Exception as error:
+            # A failed Klippy callback must also latch outside monitor().
+            self.fault("fault", f"CFS print history unavailable: {error}")
+            raise CfsError(self.reason) from error
         if self.print_time is None:
             self.e0, self.wheel0 = e, wheel
-        self.print_time = stamp
-        self.observe(dict(t=now, e=e-self.e0, buffer=buffer, forward_mm=self.wheel0-wheel))
+            self.clock_offset = stamp - now
+        self.print_time, self.started = stamp, started
+        e, forward = e - self.e0, self.wheel0 - wheel
+        self.net_e = e
+        self._balance(e, forward, buffer)
+        self.observe(dict(t=now, e=e, buffer=buffer, forward_mm=forward), window_start=started)
+
+    def _history(self, now, mode, hub, inlets):
+        edges = self.arrival.edges_after(self.edge)
+        if (any(type(x) is not int for x in (mode, hub, inlets))
+                or mode != 2 or hub != self.mask or inlets != self.inlets
+                or self.arrival.level is not True or edges is None or edges):
+            raise CfsError("CFS print route or switch history changed")
+        if (self.head.get_extruder() is not self.extruder or self.stepper.stepper is not self.motor
+                or self.extruder.extruder_stepper is not self.stepper or self.queue is None
+                or self.extruder.get_trapq() is not self.queue or self.motor.get_trapq() is not self.queue):
+            raise CfsError("Extruder or motion queue changed")
+        stamp = self.mcu.estimated_print_time(now)
+        # A slowly advancing but stale estimate can pass every adjacent
+        # timestamp check. Bound total skew from the stream's first poll.
+        if (not _finite(stamp) or self.print_time is not None
+                and (not 0 < stamp - self.print_time <= MAX_SAMPLE_GAP
+                     or abs(stamp - now - self.clock_offset) > MAX_SAMPLE_GAP)):
+            raise CfsError("Missing or stale MCU print history")
+        e = self.extruder.find_past_position(stamp)
+        if not _finite(e):
+            raise CfsError("Missing historical extrusion position")
+        return stamp, e
+
+    def _balance(self, e, forward, state):
+        # Only new high-water E consumes draw. Still check the instantaneous
+        # position for surplus filament during a retract or a refill.
+        high = max(self.high_e, e)
+        if high - e > RELEASE_LIMIT or forward - (self.initial_draw + e) > RELEASE_LIMIT:
+            self._trip("fault", "Excessive retraction or CFS supply during print")
+        pending = self.initial_draw + high - forward
+        if pending > DRAW_LIMIT:
+            self._trip("fault", f"CFS print exceeded the {DRAW_LIMIT:g} mm cumulative draw limit")
+        if pending >= DRAW_LIMIT:
+            self.waiting = True
+        if state != 1:
+            self.compressed_min = None
+            return
+        if self.compressed_min is not None:
+            if forward > self.compressed_min + STOPPED_SPAN_MM:
+                self._trip("fault", "CFS continued to advance into compression")
+            self.compressed_min = min(self.compressed_min, forward)
+        else:
+            self.compressed_min = forward
+        if self.hold is not None or forward - self.origin >= 1.:
+            # Compare every compression edge to the original baseline too.
+            # Per-burst tolerance cannot accumulate as extra draw or slack.
+            edge_e = self.hold[2] if self.hold is not None else high
+            if abs(self.initial_draw + edge_e - forward) > RELEASE_LIMIT:
+                self._trip("fault", "Cumulative CFS refill imbalance")
+            if high - edge_e > RELEASE_LIMIT:
+                self._trip("clog", f"Slot {self.slot} compression did not release. Possible clog or slip")

@@ -23,7 +23,7 @@ COMMANDS = {
     "MMU_ENDLESS_SPOOL": "Save gate groups with the Fluidd map, without automatic substitution",
     "MMU_STATS": "Report MMU checks and supervised command counts since startup",
     "MMU_PAUSE": "Lock the CFS path without parking or automatic recovery",
-    "MMU_FLOWGUARD": "Show or enable CFS bang-bang monitoring for native purge",
+    "MMU_FLOWGUARD": "Show or enable CFS bang-bang monitoring for native purge and print",
     "MMU_SYNC_FEEDBACK": "Show stock CFS dual-switch feedback without moving the drive",
 }
 MAP_COMMANDS = ("MMU_SLICER_TOOL_MAP", "MMU_TTG_MAP", "MMU_ENDLESS_SPOOL")

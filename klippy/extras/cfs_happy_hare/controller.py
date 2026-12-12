@@ -18,6 +18,7 @@ from .happy_hare import ExternalFilamentCommands, ExternalToolChange, FILAMENT_C
 from .klippy_backend import KlippyHardwareBackend
 from .load_operator import AttendedLoad
 from .native import NativeCommands, read_native_profiles
+from .print_monitor import PrintMonitor
 from .protocol import CfsError
 from .read_first import MOTION_LOCKED, ReactorClock, ReadFirstCfs, valid_uid, valid_version
 from .rewind_check import check_rewind_start
@@ -89,6 +90,18 @@ class CfsReadOnlyUnit:
         self.flowguard_enabled = config.getboolean("flowguard_enabled", bool(self.native_gates))
         if self.flowguard_enabled and not self.native_gates:
             raise config.error("CFS FlowGuard requires native_gates")
+        self.print_digest = config.get("flowguard_print_sha256", None)
+        self.print_enabled = config.getboolean("flowguard_print", False)
+        if self.print_digest is not None and (not self.print_enabled or not re.fullmatch("[a-f0-9]{64}", self.print_digest)):
+            raise config.error("flowguard_print_sha256 needs flowguard_print and one lowercase SHA-256")
+        if self.print_enabled:
+            if not self.flowguard_enabled:
+                raise config.error("flowguard_print requires enabled native FlowGuard")
+            if not config.has_section("virtual_sdcard"):
+                raise config.error("CFS print monitoring requires [virtual_sdcard]")
+            error_script = config.getsection("virtual_sdcard").get("on_error_gcode", "").strip()
+            if error_script not in ("", "TURN_OFF_HEATERS"):
+                raise config.error("Use the default virtual_sdcard error handler or TURN_OFF_HEATERS")
         self.legacy_inputs = {}
         # Keep established Klippy pin owners, including existing status monitors.
         sections = {section.get_name().casefold(): section for section in config.get_prefix_sections("")}
@@ -106,6 +119,9 @@ class CfsReadOnlyUnit:
             if section is None or expected is None or section.get(pin_key, None) != expected:
                 raise config.error(f"{option} must reference an existing [{prefix} ...] with the same {role}")
             if self.native_gates and role == "toolhead_runout_pin":
+                if self.print_enabled and any(section.get(key, "").strip() for key in (
+                        "runout_gcode", "immediate_runout_gcode")):
+                    raise config.error("CFS print monitoring requires a passive runout switch without scripts")
                 if (name.strip() != "toolhead_sensor" or section.get("insert_gcode", None) is not None
                         or section.getboolean("check_on_print_start", False)):
                     raise config.error("Native CFS needs toolhead_sensor without insert_gcode or forced print checks")
@@ -120,6 +136,7 @@ class CfsReadOnlyUnit:
                 "has_bypass": False, "selector_type": "VirtualSelector", "can_crossload": False,
                 "first_gate": 0, "show_bypass": False, "read_only": not self.native_gates, "hardware_backend": self.hardware_backend,
                 "safe_z": self.toolhead.safe_z, "safe_y": self.toolhead.safe_y,
+                "service_min": self.toolhead.service_min, "service_max": self.toolhead.service_max,
                 "cut_position": self.toolhead.cut_position,
                 "purge_position": self.toolhead.purge_position}
 
@@ -131,6 +148,8 @@ class CfsReadOnlyController:
             raise config.error("Read-only CFS requires [pause_resume]")
         protected = LOCKED_COMMANDS.union(OVERRIDES, READ_COMMANDS, FILAMENT_COMMANDS, GATE_COMMANDS,
                                           (SLOT3_COMMAND, REWIND_CHECK, CONFIRM, CANCEL_ALIAS))
+        if unit.print_enabled:
+            protected = protected.union(PrintMonitor.SD_CODES, PrintMonitor.PASS_THROUGH, ("M25",))
         cancel_macro = False
         for section in config.get_prefix_sections(""):
             name = section.get_name().upper()
@@ -165,6 +184,10 @@ class CfsReadOnlyController:
         self._selection = Selection(Path.UNKNOWN)
         self._motion = None
         self.native = None
+        self.print_job = None
+        self.print_digest = unit.print_digest
+        self.print_enabled = unit.print_enabled
+        self.print_result = {"phase": "inactive" if self.print_enabled else "disabled"}
         self.flowguard = FlowGuard(unit.flowguard_enabled)
         self._filament_commands = None
         self._pending_filament = None
@@ -185,6 +208,8 @@ class CfsReadOnlyController:
         if unit.native_gates:
             self.native = NativeCommands(self, unit.native_gates, unit.native_profiles)
             self._filament_commands = ExternalFilamentCommands(self.native)
+        if self.print_enabled:
+            PrintMonitor.register(self)
         self.external_cfs_toolchange = ExternalToolChange(self.native or self.cfs)
         COMMAND_REGISTRY["MmuChangeToolCommand"](self)
         for tool in range(self.num_gates):
@@ -341,6 +366,8 @@ class CfsReadOnlyController:
             self._pending_filament = None
 
     def stop(self, *args):
+        if self.print_job:
+            self.print_job.shutdown()
         self._cancel_slot3_trial()
         self.cfs.stop(*args)
         if self._motion is not None:
@@ -365,7 +392,8 @@ class CfsReadOnlyController:
             self.cancel, self.reject_motion, self.reject_motion,
         )):
             self.gcode.register_command(name, None)
-            self.gcode.register_command(name, handler, desc=CANCEL_HELP if name == "CANCEL_PRINT" else MOTION_LOCKED)
+            self.gcode.register_command(name, handler, desc=CANCEL_HELP if name == "CANCEL_PRINT" else (
+                "Happy Hare CFS controlled print boundary" if self.native else MOTION_LOCKED))
 
     def _bind_fluidd_cancel(self):
         # Kalico applies rename_existing on connect, in include order. Once
@@ -376,6 +404,8 @@ class CfsReadOnlyController:
             self.gcode.register_command(name, self.cancel, desc=CANCEL_HELP)
 
     def pause_unknown(self, reason):
+        if self.print_job:
+            self.print_job.interrupt(reason)
         if self.native:
             self.native.invalidate()
         else:
@@ -392,14 +422,18 @@ class CfsReadOnlyController:
             self.pause_resume.is_paused = True
 
     def pause(self, gcmd):
+        if self.print_job:
+            self.print_job.interrupt("Print interrupted by PAUSE")
         self._cancel_slot3_trial()
         if self._motion is None:
-            self.pause_unknown(MOTION_LOCKED)
+            self.pause_unknown("CFS paused. Check the filament path." if self.native else MOTION_LOCKED)
         else:
             self._motion.disconnect()
-        gcmd.respond_info(MOTION_LOCKED)
+        gcmd.respond_info("CFS paused. Automatic resume locked." if self.native else MOTION_LOCKED)
 
     def cancel(self, gcmd):
+        if self.print_job:
+            self.print_job.interrupt("Print cancelled", cancelled=True)
         self._cancel_slot3_trial()
         if self._motion is not None:
             self._motion.disconnect()
@@ -407,6 +441,8 @@ class CfsReadOnlyController:
         self.psm.set_read_only_print_state("cancelled")
 
     def reject_motion(self, gcmd):
+        if self.native:
+            raise gcmd.error("Unsupported CFS operation or motion locked. Check MMU_STATUS.")
         raise gcmd.error(MOTION_LOCKED)
 
     def _cancel_slot3_trial(self):
@@ -450,6 +486,8 @@ class CfsReadOnlyController:
         return self._offer_slot3_trial(operation, backend, deadline=deadline)
 
     def _require_slot3_host_idle(self):
+        if self.print_job:
+            raise CfsError("FlowGuard owns the CFS print connection")
         if self.native and self.native.current:
             raise CfsError("A native CFS command owns the adapter")
         if self._slot3_trial is None or self.pause_resume is None or self.cfs.state == "stopped":
@@ -492,6 +530,8 @@ class CfsReadOnlyController:
         gcmd.respond_info("CFS rewind check " + json.dumps(result, sort_keys=True))
 
     def read(self, gcmd):
+        if self.print_job:
+            raise gcmd.error("FlowGuard owns the CFS print connection")
         trial = self._slot3_trial
         if self.native and (self.native.current or self.native.anchor or self.native.failed):
             raise gcmd.error("Use MMU_CHECK_GATES for native CFS diagnostics")
@@ -523,7 +563,7 @@ class CfsReadOnlyController:
 
     def locked(self):
         if self.native:
-            return self.selection.path == Path.UNKNOWN
+            return self.print_job is not None or self.selection.path == Path.UNKNOWN
         return self._motion is None or self._motion.motion_locked
 
     def report_status(self, gcmd):
@@ -533,6 +573,10 @@ class CfsReadOnlyController:
                           f"print_state={self.psm.print_state}; tool_to_gate_map={self.ttg_map}")
         if self.panel and self._motion is None:
             gcmd.respond_info(self.flowguard.describe())
+            if self.print_enabled:
+                result = self.print_job.status() if self.print_job else self.print_result
+                gcmd.respond_info(f"CFS SD {result['phase']}, samples={result.get('samples', 0)}, "
+                                  f"idle_verified={result.get('idle_verified', False)}")
             gcmd.respond_info(self.panel.route())
             gcmd.respond_info(self.panel.describe(self.reactor.monotonic()))
 
@@ -574,11 +618,15 @@ class CfsReadOnlyController:
             "cfs_hardware_backend": "klippy" if self.hardware is not None else "read_only",
             "cfs_sensor_levels": {name: switch.level for name, switch in self.cfs_inputs.items()},
             "cfs_read_state": self.cfs.state,
+            "cfs_read_only": self.native is None,
+            "cfs_print_enabled": self.print_enabled,
             "cfs_rewind": {k: v.copy() for k, v in self._attended.observations.items()} if self._attended else {},
             "cfs_load": (self.native.last if self.native and self.native.last else
                          self._fluidd or self._attended_load).status() if self._attended_load else {},
             **(self.native.status() if self.native else {}),
+            "cfs_print": self.print_job.status() if self.print_job else self.print_result.copy(),
+            **({"operation": "print", "action": "Printing"} if self.print_job else {}),
             "cfs_slot3_trial": self._slot3_trial.state if self._slot3_trial is not None else "unavailable",
-            "cfs_serial_open": self.cfs.transport is not None or normal_serial_open or (
+            "cfs_serial_open": bool(self.print_job and self.print_job.opened) or self.cfs.transport is not None or normal_serial_open or (
                 self._slot3_trial is not None and self._slot3_trial.transport_open),
         }

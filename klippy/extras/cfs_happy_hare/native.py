@@ -57,6 +57,7 @@ class NativeCommands:
         # A cut clears the tube but can leave the previous polymer in the nozzle.
         # Only a successful grip and full purge replace this record.
         self.residual = None
+        self.print_source = None
         self.current = self.last = self.anchor = None
         self.failed = False
         self.last_tool = -1
@@ -71,13 +72,16 @@ class NativeCommands:
         # retaining the printer's own handler for the actual pause/cancel.
         endpoints = self.host.printer.lookup_object("webhooks")._endpoints
         for name in ("pause_resume/pause", "pause_resume/cancel"):
-            def interrupt(request, original=endpoints[name]):
+            def interrupt(request, original=endpoints[name], cancel=name.endswith("/cancel")):
+                if self.host.print_job:
+                    self.host.print_job.interrupt("Print pause or cancel requested", cancelled=cancel)
                 if self.current:
                     self.current.interrupted = True
                 return original(request)
             endpoints[name] = interrupt
 
     def invalidate(self):
+        self.print_source = None
         self.anchor = self.last_motion = None
         self.failed = True
         self.host.commit(UNKNOWN)
@@ -88,10 +92,11 @@ class NativeCommands:
         sensor = self.host.cfs_inputs["toolhead_runout_pin"]
         loaded = saved.path == Path.LOADED
         edge, _, e = self.anchor
+        unmonitored = not self.host.print_job
         if (self.host.cfs.state in ("failed", "stopped") or sensor.level is not loaded
                 or sensor.checkpoint() != edge or (loaded and (
                     self.host.ttg_map[saved.tool] != saved.gate
-                    or self.host.hardware.toolhead_adapter.toolhead.get_position()[3] != e))):
+                    or (unmonitored and self.host.hardware.toolhead_adapter.toolhead.get_position()[3] != e)))):
             self.invalidate()
             return UNKNOWN
         return saved
@@ -222,9 +227,12 @@ class NativeCommands:
             host.panel.publish(move.snapshot)
             move.cycle.update(stage="complete", final_wheel=wheel)
             if move.rewind:
+                self.print_source = None
                 host.panel.counts["unloads"] += 1
             if move.feed:
                 self.residual = move.profiles[result.gate]
+                self.print_source = (move.expected_inlets,
+                                     move.nozzle["commanded_mm"] - move.nozzle["refills"][-1]["e"])
                 host.panel.counts["loads"] += 1
             if old.path == Path.LOADED and result.tool != old.tool:
                 self.last_tool = old.tool
@@ -320,6 +328,12 @@ class _NativeMove(AttendedLoad):
         if obj is None:
             raise CfsError(f"Native CFS requires {name}")
         return obj.get_status(self.clock.now())
+
+    def _print_idle(self):
+        return super()._print_idle() or (
+            self.host.print_result["phase"] == "complete"
+            and self._status("print_stats")["state"] == "complete"
+        )
 
     def _guard(self):
         super()._guard()

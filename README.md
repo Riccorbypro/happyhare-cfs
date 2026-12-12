@@ -2,12 +2,41 @@
 
 **Experimental.** This project connects Happy Hare 4.2.0 to the original four-slot Creality CFS running stock firmware. Happy Hare manages tool selection and filament state. A Klippy driver translates requests to the CFS over RS-485. The integration targets the pinned Kalico and Happy Hare revisions below.
 
-**Motion is locked by default.** Klippy starts with the adapter closed and the filament path unknown. Use the [offline tests](#run-the-tests) first. Read the [bus ownership and handshake guide](docs/read-handshake.md) before connecting hardware. AFC and Happy Hare must never share the adapter.
+**Motion is locked by default.** Klippy starts with the adapter closed and the filament path unknown. Use the [offline tests](#run-the-tests) first. Read the [bus ownership and handshake guide](docs/read-handshake.md) before connecting hardware. Only one driver may own the adapter.
+
+## Install on a supported Linux host
+
+```sh
+git clone https://github.com/Riccorbypro/happyhare-cfs.git
+cd happyhare-cfs
+./installer.sh
+```
+
+Choose **Check compatibility** first. The installer supports the pinned **Kalico 10fcfc3** and **Happy Hare 4.2.0 c096ee2** sources. Stock Klipper and other versions are not yet supported. With Klippy stopped, choose **Install** and review the paths. The [installer guide](docs/installer.md) covers existing Happy Hare links, verification and rollback.
+
+The installer creates a Happy Hare V4 configuration under `mmu/cfs/` in the printer config directory. Back up your settings, then remove conflicting includes and macros before adding the single line below to `printer.cfg`. The installer leaves that file and the running service alone.
+
+```ini
+[include mmu/cfs/mmu.cfg]
+```
+
+| File | What to configure |
+| --- | --- |
+| [mmu.cfg](config/mmu.cfg) | The logical MMU, three relative includes and the Fluidd cancel command. |
+| [mmu_hardware_cfs.cfg](config/mmu_hardware_cfs.cfg) | Serial path, identity, hardware backend, arrival, cutter and optional bypass pins. |
+| [mmu_macro_vars.cfg](config/mmu_macro_vars.cfg) | Cut approach, stroke, purge position, Y clearance, minimum Z and optional XYZ service bounds. |
+| [mmu_parameters_cfs.cfg](config/mmu_parameters_cfs.cfg) | Tool map, enabled gates, material temperatures and print-time FlowGuard. |
+
+The pinned Klippy parser combines the three `[mmu_unit cfs]` sections into one unit. Keep each option in its designated file. If upgrading from a single CFS config, transfer the values locally and retire its include before activating this set.
+
+Start with identity discovery. After pinning the box and qualifying your setup, [native gates](docs/native-commands.md) enable ordinary Load, Unload and tool selection without a permit per move. A restart or uncertain path requires verification again. [Supervised single-tool SD printing](docs/flowguard.md#supervised-virtual-sd-printing) is a separate opt-in.
+
+## What works
 
 | Capability | Validation |
 | --- | --- |
 | [Normal manual Happy Hare commands](docs/native-commands.md) | Opt-in K1 mode for explicitly enabled gates with material profiles. Supervised slot 3 unload succeeded. Reload paused at arrival. Cross-gate changes are tested offline. |
-| [FlowGuard and stock bang-bang refills](docs/flowguard.md) | The native purge monitor and UI status are tested offline, including a recorded PETG trace. Continuous-print monitoring is simulation-only. |
+| [FlowGuard and stock bang-bang refills](docs/flowguard.md) | Purge replay and continuous monitoring through the real Kalico virtual SD worker passed offline. Bounded single-tool prints still need a supervised hardware trial. |
 | Identity and status reads | Verified on Johnny, the K1 Max test printer. `CFS_READ` closes the port after one diagnostic. |
 | [Fluidd MMU panel](docs/fluidd.md) | Johnny verified a live Check Gate, gate 2 selection and a saved PETG profile. These controls leave the heaters and drives off. |
 | [Native Happy Hare controls in Fluidd and KlipperScreen Happy Hare Edition](docs/fluidd.md#native-happy-hare-controls) | Johnny's first check of `8b1601a` confirmed a successful gate read and the touchscreen MMU menu before the separate CFS button was removed. Tool mapping, session counters, recovery checks and touchscreen profile edits have offline coverage. |
@@ -21,7 +50,7 @@
 
 **Upgrading an existing installation?** [Remove the old CFS shortcuts](docs/fluidd.md#upgrading-from-the-old-shortcuts) before restarting. Both interfaces now use their existing Happy Hare MMU controls.
 
-The archived profile uses a CH340 USB-to-RS-485 adapter at 230400 baud, 8N1, box address 1, and a version prefix of `113`, consistent with application 1.1.3. Johnny's identity was verified on the printer and stays in its local config. Tests use synthetic identity and calibration data. The [handshake runbook](docs/read-handshake.md) covers cutover, expected replies, stop conditions, and return to AFC.
+The archived profile uses a CH340 USB-to-RS-485 adapter at 230400 baud, 8N1, box address 1, and a version prefix of `113`, consistent with application 1.1.3. Johnny's identity was verified on the printer and stays in its local config. Tests use synthetic identity and calibration data. The [handshake runbook](docs/read-handshake.md) covers cutover, expected replies and stop conditions.
 
 ## Check compatibility first
 
@@ -54,15 +83,17 @@ After the fixture checks, remove the overlay and compare against the original cl
 python tools/install_offline.py uninstall --kalico "$KALICO_FIXTURE"
 ```
 
-Use the same installer and [read-only config template](config/cfs-read-only.cfg) for the later approved cutover. The template requires a confirmed Linux adapter path. Gate labels, tool assignments and groups default to Happy Hare configuration until saved in the panel. Every process starts with an unknown physical path. The default controller leaves stock hardware initialization, saved selection restoration, print workflows and motion callbacks disabled. Native pause suspends the virtual SD job or host without saving or restoring position. The pinned panel can check a path during recovery. Overriding the path, resuming or starting a virtual SD print stays blocked.
+Use the same installer and [read-first configuration](config/mmu.cfg) for the later approved cutover. The template requires a confirmed Linux adapter path. Gate labels, tool assignments and groups default to Happy Hare configuration until saved in the panel. Every process starts with an unknown physical path. The default controller leaves stock hardware initialization, saved selection restoration, print workflows and motion callbacks disabled. Native pause suspends the virtual SD job or host without saving or restoring position. The pinned panel can check a path during recovery. Path overrides and resume remain locked. The optional FlowGuard print mode adds a checked virtual SD start.
 
-## Configure the printer in one file
+## Configure the printer
 
-Put the printer-specific values in the `[mmu_unit cfs]` section of [the same configuration file](config/cfs-read-only.cfg). `toolhead_runout_pin` uses Klipper pin syntax and is required when configuring toolhead positions. `cutter_pin` and `bypass_runout_pin` are optional. When a pin appears here it belongs to the CFS unit, so the same physical pin cannot also be assigned in a standalone sensor section. Read-only installations that already own those sensors can leave the options commented. Configured inputs expose their levels and retain edge history for the translator.
+Set the pins in [mmu_hardware_cfs.cfg](config/mmu_hardware_cfs.cfg). `toolhead_runout_pin` uses Klipper pin syntax and is required when configuring toolhead positions. `cutter_pin` and `bypass_runout_pin` are optional. When a pin appears here it belongs to the CFS unit, so the same physical pin cannot also be assigned in a standalone sensor section. Read-only installations that already own those sensors can leave the options commented. Configured inputs expose their levels and retain edge history for the translator.
 
-Set `cut_position` and `purge_position` to absolute Klipper machine coordinates in millimetres, using `X,Y` or `X,Y,Z`. On a cutter actuated by toolhead travel, set `cut_start_position` to the released approach point. The translator moves from there to `cut_position` for the stroke and returns to the approach point for release. With `cut_position` alone, it moves there and invokes the backend's cutter action. The purge action runs at `purge_position`. A cutter-free profile can omit the cut pin and points. Translating a cut-based unload still requires fresh cutter confirmation. Configuring a bypass sensor supplies its level and edges. Bypass motion remains outside the supported translation path.
+In [mmu_macro_vars.cfg](config/mmu_macro_vars.cfg) set `cut_position` and `purge_position` to absolute Klipper machine coordinates in millimetres, using `X,Y` or `X,Y,Z`. On a cutter actuated by toolhead travel, set `cut_start_position` to the released approach point. The translator moves from there to `cut_position` for the stroke and returns to the approach point for release. With `cut_position` alone, it moves there and invokes the backend's cutter action. The purge action runs at `purge_position`. A cutter-free profile can omit the cut pin and points. Translating a cut-based unload still requires fresh cutter confirmation. Configuring a bypass sensor supplies its level and edges. Bypass motion remains outside the supported translation path.
 
 Set `safe_z` to the lowest numeric Z at which the printer can cross the cut and purge areas. With `k1_purge_bucket: True`, the default and minimum `safe_z` are 40 mm. The guarded travel helper verifies XYZ homing and the printer's axis limits before moving, reaches safe Z before moving in XY, and preserves an already higher Z during the crossing. An explicit position Z must meet the configured minimum. The coordinates and 40 mm policy are independent of the user's G-code offsets. Verify final coordinates and clearances for the individual printer before attaching a motion backend. [Klipper position and travel limits](https://www.klipper3d.org/Status_Reference.html#toolhead)
+
+Optionally set both `service_min` and `service_max` to inclusive X,Y,Z bounds (mm) for cutter and purge moves. The box must fit inside the printer's axis limits and cover the starting XY, clearance line and service points. The higher of the minimum service Z and safe Z sets the crossing height. A lower starting Z permits an initial vertical lift. An already higher Z is preserved, and a start above the service maximum is rejected. These bounds only constrain service travel. Verify the actual route is clear of the build, wiper and other obstructions.
 
 Set `safe_y` in front of rear service hardware. K1 purge-bucket travel requires this value and `purge_position`. After reaching Z clearance, the head moves forward if necessary, crosses in X on the clear side of `safe_y`, and enters the bucket along Y. It parks before feed even with purge skipped. The configured cutter stroke and withdrawal still follow their direct approach-to-cut path. Before restoring position, the head leaves the bucket along Y, completes the move and waits one second for the hopper to return. Restoration below `safe_z` requires a destination outside the rear service strip.
 
@@ -80,9 +111,9 @@ The supervisor supplies the motion profile, calibrated Klippy movement speeds, p
 
 The [AFC CFS driver](https://github.com/AFCProject/AFC-Klipper-Add-On/blob/c95258bd1942d36a0dd80a0103cb9adf0dbf91aa/extras/AFC_CFS.py) uses a Klippy-owned reactor transport and calls the driver from lane load and unload handlers. This bridge follows that ownership model with Happy Hare's tool map and path state as the source of truth. Johnny's attended operations cover cold rewind, arrival, gear capture, nozzle priming and a loaded-to-loaded slot 3 cycle. AFC was disabled throughout these tests. The paired-command trial reserves only the two exact dispatches. It requires continuous physical supervision and a final output observation. In the legacy trial configuration, standalone commands and printing remain locked.
 
-There is no general read-only toggle. A permit can enable a particular physical operation while `motion_locked` remains true for ordinary commands. Live tool changes, print-time runout and automatic recovery need their own tested handoffs. Stock Happy Hare operations that rely on an MMU gear stepper, stepper calibration or synchronization have no equivalent on this stock serial CFS.
+Check `mmu.cfs_read_only` for the configured command mode and `mmu.motion_locked` for current manual command availability. Native mode can temporarily lock manual motion during a monitored print. Slicer-driven changes, automatic spool substitution and automatic recovery remain unavailable. Stock Happy Hare operations that rely on an MMU gear stepper, stepper calibration or synchronization have no equivalent on this stock serial CFS.
 
-To build a reproducible source bundle, run `python tools/install_offline.py bundle cfs-happy-hare-read-first.zip`. The bundle includes the integration, patches, example config, runbook, and test fixtures. Upstream source trees are obtained separately.
+To build a reproducible source bundle, run `python tools/install_offline.py bundle cfs-happy-hare-read-first.zip`. The bundle includes the integration, patches, configuration templates, runbook, and test fixtures. Upstream source trees are obtained separately.
 
 ## Run the tests
 

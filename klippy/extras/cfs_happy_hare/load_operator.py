@@ -118,6 +118,9 @@ class AttendedLoad:
     def _status(self, name):
         return self.host.printer.lookup_object(name).get_status(self.clock.now())
 
+    def _print_idle(self):
+        return self._status("print_stats")["state"] == "standby"
+
     def _guard(self):
         host = self.host
         bypass = host.cfs_inputs.get("bypass_runout_pin")
@@ -125,7 +128,7 @@ class AttendedLoad:
                 or (bypass is not None and bypass.level is not False)
                 or host.cfs.state in ("stopped", "reading", "failed")
                 or tuple(host.ttg_map) != self.expected_map or not host.hardware.layout.k1_purge_bucket
-                or self._status("print_stats")["state"] != "standby"
+                or not self._print_idle()
                 or self._status("heater_bed")["target"] != 0
                 or self._status("extruder")["target"] != (self.heat_target if self.heating else 0)
                 or (not self.cutting and host.cfs_inputs["cutter_pin"].level is not False)

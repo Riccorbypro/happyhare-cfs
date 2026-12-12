@@ -7,7 +7,8 @@ import struct
 import unittest
 
 from klippy.extras.cfs_happy_hare.protocol import CfsError
-from klippy.extras.cfs_happy_hare.warmup_recovery import validate
+from klippy.extras.cfs_happy_hare.warmup_recovery import settled_neutral_arrival, validate
+from test_arrival_handoff import _record as _arrival_record
 
 
 def _sample(event, when, position):
@@ -69,7 +70,53 @@ def history():
                 cold=dict(hub_mask=4, inlet_mask=15, buffer=1, wheel=-130., captured_at=60.))
 
 
+def neutral_macro_stop():
+    evidence = _arrival_record()
+    for key in ("fault", "exit"):
+        row = evidence[key]
+        state, mmu, watch = row["state"], row["mmu"], row["watch"]
+        state.update(webhooks=dict(state="ready"), virtual_sdcard=dict(is_active=False, file_path=None))
+        mmu.update(reason_for_pause="Slot 3 buffer did not stay in compression after stage 6",
+                   operation=None, print_state="pause_locked")
+        state["mmu"] = {k: mmu[k] for k in ("filament", "motion_locked", "cfs_serial_open", "cfs_faulted",
+                                             "operation", "print_state", "cfs_sensor_levels")}
+        watch.update(edge_count=2, edges=[[4., False], *watch["edges"]])
+        trace = mmu["cfs_load"]["trace"]
+        start = next(i for i, event in enumerate(trace) if event["event"] == "wheel_reply")
+        del trace[start + 33:]
+        for step, i in enumerate(range(start, len(trace), 3)):
+            trace[i] = _sample("wheel_reply", trace[i]["time"], -530.)
+            trace[i+2]["value"] = int(step < 5)
+    evidence["exit"]["mmu"]["cfs_gates"].update(buffer=0, wheel=-530., captured_at=20.)
+    checks = [dict(hub_mask=4, inlet_mask=14, buffer=0, wheel=-530., captured_at=t) for t in (30., 35.)]
+    return dict(stop=evidence["fault"], exit=evidence["exit"], checks=checks)
+
+
 class WarmupRecoveryTests(unittest.TestCase):
+    def test_settled_neutral_macro_stop_can_be_proven_without_feed_or_grip_history(self):
+        captured = neutral_macro_stop()
+        edge, reference, last, arrival = settled_neutral_arrival(captured)
+        self.assertEqual((edge, reference, last, arrival["buffer_state"]), (13.5, -530., 35., 0))
+        self.assertEqual(arrival["forward_mm"], 1030.)
+        for fault in ("edge", "move", "extruder", "wrong_buffer", "wheel", "wrong_hub", "capture"):
+            with self.subTest(fault=fault):
+                data = deepcopy(captured)
+                if fault == "edge":
+                    data["exit"]["watch"]["edges"][-1] = [13.6, True]
+                elif fault == "move":
+                    data["exit"]["state"]["toolhead"]["position"][3] = 1.
+                elif fault == "extruder":
+                    data["stop"]["state"]["stepper_enable"]["steppers"]["extruder"] = True
+                elif fault == "wrong_buffer":
+                    data["checks"][1]["buffer"] = 2
+                elif fault == "wheel":
+                    data["checks"][1]["wheel"] += .005
+                elif fault == "wrong_hub":
+                    data["checks"][0]["hub_mask"] = 8
+                elif fault == "capture":
+                    data["stop"]["mmu"]["cfs_load"]["capture"]["attempted_mm"] = 1
+                with self.assertRaises(CfsError):
+                    settled_neutral_arrival(data)
     def test_persisted_archive_with_and_without_capture_counters(self):
         data = json.loads(json.dumps(history(), allow_nan=False))
         expected = (10., -130.0050048828125, -130.)

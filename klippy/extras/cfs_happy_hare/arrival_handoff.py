@@ -52,7 +52,7 @@ def _held(entry, y, edge, last, *, settled=False):
     return wheel
 
 
-def _arrival(load, *, settled=False):
+def _arrival(load, *, settled=False, neutral=False):
     cycle, trace = load["cycle"], load["trace"]
     _check(load["motion_attempted"] is True
            and load["arrival"] == load["grip"] == load["capture"] == load["nozzle"] == {}
@@ -83,9 +83,16 @@ def _arrival(load, *, settled=False):
 
     samples = tail[::3]
     deadline = edge + SETTLING.max_arrival_seconds
+    buffers = [_number(e["value"]) for e in tail[2::3]]
+    if neutral:
+        transition = buffers.index(0) if 0 in buffers else len(buffers)
+        _check(2 <= transition < len(buffers)
+               and buffers == [1] * transition + [0] * (len(buffers) - transition))
+    else:
+        _check(all(buffer == 1 for buffer in buffers))
     _check((settled or deadline - MAX_SAMPLE_GAP <= samples[-1]["time"])
            and samples[-1]["time"] < tail[-1]["time"] < deadline
-           and all(e["value"] == 4 for e in tail[1::3]) and all(_number(e["value"]) == 1 for e in tail[2::3])
+           and all(e["value"] == 4 for e in tail[1::3])
            and all(0 < b["time"]-a["time"] <= MAX_SAMPLE_GAP
                    for a, b in zip([polls[-1], *samples], samples)))
     feed, after = list(map(_sample, polls)), list(map(_sample, samples))
@@ -95,13 +102,16 @@ def _arrival(load, *, settled=False):
     post = feed[pre:] + after
     last = after[-1]
     low = post[0]
+    reverse_limit = _REBOUND_MAX_MM if neutral else .5
     for wheel in post:
         low = min(low, wheel)
-        _check(wheel-low <= .5)
+        _check(wheel-low <= reverse_limit)
     _check(origin > feed[0] and all(a > b for a, b in zip(feed, feed[1:]))
            and 0 < origin-feed[pre] < MAX_FEED_MM and 950. <= origin-last
            and 0 < post[0]-low <= max(post)-low < SETTLING.max_travel_mm)
-    if settled:
+    if neutral:
+        _check(origin-low <= _CAPTURE_PEAK_MM)
+    elif settled:
         _check(MAX_FEED_MM < origin-last <= origin-low <= _CAPTURE_PEAK_MM and last-low <= _REBOUND_MAX_MM)
     else:
         _check(_REBOUND_MAX_MM < last-low)

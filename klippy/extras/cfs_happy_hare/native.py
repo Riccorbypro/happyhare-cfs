@@ -223,12 +223,12 @@ class NativeCommands:
         reading = host.panel.snapshot
         sensor = host.cfs_inputs["toolhead_runout_pin"]
         layout = host.hardware.layout
-        if (gate != 2 or tuple(self.gates) != (2,) or host.ttg_map != [0, 1, 2, 3]
+        if (gate != 2 or 2 not in self.gates or host.ttg_map != [0, 1, 2, 3]
                 or layout.toolhead_runout_pin != "!ToolHead:PC14" or layout.cutter_pin != "ToolHead:PC13"
                 or layout.purge_position != (188., 303.5) or layout.safe_y != 285. or layout.safe_z != 40.
                 or self.current or self.last or self.anchor or self.failed or self.empty_prompt
                 or host.panel.target not in (-1, 2) or not host.flowguard.enabled
-                or not reading or reading["inlet_mask"] != 15 or reading["hub_mask"] != 4
+                or not reading or not reading["inlet_mask"] & 4 or reading["hub_mask"] != 4
                 or reading["buffer"] != (0 if neutral else 1) or sensor.level is not True
                 or self.recovery_edge != 0 or sensor.edges_after(0)):
             raise CfsError("Need continuous startup presence and matching slot 3 buffer and route")

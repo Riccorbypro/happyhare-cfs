@@ -186,6 +186,46 @@ def neutral_reference(checks, cold, current):
         raise CfsError("Malformed slot 3 neutral checks") from exc
 
 
+def settled_neutral_arrival(history):
+    """Validate the original cold macro stop and the unmoved neutral strand."""
+    from .arrival_handoff import _arrival
+
+    stop, leave = history["stop"], history["exit"]
+    load = stop["mmu"]["cfs_load"]
+    _check(load == leave["mmu"]["cfs_load"])
+    edge, travel, wheel = _arrival(load, settled=True, neutral=True)
+    last = load["trace"][-1]["time"]
+    original_watch = stop["watch"]
+    edges = original_watch["edges"]
+    _check(original_watch["available"] is True and original_watch["level"] is True
+           and original_watch["edge_count"] == len(edges) and len(edges) in (1, 2)
+           and edges[-1] == [edge, True])
+    if len(edges) == 2:
+        _check(edges[0][1] is False and 0 < _number(edges[0][0]) < load["trace"][0]["time"])
+    for record, y in ((stop, 303.5), (leave, 285.)):
+        state, mmu = record["state"], record["mmu"]
+        _held(state, y)
+        _check(state["webhooks"]["state"] == "ready" and state["print_stats"]["state"] == "standby"
+               and not state["virtual_sdcard"]["is_active"] and not state["virtual_sdcard"]["file_path"]
+               and state["pause_resume"]["is_paused"] is True and 0 < state["extruder"]["temperature"] < 50.
+               and mmu["reason_for_pause"] == "Slot 3 buffer did not stay in compression after stage 6"
+               and record["watch"] == original_watch)
+    samples = [leave["mmu"]["cfs_gates"], *history["checks"]]
+    _check(len(samples) == 3)
+    wheels = []
+    for row in samples:
+        when, position = _number(row["captured_at"]), _number(row["wheel"])
+        _check(when > last and row["hub_mask"] == 4 and row["inlet_mask"] == 14 and row["buffer"] == 0
+               and -STOPPED_SPAN_MM <= position - wheel <= .05)
+        last = when
+        wheels.append(position)
+    _check(samples[-1]["captured_at"] - samples[1]["captured_at"] >= QUIET_SECONDS
+           and max(wheels) - min(wheels) <= STOPPED_SPAN_MM)
+    arrival = dict(stage6_completed=True, pc14="present", hub_mask="0x04", buffer_state=0,
+                   wheel=wheel, forward_mm=travel, parked=[188., 303.5, 40.])
+    return edge, wheels[-1], last, arrival
+
+
 def consume(host, reading, *, neutral):
     """Only the local supervisor can provision the private startup receipt."""
     directory = Path.home() / ".cfs-happy-hare"
@@ -197,17 +237,27 @@ def consume(host, reading, *, neutral):
             _check(meta.st_uid == os.getuid() and not meta.st_mode & 0o077)
         _check(stat.S_ISREG(meta.st_mode) and meta.st_size <= 262144)
         data = json.loads(path.read_bytes())
-        edge, anchor, cold = validate(data["history"])
         current = _number(reading["captured_at"])
         _check(data["pid"] == os.getpid() and data["checked"] == current
                and data["identity"] == identity_tag(host.hardware.expected_identity)
-               and data["history"]["cold"]["captured_at"] < current
-               and 0 < current-edge <= 7200. and 0 <= host.reactor.monotonic()-current <= 60.)
-        if neutral:
+               and 0 <= host.reactor.monotonic()-current <= 60.)
+        if "settled_neutral" in data:
+            edge, reference, checked, arrival = settled_neutral_arrival(data["settled_neutral"])
+            _check(neutral and data["operator"] == "SLOT3_PETG_NEUTRAL_QUIET"
+                   and 0 < current-edge <= 7200. and 0 < current-checked <= 1800.
+                   and reading["hub_mask"] == 4 and reading["inlet_mask"] == 14 and reading["buffer"] == 0
+                   and abs(reading["wheel"]-reference) <= STOPPED_SPAN_MM)
+            anchor = reference
+        else:
+            edge, anchor, cold = validate(data["history"])
+            _check(data["history"]["cold"]["captured_at"] < current and 0 < current-edge <= 7200.
+                   and reading["hub_mask"] == 4 and reading["inlet_mask"] == 15)
+            arrival = data["history"]["stop"]["report"]["cfs_load"]["arrival"]
+        if neutral and "settled_neutral" not in data:
             _check(data["operator"] == "SLOT3_PETG_NEUTRAL_QUIET" and reading["buffer"] == 0)
             reference = neutral_reference(data["neutral"], data["history"]["cold"], current)
             _check(abs(reading["wheel"]-reference) <= STOPPED_SPAN_MM)
-        else:
+        elif not neutral:
             _check("neutral" not in data and reading["buffer"] == 1
                    and abs(reading["wheel"]-cold) <= STOPPED_SPAN_MM
                    and -STOPPED_SPAN_MM <= reading["wheel"]-anchor <= WARMUP_SPAN_MM)
@@ -222,6 +272,6 @@ def consume(host, reading, *, neutral):
             os.fsync(fd)
         finally:
             os.close(fd)
-        return data["history"]["stop"]["report"]["cfs_load"]["arrival"], anchor, reference
+        return arrival, anchor, reference
     except (OSError, AttributeError, ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
         raise CfsError("Missing, invalid or already spent local slot 3 warmup receipt") from exc

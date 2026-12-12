@@ -192,6 +192,31 @@ class GateSnapshotTests(unittest.TestCase):
                     self.assertEqual(cfs.state, "failed")
                 self.assertEqual(port.closed, 1)
 
+    def test_pullout_notice_needs_empty_inlet_hub_and_independent_idle(self):
+        for gate in range(4):
+            notice = Frame(1, 0x30, 10, bytes(2 if i == gate else 0 for i in range(4))).encode()
+            for fault in ("none", "occupied", "hub", "repeat", "changed", "error", "wrong_mode"):
+                with self.subTest(gate=gate, fault=fault):
+                    mask = 15 if fault == "occupied" else 15 ^ (1 << gate)
+                    cfs, port = self.fixture(inlet=mask, hub=1 if fault == "hub" else 0)
+                    port.requests = REQUESTS + (AIR_READ, AIR_READ, INLET, TX[2])
+                    idle = {"repeat": notice, "error": Frame(1, 12, 10, bytes(4)).encode(),
+                            "wrong_mode": Frame(1, 0, 10, bytes([26, 28, 0, 2])).encode()}.get(fault, AIR_REPLY)
+                    inlet = Frame(1, 0, 8, b"\x0f").encode() if fault == "changed" else port.replies[-2]
+                    port.replies.extend((notice, idle, inlet, port.replies[-1]))
+                    if fault == "none":
+                        reading = read_gates(cfs, internal_air=True)
+                        self.assertEqual(reading["box_state"], bytes([26, 28, 0, 0]))
+                        self.assertEqual(reading["inlet_mask"], mask)
+                        self.assertEqual(port.writes, list(port.requests))
+                    else:
+                        with self.assertRaises(CfsError):
+                            read_gates(cfs, internal_air=True)
+                        self.assertEqual(cfs.state, "failed")
+                        if fault in ("occupied", "hub"):
+                            self.assertEqual(port.writes, list(REQUESTS) + [AIR_READ])
+                    self.assertEqual((port.closed, cfs.transport), (1, None))
+
     def test_air_read_rejects_events_faults_corruption_and_wrong_mode(self):
         normal = bytes([26, 28, 0, 0])
         for reply in (None, AIR_REPLY + AIR_REPLY, AIR_REPLY[:-1]+b"\0",

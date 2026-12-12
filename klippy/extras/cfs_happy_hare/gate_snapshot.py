@@ -10,7 +10,18 @@ from .rewind_check import BUFFER, INLET, WHEEL, _RewindCheckSerial
 
 
 BOX_STATE = Frame(ADDRESS, REQUEST, Command.BOX_STATE)
-INSERT_COMPLETE = tuple(bytes(3 if n == gate else 0 for n in range(4)) for gate in range(4))
+
+
+def _inlet_events(snapshot):
+    """One completed insertion (3) or pullout (2) matching the sampled inlet."""
+    if snapshot["hub_mask"]:
+        return ()
+    events = []
+    for gate in range(4):
+        event = bytearray(4)
+        event[gate] = 3 if snapshot["inlet_mask"] & slot_mask(gate) else 2
+        events.append(bytes(event))
+    return tuple(events)
 
 
 class _GateAirSerial(_RewindCheckSerial):
@@ -101,15 +112,12 @@ def read_gates(cfs, *, internal_air=False, rfid_gate=None):
                 cfs.transport = serial_type(cfs.path, cfs.clock, cfs.opener)
             snapshot = _read_snapshot(cfs, rfid_gate)
             if internal_air:
-                # One completed insertion can occupy the event channel. Never
-                # use its slot bytes as climate or IDLE. Require a fresh reply.
-                events = () if snapshot["hub_mask"] else tuple(
-                    event for gate, event in enumerate(INSERT_COMPLETE) if snapshot["inlet_mask"] & slot_mask(gate))
-
                 def idle(data):
                     return len(data) == 4 and data[3] == 0
 
-                box = cfs._query(BOX_STATE, idle, insert_events=events)
+                # An inlet event can occupy one reply. Its slot bytes cannot
+                # establish climate or IDLE. Only a fresh normal reply can.
+                box = cfs._query(BOX_STATE, idle, inlet_events=_inlet_events(snapshot))
                 if box is None:
                     box = cfs._query(BOX_STATE, idle)
                     for frame, mask in ((INLET, snapshot["inlet_mask"]), (CONNECTIONS, 0)):

@@ -346,6 +346,20 @@ class FluiddGateTests(unittest.TestCase):
         self.p.run("MMU_RECOVER")
         self.assertEqual(port.writes, list(GATE_REQUESTS))
 
+    def test_gate_check_after_slot_one_removal_keeps_path_unknown(self):
+        self.start("environment_sensor: CFS\n")
+        port = self.port(inlet=14, hub=0)
+        port.requests = GATE_REQUESTS + (AIR_READ, AIR_READ, *GATE_REQUESTS[-2:])
+        port.replies.extend([Frame(1, 0x30, 10, b"\2\0\0\0").encode(), AIR_REPLY, *port.replies[-2:]])
+        self.p.run("MMU_CHECK_GATES")
+        status = self.status()
+        self.assertEqual(status["gate_status"], [0, 1, 1, 1])
+        self.assertEqual((status["filament"], status["tool"], status["gate"]), ("Unknown", -1, -1))
+        self.assertTrue(status["motion_locked"])
+        self.assertEqual(self.p.objects["temperature_sensor CFS"].get_status(self.p.clock.now()),
+                         dict(temperature=26, humidity=28))
+        self.assertEqual((port.closed, port.writes), (1, list(port.requests)))
+
     def test_fluidd_air_sensor_config_conflict_and_display_bounds(self):
         opts = "hardware_backend: klippy\nsafe_z: 40\nenvironment_sensor: cfs_air\n"
         for options, extra in (("environment_sensor: cfs_air\n", ""), (opts.replace("cfs_air", "extruder"), ""),

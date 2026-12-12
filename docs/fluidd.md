@@ -348,11 +348,14 @@ Run another gate check when idle to refresh.
 
 An explicit gate check adds one address-1 BOX_STATE read after the
 identity and gate checks. A normal idle reply must have a valid CRC,
-status zero and four data bytes. With an empty hub, one
-[completed insertion event](https://github.com/gitstonelabs/creality-cfs-klipper/blob/16309d8547215e8137b00e5037ea8ec61d6b2a6b/docs/protocol.md#L414)
-(`0x30` with exactly one phase 3 for an occupied inlet) requires a new
-idle reply and a recheck of both sensor banks. The event never supplies
-a temperature or idle reading. Other events, repeats, faults and
+status zero and four data bytes. With an empty hub, the first reply may
+carry one [inlet event](https://github.com/gitstonelabs/creality-cfs-klipper/blob/16309d8547215e8137b00e5037ea8ec61d6b2a6b/docs/protocol.md#L362-L370)
+(`0x30`). Exactly one slot byte may be nonzero. Phase 3 requires an
+occupied inlet. Phase 2 means pullout on the
+[stock 113 firmware](https://github.com/DaRacci/K1_Series_Klipper/blob/aa37c0b2ed4312794589ffd5fdd6bdd4a4cc492a/fw/cfs/cfs0_050_G32-cfs0_000_113.bin)
+and requires a clear inlet. The check then requires a fresh normal idle
+reply and unchanged inlet and hub masks. An event never supplies a
+temperature or idle reading. Other events, repeats, faults and
 unexpected modes fail the check. Existing mode replies also update
 the display during grip, purge and monitored SD printing without sending
 extra requests. Discovery, recovery and rewind preflight are unchanged.

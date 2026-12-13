@@ -40,6 +40,28 @@ def read_native_profiles(config, gates):
     return profiles
 
 
+def read_native_feed_limits(config):
+    default = config.getfloat("native_feed_max_mm", None, above=0.)
+    if default is not None and not isfinite(default):
+        raise config.error("native_feed_max_mm must be finite")
+    overrides = config.get("native_gate_feed_max_mm", None)
+    limits = {}
+    if overrides is not None:
+        for item in overrides.split(","):
+            gate, _, value = item.partition("=")
+            gate = gate.strip()
+            if gate not in ("0", "1", "2", "3") or int(gate) in limits:
+                raise config.error("native_gate_feed_max_mm requires unique gate=distance entries for gates 0 to 3")
+            try:
+                distance = float(value)
+            except ValueError as error:
+                raise config.error("native_gate_feed_max_mm requires a finite positive distance for each gate") from error
+            if not isfinite(distance) or distance <= 0.:
+                raise config.error("native_gate_feed_max_mm requires a finite positive distance for each gate")
+            limits[int(gate)] = distance
+    return limits if default is None else {gate: limits.get(gate, default) for gate in range(4)}
+
+
 class _EmptyInlet(CfsError):
     """A missing destination does not invalidate a verified source."""
 
@@ -53,9 +75,10 @@ class NativeCommands:
 
     default_restore = 0
 
-    def __init__(self, host, gates, profiles=None):
+    def __init__(self, host, gates, profiles=None, *, feed_limits=None):
         self.host, self.gates = host, gates
         self.profiles = profiles
+        self.feed_limits = {} if feed_limits is None else feed_limits
         # A cut clears the tube but can leave the previous polymer in the nozzle.
         # Only a successful grip and full purge replace this record.
         self.residual = None
@@ -480,6 +503,10 @@ class _NativeMove(AttendedLoad):
     @property
     def material(self):
         return self.profiles[self.gate][0]
+
+    @property
+    def feed_limit_mm(self):
+        return self.native.feed_limits.get(self.gate, super().feed_limit_mm)
 
     @property
     def heat_target(self):

@@ -21,7 +21,7 @@ from .flowguard import FlowGuard
 from .happy_hare import ExternalFilamentCommands, ExternalToolChange, FILAMENT_COMMANDS
 from .klippy_backend import KlippyHardwareBackend
 from .load_operator import AttendedLoad
-from .native import NativeCommands, read_native_profiles
+from .native import NativeCommands, read_native_feed_limits, read_native_profiles
 from .print_monitor import PrintMonitor
 from .protocol import CfsError
 from .read_first import MOTION_LOCKED, ReactorClock, ReadFirstCfs, valid_uid, valid_version
@@ -109,6 +109,7 @@ class CfsReadOnlyUnit:
             if len(set(self.native_gates)) != len(self.native_gates):
                 raise config.error("Duplicate gate in native_gates")
         self.native_profiles = read_native_profiles(config, self.native_gates)
+        self.native_feed_limits = read_native_feed_limits(config)
         self.flowguard_enabled = config.getboolean("flowguard_enabled", bool(self.native_gates))
         if self.flowguard_enabled and not self.native_gates:
             raise config.error("CFS FlowGuard requires native_gates")
@@ -228,7 +229,8 @@ class CfsReadOnlyController:
         except CfsError as error:
             raise config.error(f"Cannot load CFS gate profiles or mapping: {error}") from error
         if unit.native_gates:
-            self.native = NativeCommands(self, unit.native_gates, unit.native_profiles)
+            self.native = NativeCommands(self, unit.native_gates, unit.native_profiles,
+                                         feed_limits=unit.native_feed_limits)
             self._filament_commands = ExternalFilamentCommands(self.native)
         if self.print_enabled:
             PrintMonitor.register(self)

@@ -788,8 +788,9 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
     def setUp(self):
         self.setup_printer()
 
-    def setup_printer(self, *, profiles=None, gates="0, 2", mapping=(2, 0, 3, 2), sd_root=None, air=False):
-        options = self.layout + f"native_gates: {gates}\n"
+    def setup_printer(self, *, profiles=None, gates="0, 2", mapping=(2, 0, 3, 2), sd_root=None, air=False,
+                      feed_options=""):
+        options = self.layout + f"native_gates: {gates}\n" + feed_options
         if air:
             options += "environment_sensor: cfs_air\n"
         if profiles is not None:
@@ -1169,6 +1170,32 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
             with self.subTest(profiles=profiles), self.assertRaises(configfile.error):
                 FixturePrinter(pinned=True, unit_options=self.layout + "native_gates: 0, 2\n"
                                + f"native_profiles: {profiles}\n")
+
+    def test_native_feed_config_follows_the_physical_gate(self):
+        options = "native_feed_max_mm: 500\nnative_gate_feed_max_mm: 2=1060\n"
+        for tool, accepted in ((0, False), (1, True)):
+            with self.subTest(tool=tool):
+                self.setup_printer(gates="1,2", mapping=(1, 2, 3, 0), feed_options=options)
+                self.box.inlet_mask = 6
+                self.empty()
+                if accepted:
+                    self.run_code(f"T{tool}")
+                    self.assertEqual((self.status()["filament"], self.status()["gate"]), ("Loaded", 2))
+                else:
+                    with self.assertRaisesRegex(self.p.gcode.error, "No PC14 edge"):
+                        self.run_code(f"T{tool}")
+                    self.assertTrue(self.status()["motion_locked"])
+                    self.assertNotIn((Command.FEED, 2, 6, 0), self.writes)
+                    self.assertEqual(self.heat, [])
+                self.clean()
+
+    def test_native_feed_config_rejects_invalid_distances_and_gates(self):
+        for option in ("native_feed_max_mm: 0", "native_feed_max_mm: inf", "native_feed_max_mm: nan",
+                       "native_gate_feed_max_mm: 2=0", "native_gate_feed_max_mm: 2=nan",
+                       "native_gate_feed_max_mm: 4=1000", "native_gate_feed_max_mm: 1=1000, 1=1025",
+                       "native_gate_feed_max_mm: 2"):
+            with self.subTest(option=option), self.assertRaises(configfile.error):
+                FixturePrinter(pinned=True, unit_options=self.layout + "native_gates: 2\n" + option + "\n")
 
     def test_native_material_targets_follow_physical_gate_across_changes(self):
         self.setup_printer(profiles=self.profiles, gates="0,1,2,3", mapping=(3, 2, 0, 1))
@@ -1741,7 +1768,7 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
             self.assertEqual((s["gate"], s["cfs_sensor_gate"]), (gate, gate))
             if stage == "feed" and s["filament_position"] > 0.:
                 self.assertEqual(s["filament_pos"], 3)
-                self.assertEqual(s["bowden_progress"], min(99, round(s["filament_position"] * 100 / 1043)))
+                self.assertEqual(s["bowden_progress"], min(99, round(s["filament_position"] * 100 / 1046)))
                 progress.add("feed")
             elif stage == "feed":
                 self.assertEqual((s["filament_pos"], s["bowden_progress"]), (2, 0))

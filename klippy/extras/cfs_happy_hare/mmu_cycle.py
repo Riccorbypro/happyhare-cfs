@@ -151,7 +151,8 @@ class SupervisedCycle:
         if recoil is not None:
             deadline = min(self.deadline, last + 3.)
             peak = wheel
-            minimum = wheel + self.owner.result["forward_mm"] - (_CAPTURE_PEAK_MM + self.encoder_slop_mm)
+            capture_limit = getattr(self.owner, "capture_peak_limit_mm", _CAPTURE_PEAK_MM + self.encoder_slop_mm)
+            minimum = wheel + self.owner.result["forward_mm"] - capture_limit
             evidence = self.report["arrival_handoff"] = dict(reference_wheel=wheel, reverse_limit_mm=recoil)
         quiet_band = (STOPPED_SPAN_MM if recoil is None else _ARRIVAL_HANDOFF_BAND_MM) + self.encoder_slop_mm
         first = None

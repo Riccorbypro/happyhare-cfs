@@ -92,7 +92,7 @@ class _Arrival(_EncoderArrivalUnit):
         arrived = super()._arrival_observed(switch, baseline, start)
         last = self.driver.trace.events[-1]
         if (not arrived and last["event"] == "stage5_reply"
-                and self.origin - last["position_mm"] >= MAX_FEED_MM + self.encoder_slop_mm):
+                and last["position_mm"] <= self.pre_edge_minimum):
             raise CfsError("No PC14 edge within the permitted rewind travel")
         return arrived
 
@@ -400,6 +400,14 @@ class AttendedLoad:
     def execute(self, *_args):
         raise CfsError("No toolhead actions during CFS feed")
 
+    @property
+    def feed_limit_mm(self):
+        return MAX_FEED_MM + self.encoder_slop_mm
+
+    @property
+    def capture_peak_limit_mm(self):
+        return self.feed_limit_mm + (_CAPTURE_PEAK_MM - MAX_FEED_MM)
+
     def _arrival(self, driver):
         gate = self.gate
         mask = slot_mask(gate)
@@ -414,10 +422,10 @@ class AttendedLoad:
             raise CfsError(f"Unexpected empty-path buffer or missing slot {gate + 1}")
         unit.encoder_slop_mm = self.encoder_slop_mm
         unit.origin = _steady_wheel(driver, self.clock, STOPPED_SPAN_MM + self.encoder_slop_mm)
-        feed_limit = MAX_FEED_MM + self.encoder_slop_mm
+        feed_limit = self.feed_limit_mm
         unit.pre_edge_minimum = unit.origin - feed_limit
         if self.compressed_warmup:
-            unit.capture_minimum = unit.origin - (_CAPTURE_PEAK_MM + self.encoder_slop_mm)
+            unit.capture_minimum = unit.origin - self.capture_peak_limit_mm
         self.trace.record("baseline", wheel=unit.origin, buffer=unit.rest, inlets=self.inlets)
         if self.filament.edges_after(baseline) or driver.inlet_mask() != self.inlets:
             raise CfsError("The parked path changed")

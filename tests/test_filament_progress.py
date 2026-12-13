@@ -43,6 +43,12 @@ class FilamentProgressTests(unittest.TestCase):
         self.native.failed = True
         self.assertEqual(self.progress(), Progress())
 
+    def test_feed_progress_uses_the_configured_gate_ceiling(self):
+        self.native.feed_limits[2] = 1250.
+        self.record("prepare_reply", raw="")
+        self.record("stage5_reply", position_mm=-630.)
+        self.assertEqual(self.progress(), Progress("bowden", 500., 40))
+
     def test_fresh_switch_then_continued_presence_and_grip(self):
         self.record("prepare_reply", raw="")
         self.record("stage5_reply", position_mm=-1150.)

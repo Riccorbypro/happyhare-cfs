@@ -174,14 +174,27 @@ keep normal Load locked. Never send a second feed to an occupied inlet.
   Verify the nozzle output, hopper return and quiet drive in person.
 
 Native commands allow an additional 3 mm of measuring-wheel error in
-settling checks after IDLE, grip checks and the upper encoder travel
-limits for feed and rewind. The 1046 mm pre-arrival ceiling uses the
-test printer's 1042.5 mm rewind observation rounded to 1043 mm, plus
-the 3 mm encoder allowance. It bounds feed while PC14 is clear. Once
-a fresh PC14 edge triggers stage 6, the native driver checks travel
-from the last pre-edge sample, along with the settled wheel, toolhead
-switch, buffer and hub route. The qualified slot 3 PETG path also has
-its own capture peak limit.
+settling checks after IDLE, grip checks and the upper rewind limit.
+Set the pre-arrival ceiling in `mmu_parameters_cfs.cfg` under
+`[mmu_unit cfs]`.
+
+```ini
+native_feed_max_mm: 1046
+# native_gate_feed_max_mm: 1=1060, 2=1046
+```
+
+The 1046 mm default uses the test printer's 1042.5 mm rewind observation
+rounded to 1043 mm, plus 3 mm of encoder allowance. Enter the full ceiling,
+including your allowance. Overrides use zero-based physical gates, so
+`1=1060` sets a 1060 mm ceiling for physical slot 2. Restart Klippy to apply
+edits. Use repeated successful loads to estimate wheel travel up to PC14
+before choosing a gate's ceiling.
+
+The ceiling bounds feed while PC14 is clear. A fresh PC14 edge triggers
+stage 6, then the native driver checks travel from the last pre-edge
+sample and verifies the settled wheel, toolhead switch, buffer and hub
+route. The qualified slot 3 PETG path also keeps an absolute capture
+peak limit 1 mm above its pre-arrival ceiling.
 
 The slot 3 PETG arrival allows the same
 tolerance for a prompt spring-back after the stage 6 reply. The settle

@@ -44,7 +44,8 @@ NEUTRAL_ARRIVAL = (
 
 class Capture:
     def __init__(self, samples=RECORDED + STILL, *, gate=2, profile=("PETG", 260), fault=None,
-                 baseline=299.078827, pre=-727.57446, last=-733.494812, buffers=None, encoder_slop=None):
+                 baseline=299.078827, pre=-727.57446, last=-733.494812, buffers=None, encoder_slop=None,
+                 feed_limits=None):
         self.clock = clock = SimClock()
         clock.wait_until = lambda at: clock.sleep(max(0., at-clock.now()))
         head = SimpleNamespace(check_busy=lambda now: (0., now, True), get_position=lambda: (188., 303.5, 40., 0.))
@@ -52,7 +53,7 @@ class Capture:
                                ttg_map=range(4), flowguard=None, cfs_inputs={"toolhead_runout_pin": SimSwitch(clock)})
         if profile:
             host.gate_maps = SimpleNamespace(gate_material={gate: profile[0]}, gate_temperature={gate: profile[1]})
-            native = SimpleNamespace(host=host, gates=(gate,), profiles={gate: profile})
+            native = SimpleNamespace(host=host, gates=(gate,), profiles={gate: profile}, feed_limits=feed_limits or {})
             self.owner = _NativeMove(native, "load", Selection(Path.EMPTY), gate, gate)
         else:
             self.owner = AttendedLoad(host)
@@ -242,6 +243,21 @@ class CaptureReboundTests(unittest.TestCase):
             with self.subTest(changes=changes):
                 with self.assertRaisesRegex(CfsError, message):
                     Capture(**(settings | changes)).run()
+
+    def test_configured_gate_limit_allows_a_later_arrival_but_bounds_capture(self):
+        times = (.09,) + tuple(.198 + .108*i for i in range(13))
+        samples = tuple((t, -1317.1374512) for t in times)
+        settings = dict(samples=samples, baseline=-266.120697, pre=-1313.62, last=-1314.5)
+        with self.assertRaisesRegex(CfsError, "No PC14 edge"):
+            Capture(**settings, feed_limits={1: 1051.}).run()
+        capture = Capture(**settings, feed_limits={2: 1051.})
+        self.assertAlmostEqual(capture.run()["forward_mm"], 1051.02, places=2)
+        self.assertEqual(capture.stages(), [0, 4, 5, 5, 6])
+        with self.assertRaisesRegex(CfsError, "No PC14 edge"):
+            Capture(**(settings | dict(pre=-1318.)), feed_limits={2: 1051.}).run()
+        with self.assertRaisesRegex(CfsError, "peak travel"):
+            Capture(**(settings | dict(samples=((.09, -1319.),) + samples[1:])),
+                    feed_limits={2: 1051.}).run()
 
     def test_neutral_arrival_requires_a_single_transition_and_still_correct_route(self):
         compressed_then_neutral = [1] * 5 + [0] * 12

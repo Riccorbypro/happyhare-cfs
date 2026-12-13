@@ -3,8 +3,6 @@
 
 from typing import NamedTuple
 
-from .load_operator import MAX_FEED_MM
-
 
 class Progress(NamedTuple):
     position: str | None = None
@@ -58,4 +56,4 @@ def native_progress(native, sensor):
     # The diagnostic travel bound supplies a scale, never an arrival signal.
     if distance <= 0:
         return Progress("start", distance, 0)
-    return Progress("bowden", distance, min(99, round(100 * distance / MAX_FEED_MM)))
+    return Progress("bowden", distance, min(99, round(100 * distance / move.feed_limit_mm)))

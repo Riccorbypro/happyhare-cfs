@@ -6,7 +6,7 @@ from secrets import token_hex
 
 from .arrival_trial import _steady_wheel
 from .driver import Retract, WireProfile
-from .load_operator import PROFILE, _CAPTURE_PEAK_MM
+from .load_operator import PROFILE
 from .nozzle_trial import NozzleDriver
 from .protocol import CfsError, slot_mask
 from .read_first import REPLY_TIMEOUT
@@ -50,7 +50,7 @@ class ColdRewind:
                 return None
             points = [e["position_mm"] for e in tail[::3]]
             travel = trace[0]["wheel"] - points[-1]
-            capture_cap = _CAPTURE_PEAK_MM + cls.encoder_slop_mm
+            capture_cap = move.capture_peak_limit_mm
             if (not 950. <= travel <= capture_cap or trace[0]["wheel"] - min(points) > capture_cap
                     or max(points) - min(points) > .5):
                 return None

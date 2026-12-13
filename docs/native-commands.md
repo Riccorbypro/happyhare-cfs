@@ -179,16 +179,15 @@ Set the pre-arrival ceiling in `mmu_parameters_cfs.cfg` under
 `[mmu_unit cfs]`.
 
 ```ini
-native_feed_max_mm: 1046
-# native_gate_feed_max_mm: 1=1060, 2=1046
+native_feed_max_mm: 1500
 ```
 
-The 1046 mm default uses the test printer's 1042.5 mm rewind observation
-rounded to 1043 mm, plus 3 mm of encoder allowance. Enter the full ceiling,
-including your allowance. Overrides use zero-based physical gates, so
-`1=1060` sets a 1060 mm ceiling for physical slot 2. Restart Klippy to apply
-edits. Use repeated successful loads to estimate wheel travel up to PC14
-before choosing a gate's ceiling.
+The example config shares the 1500 mm ceiling across all four slots.
+Older configs that omit the setting use 1046 mm. Enter the full ceiling,
+including your allowance for encoder error. Existing configs can use
+`native_gate_feed_max_mm` with zero-based physical gate numbers to set
+individual overrides. Omit it to use the shared value on every gate.
+Restart Klippy to apply edits.
 
 The ceiling bounds feed while PC14 is clear. A fresh PC14 edge triggers
 stage 6, then the native driver checks travel from the last pre-edge

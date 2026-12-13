@@ -78,8 +78,13 @@ class ExternalFilamentCommands:
         self.unit.unload(restore=bool(gcmd.get_int("RESTORE", getattr(self.unit, "default_restore", 1), minval=0, maxval=1)))
 
     def recover(self, gcmd):
-        if set(gcmd.get_command_parameters()) != {"LOADED"} or gcmd.get_int("LOADED", minval=0, maxval=1):
+        if set(gcmd.get_command_parameters()) != {"LOADED"}:
             raise gcmd.error("Use MMU_RECOVER LOADED=0 to verify an empty CFS path")
+        if gcmd.get_int("LOADED", minval=0, maxval=1):
+            confirm = getattr(self.unit, "confirm_visible_purge", None)
+            if confirm is None:
+                raise gcmd.error("Loaded recovery requires a verified nozzle-output record")
+            return confirm()
         self.unit.confirm_empty()
 
 

@@ -12,7 +12,7 @@ from .load_operator import AttendedLoad, PETG_TARGET, WARMUP_SPAN_MM
 from .mmu_cycle import SupervisedCycle
 from .protocol import CfsError, slot_mask
 from .roundtrip import _grip_and_purge, _print_job_runout, _purge_held, _reload
-from .slot3_rewind import STOPPED_SPAN_MM
+from .slot3_rewind import QUIET_SECONDS, STOPPED_SPAN_MM
 from .unit import Path, Selection
 from .warmup_recovery import consume
 
@@ -199,6 +199,54 @@ class NativeCommands:
         next_step = ("Native manual commands are available." if self.xyz_homed()
                      else "Motion locked. Home XYZ before loading.")
         self.host.gcode.respond_info("CFS path verified empty. " + next_step)
+
+    def confirm_visible_purge(self):
+        from .warmup_recovery import consume_visible_purge
+
+        host = self.host
+        printer = host.printer
+        head = printer.lookup_object("toolhead")
+        sensor = host.cfs_inputs["toolhead_runout_pin"]
+        layout = host.hardware.layout
+
+        def check_startup():
+            host.panel._require_idle()
+            now = host.reactor.monotonic()
+            printed, estimated, empty = head.check_busy(now)
+            bypass = host.cfs_inputs.get("bypass_runout_pin")
+            if (self.failed or self.anchor or self.current or self.last or self.cold or self.empty_prompt
+                    or host.selection != UNKNOWN or host.panel.other_dialog or host.pause_resume.pause_command_sent
+                    or host.ttg_map != [0, 1, 2, 3] or 2 not in self.gates or not layout.k1_purge_bucket
+                    or layout.toolhead_runout_pin != "!ToolHead:PC14" or layout.cutter_pin != "ToolHead:PC13"
+                    or str(host.gate_maps.gate_material[2]).strip().upper() != "PETG"
+                    or host.gate_maps.gate_temperature[2] != PETG_TARGET
+                    or (self.profiles is not None and self.profiles.get(2) != ("PETG", PETG_TARGET))
+                    or sensor.level is not True or sensor.checkpoint() != 0
+                    or host.cfs_inputs["cutter_pin"].level is not False
+                    or (bypass is not None and bypass.level is not False)
+                    or not empty or printed != 0 or printed >= estimated
+                    or head.get_status(now)["homed_axes"] or head.get_position() != [0.] * 4
+                    or any(printer.lookup_object("stepper_enable").get_status(now)["steppers"].values())
+                    or any(printer.lookup_object(name).get_status(now)["target"] != 0.
+                           for name in ("extruder", "heater_bed"))):
+                raise CfsError("Observed slot 3 purge recovery needs an unmoved, idle startup")
+
+        check_startup()
+        first = read_gates(host.hardware, internal_air=True)
+        host.hardware.clock.sleep(QUIET_SECONDS)
+        check_startup()
+        second = read_gates(host.hardware, internal_air=True)
+        check_startup()
+        wheel = consume_visible_purge(host, [first, second])
+        air = second.pop("box_state")
+        if host.air:
+            host.air.observe(air, host.reactor.monotonic())
+        self.anchor = sensor.checkpoint(), wheel, 0.
+        self.residual = "PETG", PETG_TARGET
+        self.last_toolchange = "Observed purge -> T2 (gate 2)"
+        host.commit(Selection(Path.LOADED, 2, 2))
+        host.panel.publish(second)
+        host.gcode.respond_info("Observed purge verified. Slot 3 loaded. Home XYZ before moving.")
 
     def xyz_homed(self):
         head = self.host.printer.lookup_object("toolhead")

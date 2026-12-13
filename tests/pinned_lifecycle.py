@@ -40,7 +40,7 @@ from test_mmu_cycle import history
 from test_partial_grip import draw_record, partial_grip_record
 from test_warmup_recovery import (
     arrival_handoff_stop, history as warmup_history, neutral_macro_stop, partial_arrival_draw, restart_readings,
-    stopped_after_48, stopped_arrival_refill, stopped_neutral_draw, stopped_refill,
+    stopped_after_48, stopped_arrival_refill, stopped_neutral_draw, stopped_refill, visible_purge_records,
 )
 from klippy.extras.cfs_happy_hare import warmup_recovery
 from pinned_print import PrintCases
@@ -2590,6 +2590,41 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
             self.assertTrue(marker.with_name(marker.name + "-draw11").exists())
             self.rejected(cmd)
             self.clean()
+
+    def test_native_reconciles_observed_purge_with_only_idle_reads(self):
+        with TemporaryDirectory() as home, patch.object(warmup_recovery.Path, "home", return_value=Path(home)):
+            self.held_arrival(home, receipt=False)
+            self.pos[:] = [0.] * 4
+            self.geometry["homed_axes"] = ""
+            self.box.inlet_mask, self.box.buffer_state = 14, 0
+            self.box.wheel_position = -921.62
+            self.box.air = (28, 30)
+            stop, leave = visible_purge_records()
+            receipt = self.receipt.with_name("loaded.json")
+            original = warmup_recovery.incident_path(self.receipt.parent, 13.5)
+            marker = original.with_name(original.name + "-draw11-purge")
+            command = "MMU_RECOVER LOADED=1"
+            self.rejected(command)
+            record = dict(pid=os.getpid(), identity=self.payload["identity"], checked=self.p.clock.now(),
+                          operator="VISIBLE_SLOT3_PETG", edge=13.5, stop=stop, exit=leave)
+            receipt.write_text(json.dumps(record))
+            receipt.chmod(0o600)
+            self.rejected(command)
+            marker.touch(mode=0o600)
+            self.box.connected_mask = 2
+            self.rejected(command)
+            self.assertEqual((self.moves, self.writes, self.heat), ([], [], []))
+            self.assertEqual(self.status()["filament"], "Unknown")
+            self.box.connected_mask = 4
+            self.run_code(command)
+            s = self.status()
+            self.assertEqual((s["filament"], s["tool"], s["gate"], s["cfs_loaded_slot"]), ("Loaded", 2, 2, 3))
+            self.assertEqual(s["cfs_nozzle_residual"], dict(material="PETG", temperature=260))
+            self.assertTrue(s["motion_locked"] and marker.with_name(marker.name+"-loaded").exists())
+            self.assertIsNone(self.p.mmu.native.print_source)
+            self.assertEqual((self.moves, self.writes, self.heat), ([], [], []))
+            self.rejected(command)
+            self.assertEqual(len(self.port.opened), self.port.closed)
 
     def test_native_purge_carries_the_actual_grip_and_the_stopped_initial_refill(self):
         with TemporaryDirectory() as home, patch.object(warmup_recovery.Path, "home", return_value=Path(home)):

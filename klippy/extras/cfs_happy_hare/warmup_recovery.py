@@ -443,6 +443,89 @@ def neutral_purge_reference(samples, reading, reference):
     return wheels[-1]
 
 
+def visible_purge_evidence(stop, leave):
+    """Check an observed purge interrupted before FlowGuard accepted a refill."""
+    load = stop["result"]["cfs_load"]
+    cycle, grip, nozzle = load["cycle"], load["grip"], load["nozzle"]
+    drawn, purged = grip["extruded_mm"], nozzle["commanded_mm"]
+    _check(stop["error"] == "No qualifying slot 3 refill within the observation window"
+           and cycle["operation"] == "finish_purge" and cycle["stage"] == "purge"
+           and cycle["target_gate"] == 2 and cycle["commands"] == [] and load["trace"] == []
+           and type(drawn) is int and 1 <= drawn <= 26 and grip["neutral_to_tension"] is True
+           and 258. <= _number(grip["temperature"]) <= 262.
+           and type(purged) is int and 0 < purged < 150-drawn and nozzle["previous_mm"] == 0
+           and nozzle["idle_ack"] is True and nozzle["idle_verified"] is False
+           and nozzle["recovered_initial_refill"] is True and nozzle["initial_draw_mm"] == drawn
+           and 1 <= nozzle["refill_count"] == len(nozzle["refills"]) <= 6
+           and nozzle["refills"][0]["e"] == 0
+           and initial_refill_matches(drawn, nozzle["refills"][0]["forward_mm"])
+           and leave["observed_petg"] is True)
+    for state, y in ((stop["state"], 303.5), (leave["state"], 285.)):
+        mmu = state["mmu"]
+        _check(state["webhooks"]["state"] == "ready" and state["print_stats"]["state"] == "standby"
+               and not state["virtual_sdcard"]["is_active"] and not state["virtual_sdcard"]["file_path"]
+               and state["pause_resume"]["is_paused"] is True
+               and state["toolhead"]["position"] == [188., y, 40., purged]
+               and state["extruder"]["target"] == state["heater_bed"]["target"] == 0.
+               and state["cfs_pc14_watch"] == dict(available=True, level=True, edge_count=0, edges=[])
+               and mmu["filament"] == "Unknown" and mmu["motion_locked"] is True and mmu["cfs_faulted"] is True
+               and mmu["cfs_serial_open"] is False and mmu["operation"] is None
+               and mmu["cfs_sensor_levels"] == {"toolhead_runout_pin": True, "cutter_pin": False})
+    before = leave["before"]
+    _check(len(before) == 2)
+    previous = _number(nozzle["samples"][-1]["t"])
+    wheels = []
+    for reading in (*before, leave["reading"]):
+        when = _number(reading["captured_at"])
+        _check(when-previous >= QUIET_SECONDS and reading["inlet_mask"] == 14
+               and reading["hub_mask"] == 4 and reading["buffer"] == 0)
+        previous = when
+        wheels.append(_number(reading["wheel"]))
+    _check(max(wheels)-min(wheels) <= WARMUP_SPAN_MM)
+    return wheels[-1], previous
+
+
+def consume_visible_purge(host, readings):
+    """Use a local nozzle-output witness once, with a fresh stationary route."""
+    directory = Path.home() / ".cfs-happy-hare"
+    path = directory / "loaded.json"
+    try:
+        _check(not directory.is_symlink() and directory.is_dir())
+        for item in (directory, path):
+            meta = item.lstat()
+            _check(meta.st_uid == os.getuid() and not meta.st_mode & 0o077)
+        _check(stat.S_ISREG(meta.st_mode) and meta.st_size <= 262144)
+        record = json.loads(path.read_bytes())
+        now = host.reactor.monotonic()
+        _check(record["pid"] == os.getpid() and record["identity"] == identity_tag(host.hardware.expected_identity)
+               and record["operator"] == "VISIBLE_SLOT3_PETG"
+               and 0 <= now-_number(record["checked"]) <= 120.)
+        reference, stopped = visible_purge_evidence(record["stop"], record["exit"])
+        _check(0 < record["checked"]-stopped <= 1800. and len(readings) == 2)
+        wheels = [_number(row["wheel"]) for row in readings]
+        _check(all(row["inlet_mask"] == 14 and row["hub_mask"] == 4 and row["buffer"] == 0 for row in readings)
+               and max(wheels)-min(wheels) <= STOPPED_SPAN_MM
+               and all(abs(wheel-reference) <= .05 for wheel in wheels))
+        original = incident_path(directory, _number(record["edge"]))
+        purge = original.with_name(original.name+"-draw11-purge")
+        meta = purge.lstat()
+        _check(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid() and stat.S_IMODE(meta.st_mode) == 0o600)
+        claimed = purge.with_name(purge.name+"-loaded")
+        fd = os.open(claimed, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return wheels[-1]
+    except (OSError, AttributeError, ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError) as exc:
+        raise CfsError("Missing, invalid or spent slot 3 purge confirmation") from exc
+
+
 def stopped_partial_purge(history, reference, initial_refill, grip):
     """Preserve one 48 mm purge stopped on a settled neutral refill."""
     stop, leave = history["stop"], history["exit"]

@@ -9,7 +9,7 @@ import unittest
 from klippy.extras.cfs_happy_hare.protocol import CfsError
 from klippy.extras.cfs_happy_hare.warmup_recovery import (
     neutral_purge_reference, partial_neutral_draw, restart_neutral_reference, settled_neutral_arrival,
-    stopped_arrival_handoff, stopped_first_refill, stopped_partial_purge, validate,
+    stopped_arrival_handoff, stopped_first_refill, stopped_partial_purge, validate, visible_purge_evidence,
 )
 from test_arrival_handoff import _record as _arrival_record
 
@@ -254,6 +254,39 @@ def stopped_arrival_refill():
     for i, row in enumerate(refill["checks"]):
         row.update(wheel=reference-23.705, captured_at=100. + 2.*i)
     return history, prior, draw, refill
+
+
+def visible_purge_records():
+    def snapshot(y):
+        mmu = dict(filament="Unknown", motion_locked=True, cfs_faulted=True, operation=None,
+                   cfs_serial_open=False, cfs_sensor_levels=dict(toolhead_runout_pin=True, cutter_pin=False))
+        return dict(mmu=mmu, toolhead=dict(position=[188., y, 40., 49.]),
+                    extruder=dict(target=0.), heater_bed=dict(target=0.), print_stats=dict(state="standby"),
+                    webhooks=dict(state="ready"), virtual_sdcard=dict(is_active=False, file_path=None),
+                    pause_resume=dict(is_paused=True), cfs_pc14_watch=dict(available=True, level=True, edge_count=0, edges=[]))
+
+    def read(when):
+        return dict(hub_mask=4, inlet_mask=14, buffer=0, wheel=-921.62, captured_at=when)
+
+    load = dict(cycle=dict(operation="finish_purge", stage="purge", target_gate=2, commands=[]), trace=[],
+                grip=dict(extruded_mm=23, temperature=260., neutral_to_tension=True),
+                nozzle=dict(commanded_mm=49, previous_mm=0, idle_ack=True, idle_verified=False,
+                            recovered_initial_refill=True, initial_draw_mm=23, refill_count=2,
+                            refills=[dict(e=0, forward_mm=23.71), dict(e=24, forward_mm=24.24)],
+                            samples=[dict(t=80., e=49, buffer=0, forward_mm=48.44)]))
+    stop = dict(error="No qualifying slot 3 refill within the observation window",
+                state=snapshot(303.5), result=dict(cfs_load=load))
+    return stop, dict(state=snapshot(285.), before=[read(90.), read(92.)], reading=read(95.), observed_petg=True)
+
+
+class VisiblePurgeEvidenceTests(unittest.TestCase):
+    def test_confirms_only_witnessed_idle_purge_with_an_unchanged_route(self):
+        stop, leave = visible_purge_records()
+        self.assertEqual(visible_purge_evidence(stop, leave), (-921.62, 95.))
+        for key, value in (("observed_petg", False), ("reading", dict(leave["reading"], hub_mask=2)),
+                           ("before", list(reversed(leave["before"])))):
+            with self.subTest(key=key), self.assertRaises(CfsError):
+                visible_purge_evidence(stop, dict(leave, **{key: value}))
 
 
 def stopped_after_48(initial_refill, grip, reference):

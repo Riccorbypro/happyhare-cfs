@@ -127,7 +127,11 @@ between samples, so a signed advance of at least 1 mm also begins an
 observation. The next extrusion step waits for measured replenishment,
 compression and at least 0.5 seconds without continued forward movement.
 The fresh native purge stops drawing at 32 mm without a refill. The
-150 mm total and six-refill limits remain in force.
+150 mm total and six-refill limits remain in force. If the sixth verified
+refill leaves 1–8 mm to purge, the CFS returns to IDLE before the extruder
+finishes in 1 mm steps. The driver checks the filament path, buffer and
+wheel between steps. A full quiet window at neutral is required before
+the purge can complete.
 
 | Trigger | Evidence | What to inspect |
 | --- | --- | --- |

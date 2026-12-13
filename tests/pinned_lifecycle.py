@@ -2456,6 +2456,75 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
             self.held_arrival(home)
             self.rejected(self.recovery)
 
+    def test_native_purge_finishes_a_short_sixth_refill_remainder_only_in_idle(self):
+        for result in ("neutral", "long_remainder", "tension", "stays_compressed"):
+            with self.subTest(result=result), TemporaryDirectory() as home, patch.object(
+                    warmup_recovery.Path, "home", return_value=Path(home)):
+                self.held_neutral(home)
+                move = self.p.objects["toolhead"].manual_move
+                respond = self.port.respond
+                last_refill = 116 if result == "long_remainder" else 122
+                refill_draws = (0, 24, 48, 74, 98, last_refill)
+                idle_at = []
+                tail_steps = []
+                final_step_time = None
+
+                def draw(target, speed):
+                    nonlocal final_step_time
+                    old = self.pos[3]
+                    move(target, speed)
+                    if self.pos[3] == old:
+                        return
+                    if self.box.print_enabled:
+                        e = self.pos[3] - self.start_e
+                        self.box.wheel_position = self.start_wheel - 24. * sum(x <= e for x in refill_draws)
+                        self.box.buffer_state = int(e in refill_draws)
+                    elif idle_at:
+                        tail_steps.append(self.pos[3] - old)
+                        self.box.buffer_state = 2 if result == "tension" else 1
+                        final_step_time = self.p.clock.now()
+                    elif self.pos[3] == 24.:
+                        self.box.buffer_state = 2
+
+                def wire(frame):
+                    if (frame.function == Command.BUFFER_STATE and result == "neutral"
+                            and len(tail_steps) == 4 and self.p.clock.now() - final_step_time >= 1.5):
+                        self.box.buffer_state = 0
+                    reply = respond(frame)
+                    if frame.function == Command.BOX_MODE:
+                        if self.box.print_enabled:
+                            self.assertEqual(self.pos[3], 24.)
+                            self.box.wheel_position = self.start_wheel - 24.
+                            self.box.buffer_state = 1
+                        else:
+                            idle_at.append(self.pos[3])
+                    return reply
+
+                self.p.objects["toolhead"].manual_move = draw
+                self.port.respond = wire
+                if result == "neutral":
+                    self.run_code(self.recovery)
+                else:
+                    self.rejected(self.recovery)
+                status = self.status()
+                nozzle = status["cfs_load"]["nozzle"]
+                self.assertEqual(self.writes, [(4, 4, 0), (4, 0, 1)])
+                self.assertEqual(idle_at, [24. + last_refill])
+                self.assertEqual(nozzle["refill_count"], 6)
+                expected_steps = {"neutral": 4, "long_remainder": 0, "tension": 1, "stays_compressed": 4}[result]
+                self.assertEqual(tail_steps, [1.] * expected_steps)
+                self.assertEqual(nozzle["commanded_mm"], last_refill + expected_steps)
+                self.assertEqual(self.heat, [260, 0])
+                if result == "neutral":
+                    self.assertEqual((status["filament"], status["tool"]), ("Loaded", 2))
+                    self.assertFalse(status["is_paused"])
+                    self.assertEqual(nozzle["idle_tail_mm"], 4)
+                    self.assertEqual(nozzle["buffer"], 0)
+                else:
+                    self.assertEqual(status["filament"], "Unknown")
+                    self.assertTrue(status["is_paused"] and status["motion_locked"])
+                self.clean()
+
     def test_native_warmup_neutral_no_tension_never_starts_print(self):
         with TemporaryDirectory() as home, patch.object(warmup_recovery.Path, "home", return_value=Path(home)):
             self.held_neutral(home)

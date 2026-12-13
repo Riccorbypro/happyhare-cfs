@@ -206,6 +206,7 @@ class NozzleDriver(Driver):
 SENSOR_TO_NOZZLE = 72
 WITNESS_PRIME = 10
 PRIME_TOTAL = 150
+_MAX_IDLE_TAIL_MM = 8
 
 
 def prime(supervisor, driver, serial, adapter, heater, deadline):
@@ -347,7 +348,8 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
             recoil_limit = min(COMPRESSED_RECOIL_MM, watch.peak - watch.origin + .25)
             _idle_window(supervisor, driver, origin, watch.peak, gate=gate, recoil_limit=recoil_limit)
             remaining = budget - report["commanded_mm"]
-            if carried and report["refill_count"] == REFILL_LIMIT and 0 < remaining <= 8:
+            if (not supervisor.output_seen and report["refill_count"] == REFILL_LIMIT
+                    and 0 < remaining <= _MAX_IDLE_TAIL_MM):
                 # The final verified refill can leave a few mm to purge. Keep
                 # the box in IDLE so this tail cannot request another refill.
                 anchor = report["idle_wheel"]
@@ -364,7 +366,9 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
                     adapter.execute(Action.CAPTURE_SECOND, Extrusion(1., 2.), deadline)
                     report["commanded_mm"] += 1
                     check_idle_tail()
-                _idle_window(supervisor, driver, origin, watch.peak, gate=gate, recoil_limit=recoil_limit)
+                _idle_window(supervisor, driver, origin, watch.peak, gate=gate,
+                             recoil_limit=recoil_limit, require_neutral=True)
+                report["idle_tail_mm"] = remaining
             return
     clock.sleep(.25)
     supervisor.low = supervisor.high = driver.wheel_position()
@@ -375,7 +379,7 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
     report.update(wheel_span=supervisor.high-supervisor.low, forward_mm=origin-supervisor.low)
 
 
-def _idle_window(supervisor, driver, origin, peak, *, gate=2, recoil_limit=.25):
+def _idle_window(supervisor, driver, origin, peak, *, gate=2, recoil_limit=.25, require_neutral=False):
     """Allow bounded spring-back only in verified IDLE. End on a full quiet second."""
     clock, report = supervisor.clock, supervisor.nozzle
     show_gates = getattr(supervisor, "show_gates", None)
@@ -397,6 +401,10 @@ def _idle_window(supervisor, driver, origin, peak, *, gate=2, recoil_limit=.25):
             raise CfsError("Unexpected tension or wheel travel in IDLE")
         if show_gates:
             show_gates(mask, state, wheel)
+        if require_neutral and state != 0:
+            stable = None
+            clock.sleep(.1)
+            continue
         if stable is None:
             stable, low, high = now, wheel, wheel
         low, high = min(low, wheel), max(high, wheel)
@@ -407,4 +415,6 @@ def _idle_window(supervisor, driver, origin, peak, *, gate=2, recoil_limit=.25):
                           settled_seconds=now-stable, idle_wheel=wheel)
             return
         clock.sleep(.1)
+    if require_neutral:
+        raise CfsError("No stationary neutral buffer window after the final IDLE purge")
     raise CfsError("No stationary wheel window in IDLE")

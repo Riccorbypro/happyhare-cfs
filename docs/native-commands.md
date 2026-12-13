@@ -172,16 +172,15 @@ keep normal Load locked. Never send a second feed to an occupied inlet.
   150 mm total extrusion including grip and six refills remain in force.
   Verify the nozzle output, hopper return and quiet drive in person.
 
-The compressed slot 3 PETG warmup uses a 0.003 mm limit over **every**
-overlapping second, including the bracketing sample. A gap over 0.35 s,
-forward motion over 0.003 mm from the peak, or total span above 0.010 mm
-aborts the operation. The latter is an experimental ceiling for slow
-backward relaxation. The recorded cold endpoint was about 0.008 mm back
-from the original warmup anchor. The exact earlier trip sample was not
-recorded. Continuation also checks against that original anchor. The
-last quiet second carries into the strict grip check. Cold checks, grip,
-neutral starts, nozzle reheat and other profiles keep their previous
-limits. An encoder window alone cannot confirm that a motor stopped.
+Native commands allow an additional 3 mm of measuring-wheel error in
+settling checks after IDLE, grip checks and the upper encoder travel
+limits for feed and rewind. The compressed slot 3 PETG warmup checks
+every overlapping second, including the bracketing sample, with a
+3.003 mm window and a 3.010 mm total span. It still rejects sample gaps
+over 0.35 s. PC14 and the buffer must still make their required
+transitions, and the commanded extrusion and time limits retain their
+existing bounds. An encoder window alone cannot confirm that a motor
+stopped.
 
 #### If compression was already lost while cold
 

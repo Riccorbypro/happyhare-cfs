@@ -167,9 +167,9 @@ class CaptureReboundTests(unittest.TestCase):
                 self.assertFalse(capture.owner.result)
 
     def test_reject_late_edge_and_excessive_peak_or_post_edge_travel(self):
-        for options, message in ((dict(baseline=299.4), "peak travel"),
-                                 (dict(pre=-720.), "arrival travel cap"),
-                                 (dict(fault="late", last=-744.), "PC14 edge too late")):
+        for options, message in ((dict(baseline=302.4), "peak travel"),
+                                 (dict(pre=-717.), "arrival travel cap"),
+                                 (dict(fault="late", last=-747.), "PC14 edge too late")):
             with self.subTest(options=options):
                 capture = Capture(**options)
                 with self.assertRaisesRegex(CfsError, message):
@@ -178,7 +178,7 @@ class CaptureReboundTests(unittest.TestCase):
                 self.assertFalse(capture.owner.result)
 
     def test_pre_edge_cap_still_applies_without_arrival(self):
-        no_arrival = Capture(pre=-744.)
+        no_arrival = Capture(pre=-747.)
         with self.assertRaisesRegex(CfsError, "No PC14 edge"):
             no_arrival.run()
         self.assertEqual(no_arrival.stages(), [0, 4, 5])
@@ -193,10 +193,10 @@ class CaptureReboundTests(unittest.TestCase):
         self.assertNotIn("rebound_seconds", result)
 
     def test_capture_cap_is_peak_based_and_scoped_to_pinned_petg_path(self):
-        spike = ((SMALL_REBOUND[0][0], -745.05),) + SMALL_REBOUND[1:]
+        spike = ((SMALL_REBOUND[0][0], -748.05),) + SMALL_REBOUND[1:]
         for options, message in ((dict(samples=spike), "peak travel"),
-                                 (dict(gate=0), "settled travel"),
-                                 (dict(profile=("PLA", 240)), "settled travel"),
+                                 (dict(gate=0, baseline=301.988128662), "settled travel"),
+                                 (dict(profile=("PLA", 240), baseline=301.988128662), "settled travel"),
                                  (dict(fault="inlet"), "inlet changed"),
                                  (dict(fault="compression"), "compression")):
             with self.subTest(options=options):

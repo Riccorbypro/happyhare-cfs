@@ -116,3 +116,20 @@ class ArrivalHandoffTests(unittest.TestCase):
         self.cycle.select_arrival_buffer(1)
         with self.assertRaisesRegex(CfsError, "Wheel position changed"):
             self.check(lambda now: .016)
+
+    def test_native_stationary_window_allows_three_mm_of_encoder_slop(self):
+        self.owner.encoder_slop_mm = 3.
+        self.cycle = SupervisedCycle(self.owner, None, 10.)
+        self.check(lambda now: 2.9 if int(now * 10) % 2 else 0.)
+        self.assertEqual(self.owner.cycle["windows"]["ARRIVAL"]["span_mm"], 2.9)
+        with self.assertRaisesRegex(CfsError, "Wheel position changed"):
+            self.check(lambda now: 3.01)
+
+    def test_native_arrival_ceiling_adds_three_mm_to_the_measured_peak(self):
+        self.owner.encoder_slop_mm = 3.
+        self.cycle = SupervisedCycle(self.owner, None, 10.)
+        self.owner.result["forward_mm"] = 1046.
+        self.cycle.select_arrival_buffer(1)
+        self.assertEqual(self.check(lambda now: -.95), -.95)
+        with self.assertRaisesRegex(CfsError, "Wheel position changed"):
+            self.check(lambda now: -1.05)

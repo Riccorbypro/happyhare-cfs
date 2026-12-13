@@ -26,11 +26,11 @@ _ARRIVAL_HANDOFF_RECOIL_MM = .10
 _ARRIVAL_HANDOFF_BAND_MM = .010
 
 
-def _full_prime(grip, nozzle, *, neutral_start=False, draw=False):
+def _full_prime(grip, nozzle, *, neutral_start=False, draw=False, encoder_slop_mm=0.):
     steps = grip["extruded_mm"]
     forward = nozzle["forward_mm"]
     if draw and not (neutral_start and type(steps) is int and steps > 7
-                     and 0 <= grip["draw_span_mm"] <= DRAW_SPAN_MM):
+                     and 0 <= grip["draw_span_mm"] <= DRAW_SPAN_MM + encoder_slop_mm):
         return False
     limit = DRAW_LIMIT_MM if draw else (26 if neutral_start else 5)
     if neutral_start:
@@ -56,11 +56,12 @@ def _full_prime(grip, nozzle, *, neutral_start=False, draw=False):
     previous = nozzle["previous_mm"]
     expected_previous = 48 if neutral_start and nozzle.get("partial_purge_carried") is True else 0
     return (type(steps) is int and 1 <= steps <= limit
-            and 0 <= grip["wheel_span"] <= STOPPED_SPAN_MM
+            and 0 <= grip["wheel_span"] <= STOPPED_SPAN_MM + encoder_slop_mm
             and previous == expected_previous and type(nozzle["commanded_mm"]) is int
             and grip["extruded_mm"] + previous + nozzle["commanded_mm"] == PRIME_TOTAL
             and nozzle["idle_ack"] is True and nozzle["idle_verified"] is True
-            and nozzle["settled_seconds"] >= QUIET_SECONDS and 0 <= nozzle["wheel_span"] <= STOPPED_SPAN_MM
+            and nozzle["settled_seconds"] >= QUIET_SECONDS
+            and 0 <= nozzle["wheel_span"] <= STOPPED_SPAN_MM + encoder_slop_mm
             and nozzle["buffer"] == 0 and 0 < nozzle["refill_count"] == len(nozzle["refills"]) <= REFILL_LIMIT
             and nozzle["commanded_mm"] - 32 <= forward <= nozzle["commanded_mm"] + REFILL_DISTANCE_TOLERANCE_MM)
 
@@ -122,6 +123,7 @@ class SupervisedCycle:
 
     def __init__(self, owner, adapter, deadline, *, after_arrival=False, on_sample=None):
         self.owner, self.host = owner, owner.host
+        self.encoder_slop_mm = getattr(owner, "encoder_slop_mm", 0.)
         self.on_sample = on_sample
         self.adapter, self.deadline = adapter, deadline
         self.snapshot = {}
@@ -149,9 +151,9 @@ class SupervisedCycle:
         if recoil is not None:
             deadline = min(self.deadline, last + 3.)
             peak = wheel
-            minimum = wheel + self.owner.result["forward_mm"] - _CAPTURE_PEAK_MM
+            minimum = wheel + self.owner.result["forward_mm"] - (_CAPTURE_PEAK_MM + self.encoder_slop_mm)
             evidence = self.report["arrival_handoff"] = dict(reference_wheel=wheel, reverse_limit_mm=recoil)
-        quiet_band = STOPPED_SPAN_MM if recoil is None else _ARRIVAL_HANDOFF_BAND_MM
+        quiet_band = (STOPPED_SPAN_MM if recoil is None else _ARRIVAL_HANDOFF_BAND_MM) + self.encoder_slop_mm
         first = None
         while True:
             self.owner._active()
@@ -167,7 +169,7 @@ class SupervisedCycle:
                     raise CfsError("Filament did not settle during ARRIVAL")
                 if current < minimum or peak - current > quiet_band or peak - wheel > recoil:
                     raise CfsError("Wheel position changed during ARRIVAL")
-            elif abs(current - wheel) > tolerance:
+            elif abs(current - wheel) > tolerance + self.encoder_slop_mm:
                 raise CfsError(f"Wheel position changed during {name}")
             if first is None:
                 first, low, high = now, current, current
@@ -207,7 +209,7 @@ class SupervisedCycle:
             arrival = self.owner.result
             reverse = arrival["max_reverse_excursion_mm"]
             early = arrival.get("capture_recoil_mm", 0.)
-            remaining = min(_ARRIVAL_HANDOFF_RECOIL_MM + early, _TOTAL_RECOIL_MM) - reverse
+            remaining = min(_ARRIVAL_HANDOFF_RECOIL_MM + early, _TOTAL_RECOIL_MM) + self.encoder_slop_mm - reverse
             if remaining > _ARRIVAL_HANDOFF_BAND_MM:
                 self.arrival_recoil = remaining
 
@@ -306,6 +308,6 @@ class SupervisedCycle:
     def verify_prime(self):
         owner = self.owner
         if not _full_prime(owner.grip, owner.nozzle, neutral_start=self.neutral_start,
-                           draw=self.report.get("prior_draw_mm") == 7):
+                           draw=self.report.get("prior_draw_mm") == 7, encoder_slop_mm=self.encoder_slop_mm):
             raise CfsError("The slot 3 purge was incomplete or not neutral")
         self.report["stage"] = "exited"

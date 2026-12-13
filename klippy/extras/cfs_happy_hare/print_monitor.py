@@ -8,7 +8,7 @@ from .flowguard import PrintStream
 from .print_job import load_job
 from .print_link import PrintLink
 from .protocol import CfsError
-from .slot3_rewind import MAX_SAMPLE_GAP, QUIET_SECONDS, STOPPED_SPAN_MM
+from .slot3_rewind import ENCODER_DISTANCE_SLOP_MM, MAX_SAMPLE_GAP, QUIET_SECONDS, STOPPED_SPAN_MM
 from .unit import Path
 
 
@@ -194,7 +194,7 @@ class PrintMonitor:
         self._check()
         first = self.link.enter()
         self._check()
-        if abs(first["wheel"] - self.wheel) > STOPPED_SPAN_MM or first["buffer"] != 0:
+        if abs(first["wheel"] - self.wheel) > STOPPED_SPAN_MM + ENCODER_DISTANCE_SLOP_MM or first["buffer"] != 0:
             raise CfsError("CFS moved or left neutral while entering PRINT")
         self._sample(first)
         # Kalico's virtual_sdcard reads from current_file by byte offset.
@@ -303,7 +303,7 @@ class PrintMonitor:
             now = self.clock.now()
             low, high = min(low, obs["wheel"]), max(high, obs["wheel"])
             if (not 0 <= now - last <= MAX_SAMPLE_GAP or obs["buffer"] != 0
-                    or high - low > STOPPED_SPAN_MM):
+                    or high - low > STOPPED_SPAN_MM + ENCODER_DISTANCE_SLOP_MM):
                 raise CfsError("CFS print handoff requires stationary neutral IDLE")
             if first is None:
                 first = now

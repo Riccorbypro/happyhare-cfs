@@ -1582,7 +1582,7 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
                         writes.append((frame.function, *frame.data))
                         if frame.function == Command.RETRACT:
                             self.assertEqual(frame.data, bytes((4, 0)))
-                            self.box.wheel_position += 37. if fault == "overtravel" else 35.28
+                            self.box.wheel_position += 40. if fault == "overtravel" else 35.28
                             self.box.buffer_state = 0 if fault == "neutral" else 2
                             if fault != "present":
                                 self.pc14(False)
@@ -1661,7 +1661,7 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
                 elif fault == "busy":
                     self.busy = True
                 elif fault == "wheel":
-                    self.box.wheel_position += 1.
+                    self.box.wheel_position += 4.
                 elif fault == "expired":
                     self.p.clock.time += 121.
                 elif fault == "dismiss":
@@ -1857,7 +1857,7 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
                 self.assertEqual(s["gate"], 2)
                 self.assertIs(s["sensors"]["mmu_gate"], True)
                 self.assertIs(s["sensors"]["filament_compression"], True)
-                self.box.wheel_position += .007
+                self.box.wheel_position += 3.2
             return original(frame)
         self.port.respond = drift
         self.rejected("MMU_LOAD TOOL=0")
@@ -2101,7 +2101,7 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
                         if not self.box.print_enabled:
                             if failure == "lost_idle":
                                 return None
-                            self.box.wheel_position -= 1.
+                            self.box.wheel_position -= 4.
                     if (frame.function == Command.MEASURING_WHEEL and self.box.print_enabled
                             and failure == "lost_wheel"):
                         return None
@@ -2505,7 +2505,7 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
                 if fault == "inlet":
                     first["readings"][2][2] = 7
                 if fault == "wheel":
-                    self.box.wheel_position += .004
+                    self.box.wheel_position += 3.1
                 if fault == "early":
                     self.box.buffer_state = 2
                 self.receipt.write_text(json.dumps(self.payload))
@@ -2533,14 +2533,14 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
             with self.subTest(gate=gate):
                 self.setup_printer()
                 self.empty()
-                self._warmup_drift(.008)
+                self._warmup_drift(3.008)
                 if gate == 2:
                     self.run_code("MMU_LOAD TOOL=0")
                     s = self.status()
                     self.assertEqual(s["filament"], "Loaded")
                     # The two endpoints are float32 on the wire (one ULP at
                     # this fixture's wheel position is about 0.000122 mm).
-                    self.assertAlmostEqual(s["cfs_load"]["cycle"]["warmup"]["span_mm"], .008, delta=.000123)
+                    self.assertAlmostEqual(s["cfs_load"]["cycle"]["warmup"]["span_mm"], 3.008, delta=.000123)
                     self.assertLessEqual(s["cfs_load"]["grip"]["wheel_span"], .003)
                 else:
                     self.rejected("MMU_LOAD TOOL=1")
@@ -2548,15 +2548,15 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
                     self.assertTrue(self.status()["cfs_faulted"])
                 self.clean()
 
-    def test_native_warmup_recovery_preserves_original_drift_cap(self):
+    def test_native_warmup_recovery_bounds_drift_from_original_anchor(self):
         with TemporaryDirectory() as home, patch.object(warmup_recovery.Path, "home", return_value=Path(home)):
             self.held_arrival(home)
-            self._warmup_drift(.006)
+            self._warmup_drift(3.02)
             self.rejected(self.recovery)
             self.assertTrue(self.marker.exists() and self.status()["cfs_faulted"])
             self.assertFalse(self.writes)
             self.assertEqual(self.pos[3], 0.)
-            self.assertLess(self.status()["cfs_load"]["capture_samples"][-1]["span_mm"], .006)
+            self.assertLessEqual(self.status()["cfs_load"]["capture_samples"][-1]["span_mm"], 3.02)
             self.clean()
 
     def test_native_recovery_after_arrival_handoff_only_runs_grip_and_purge(self):
@@ -2822,7 +2822,7 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
                 elif fault == "inlet":
                     self.box.inlet_mask = 4
                 elif fault == "wheel":
-                    self.box.wheel_position -= .005
+                    self.box.wheel_position -= 3.1
                 elif fault == "edge_on_z":
                     original = self.p.objects["toolhead"].manual_move
                     def bounce(*args):
@@ -2876,7 +2876,7 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
                     self.pc14(False)
                     self.pc14(True)
                 elif fault == "wheel":
-                    self.box.wheel_position -= .01
+                    self.box.wheel_position -= 3.1
                 elif fault == "new_inlet":
                     self.box.inlet_mask = 4
                 elif fault == "hot":

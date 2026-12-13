@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from math import isfinite
 
 from .protocol import CfsError, slot_mask
-from .slot3_rewind import MAX_SAMPLE_GAP, STOPPED_SPAN_MM
+from .slot3_rewind import ENCODER_DISTANCE_SLOP_MM, MAX_SAMPLE_GAP, STOPPED_SPAN_MM
 
 
 REFILL_LIMIT = 6
@@ -13,7 +13,6 @@ REFILL_SECONDS = 1.8
 DRAW_LIMIT = 32.
 RELEASE_LIMIT = 5.
 COMPRESSED_RECOIL_MM = 10.
-ENCODER_DISTANCE_SLOP_MM = 3.
 REFILL_DISTANCE_TOLERANCE_MM = RELEASE_LIMIT + ENCODER_DISTANCE_SLOP_MM
 BUFFER_NAMES = ("neutral", "compressed", "tension")
 
@@ -105,12 +104,13 @@ class RefillWatch:
     stream = False
 
     def __init__(self, report, start_buffer=1, *, fresh_load=False, gate=2, neutral_settle=False,
-                 initial_draw=26.):
+                 initial_draw=26., encoder_slop_mm=0.):
         self.report = report
         self.slot = gate + 1
         self.start_buffer = start_buffer
         self.fresh_load = fresh_load
         self.neutral_settle = neutral_settle
+        self.encoder_slop_mm = encoder_slop_mm
         self.relaxed = False
         report.update(refill_count=0 if fresh_load else 1, refills=[], start_buffer=start_buffer)
         self.origin = self.peak = 0.
@@ -176,7 +176,8 @@ class RefillWatch:
             self.tension_since = None
         elif self.tension_since is None:
             self.tension_since = now
-        if e == self.start_e and self.start_buffer != 2 and (state != self.start_buffer or abs(delta) > STOPPED_SPAN_MM):
+        if (e == self.start_e and self.start_buffer != 2
+                and (state != self.start_buffer or abs(delta) > STOPPED_SPAN_MM + self.encoder_slop_mm)):
             self._trip("fault", "Unexpected movement or buffer change on entering PRINT")
         # The larger attended draw requires a measured initial refill.
         # Beyond 24 mm use single millimetres with a fresh neutral check.
@@ -193,7 +194,7 @@ class RefillWatch:
                 # Keep the confirmed refill peak as the global limit. Use
                 # its settled endpoint for the next draw and burst.
                 minimum = max(self.peak - COMPRESSED_RECOIL_MM, self.origin - .25)
-        if delta > 35 or delta - draw > 25 or wheel < minimum:
+        if delta > 35. + ENCODER_DISTANCE_SLOP_MM or delta - draw > 25. + ENCODER_DISTANCE_SLOP_MM or wheel < minimum:
             self._trip("fault", f"Unexpected slot {self.slot} wheel travel during refill")
         self.peak = max(wheel, self.peak)
         if window_start is not None and now - window_start >= REFILL_SECONDS:

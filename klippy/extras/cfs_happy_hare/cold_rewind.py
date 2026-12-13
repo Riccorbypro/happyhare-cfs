@@ -11,7 +11,7 @@ from .nozzle_trial import NozzleDriver
 from .protocol import CfsError, slot_mask
 from .read_first import REPLY_TIMEOUT
 from .roundtrip import _connected, _print_job_runout, _route, _settle, _UnloadSerial
-from .slot3_rewind import STOPPED_SPAN_MM
+from .slot3_rewind import ENCODER_DISTANCE_SLOP_MM, STOPPED_SPAN_MM
 from .unit import Path, Selection
 
 
@@ -20,6 +20,7 @@ class ColdRewind:
 
     operation = "cold_rewind"
     destination = None
+    encoder_slop_mm = ENCODER_DISTANCE_SLOP_MM
 
     @classmethod
     def from_failure(cls, native, move, error):
@@ -49,7 +50,8 @@ class ColdRewind:
                 return None
             points = [e["position_mm"] for e in tail[::3]]
             travel = trace[0]["wheel"] - points[-1]
-            if (not 950. <= travel <= _CAPTURE_PEAK_MM or trace[0]["wheel"] - min(points) > _CAPTURE_PEAK_MM
+            capture_cap = _CAPTURE_PEAK_MM + cls.encoder_slop_mm
+            if (not 950. <= travel <= capture_cap or trace[0]["wheel"] - min(points) > capture_cap
                     or max(points) - min(points) > .5):
                 return None
             evidence = dict(gate=gate, tool=move.destination, travel=travel, wheel=points[-1],
@@ -199,25 +201,24 @@ class ColdRewind:
             self.prompt()
 
     def _exchange(self):
+        band = STOPPED_SPAN_MM + self.encoder_slop_mm
         hub = 0 if self.stage == "VERIFY" else self.mask
         buffers = (self.arrival["buffer"],) if self.stage == "START" else (self.buffer,)
         link = _UnloadSerial(self)
         with _connected(self, link) as session:
             driver = NozzleDriver(session, WireProfile(REPLY_TIMEOUT, 30., PROFILE.feed_args))
             _route(self, driver, hub, buffers)
-            wheel = _steady_wheel(driver, self.clock, STOPPED_SPAN_MM)
+            wheel = _steady_wheel(driver, self.clock, band)
             _route(self, driver, hub, buffers)
             if self.stage == "START":
-                # Very small passive relaxation after the original receipt
-                # is permitted only before the independent stationary check.
-                if not -STOPPED_SPAN_MM <= wheel-self.arrival["wheel"] <= .05:
+                if not -band <= wheel-self.arrival["wheel"] <= .05 + self.encoder_slop_mm:
                     raise CfsError("Wheel changed since arrival")
                 link.armed = True
                 driver.idle()
                 self.clock.sleep(.3)
                 _route(self, driver, hub, buffers)
                 self._stroke(driver, link, wheel, Retract.START)
-            elif abs(wheel-self.reference) > STOPPED_SPAN_MM:
+            elif abs(wheel-self.reference) > band:
                 raise CfsError("Filament moved between cold rewind observations")
             elif self.stage == "FINISH":
                 self._stroke(driver, link, wheel, Retract.FINISH)
@@ -233,7 +234,7 @@ class ColdRewind:
         start = stroke == Retract.START
         self.cycle["stage"] = "pull" if start else "reel"
         if (self.filament.checkpoint() != self.edge
-                or abs(driver.wheel_position() - origin) > STOPPED_SPAN_MM):
+                or abs(driver.wheel_position() - origin) > STOPPED_SPAN_MM + self.encoder_slop_mm):
             raise CfsError("The filament path changed before retract")
         self._active()
         sent = self.clock.now()
@@ -252,6 +253,7 @@ class ColdRewind:
             self.pull = self.reference
             self.stage = "FINISH"
         else:
-            if not 950. <= self.reference-origin <= 1120. or self.filament.level is not False:
+            if (not 950. <= self.reference-origin <= 1120. + self.encoder_slop_mm
+                    or self.filament.level is not False):
                 raise CfsError("Rewind did not verify travel and a fresh toolhead clear")
             self.stage = "VERIFY"

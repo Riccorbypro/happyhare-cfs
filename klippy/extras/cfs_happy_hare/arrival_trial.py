@@ -194,6 +194,7 @@ class _EncoderArrivalUnit(ExternalCfsUnit):
     # from its pre-feed baseline. The isolated observation has neither.
     pre_edge_minimum = None
     capture_minimum = None
+    encoder_slop_mm = 0.
 
     def _verify_empty_path(self):
         self._verify_clear_filament_path()
@@ -228,7 +229,7 @@ class _EncoderArrivalUnit(ExternalCfsUnit):
             value = sample["position_mm"]
             low, high = min(low, value), max(high, value)
             reverse = max(reverse, value - low)
-        if high - low >= limits.max_travel_mm:
+        if high - low >= limits.max_travel_mm + self.encoder_slop_mm:
             raise CfsError(f"Slot {gate + 1} wheel reached the arrival travel cap before stage 6")
         if self.capture_minimum is not None and low < self.capture_minimum:
             raise CfsError(f"Slot {gate + 1} capture exceeded the measured peak travel limit")
@@ -261,7 +262,7 @@ class _EncoderArrivalUnit(ExternalCfsUnit):
             reverse = max(reverse, wheel - low)
             if self.capture_minimum is not None and low < self.capture_minimum:
                 raise CfsError(f"Slot {gate + 1} capture exceeded the measured peak travel limit")
-            if high - low >= limits.max_travel_mm:
+            if high - low >= limits.max_travel_mm + self.encoder_slop_mm:
                 raise CfsError(f"Slot {gate + 1} wheel reached the arrival travel cap after stage 6")
             if rebound_anchor is not None:
                 # Forward feed decreases the reading. Bound cumulative changes

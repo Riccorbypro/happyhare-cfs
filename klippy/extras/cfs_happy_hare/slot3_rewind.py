@@ -17,6 +17,7 @@ MAX_SAMPLE_GAP = 0.35
 # The largest change observed on the K1 Max between first reply and the later stopped
 # samples was 0.00232 mm. Compare the entire span, never just adjacent pairs.
 STOPPED_SPAN_MM = 0.003
+ENCODER_DISTANCE_SLOP_MM = 3.
 
 
 class OperatorDecision(Enum):

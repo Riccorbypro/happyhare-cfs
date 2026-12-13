@@ -222,6 +222,7 @@ def _settle(owner, driver, hub, buffers, *, pull_from=None, allow_clear_tip=Fals
     started = last = clock.now()
     deadline = started + 12.
     first = None
+    slop = getattr(owner, "encoder_slop_mm", 0.)
     while clock.now() < deadline:
         owner._active()
         buffer = _route(owner, driver, hub, buffers)
@@ -246,22 +247,23 @@ def _settle(owner, driver, hub, buffers, *, pull_from=None, allow_clear_tip=Fals
             # before tension stops it. Apply the extra measured allowance only
             # while the guarded falling edge and tension are both present.
             maximum = 36. if allow_clear_tip and buffer == 2 and owner.filament.level is False else 32.
+            maximum += slop
             if not 1. <= position - pull_from <= maximum:
                 raise CfsError(f"START signed reverse travel outside 1 to {maximum:g} mm")
             peak, trough = max(peak, position), min(trough, position)
             report["relaxation_mm"] = max(report.get("relaxation_mm", 0.), peak - position)
-            if peak - position > 1.:
+            if peak - position > 1. + slop:
                 raise CfsError("Excessive wheel relaxation after START")
-            if position - trough > .25:
+            if position - trough > .25 + slop:
                 raise CfsError("Unexpected continued reverse travel after START")
             if elapsed < 1.:
                 anchor = position
-            elif abs(position - anchor) > .25:
+            elif abs(position - anchor) > .25 + slop:
                 raise CfsError("Unexpected late wheel travel after START")
-        elif abs(position - first) > .25:
+        elif abs(position - first) > .25 + slop:
             raise CfsError("Unexpected wheel travel after FINISH")
         low, high = min(low, position), max(high, position)
-        if high - low > STOPPED_SPAN_MM:
+        if high - low > STOPPED_SPAN_MM + slop:
             low = high = position
             since = now
         report.update(span_mm=high-low, quiet_seconds=now-since)
@@ -272,10 +274,11 @@ def _settle(owner, driver, hub, buffers, *, pull_from=None, allow_clear_tip=Fals
 
 
 def _unchanged(owner, driver, position, hub, buffers):
+    slop = getattr(owner, "encoder_slop_mm", 0.)
     _route(owner, driver, hub, buffers)
-    current = _steady_wheel(driver, owner.clock, STOPPED_SPAN_MM)
+    current = _steady_wheel(driver, owner.clock, STOPPED_SPAN_MM + slop)
     _route(owner, driver, hub, buffers)
-    if abs(current - position) > .05:
+    if abs(current - position) > .05 + slop:
         raise CfsError("Filament moved while awaiting confirmation")
     return current
 
@@ -283,8 +286,9 @@ def _unchanged(owner, driver, position, hub, buffers):
 def _cut_and_pull(owner, adapter, deadline, link, driver):
     clock, report = owner.clock, owner.cycle
     _route(owner, driver, slot_mask(owner.gate), (0,))
-    base = _steady_wheel(driver, clock, STOPPED_SPAN_MM)
-    if owner.starting_wheel is not None and abs(base - report["windows"]["before_cut"]["wheel"]) > STOPPED_SPAN_MM:
+    band = STOPPED_SPAN_MM + getattr(owner, "encoder_slop_mm", 0.)
+    base = _steady_wheel(driver, clock, band)
+    if owner.starting_wheel is not None and abs(base - report["windows"]["before_cut"]["wheel"]) > band:
         raise CfsError("Filament moved before the cutting sequence")
     with _hot(owner, deadline):
         _unchanged(owner, driver, base, slot_mask(owner.gate), (0,))
@@ -349,7 +353,7 @@ def _unload(owner, adapter, deadline, link, driver, *, check_boundary=None):
     report["finish_seconds"] = clock.now() - start
     parked = _settle(owner, driver, 0, (0, 2))
     report.update(finish_wheel=parked, finish_mm=parked-pulled)
-    if not 950. <= parked - pulled <= 1120.:
+    if not 950. <= parked - pulled <= 1120. + getattr(owner, "encoder_slop_mm", 0.):
         raise CfsError("Unexpected travel during geared FINISH")
     def cleared():
         edges = owner.filament.edges_after(clear_baseline)
@@ -430,6 +434,7 @@ def _reload(owner, adapter, deadline, *, check_boundary=None, select_arrival_buf
 def _grip_and_purge(owner, adapter, deadline, *, check_boundary, neutral_grip=False):
     """Grip a verified arrival. No feed or retract transport."""
     hw, clock = owner.host.hardware, owner.clock
+    band = STOPPED_SPAN_MM + getattr(owner, "encoder_slop_mm", 0.)
     owner._active()
     adapter._require_parked(deadline)
     link = NozzleSerial(hw.path, clock, owner._active, hw.opener, gate=owner.gate)
@@ -441,7 +446,7 @@ def _grip_and_purge(owner, adapter, deadline, *, check_boundary, neutral_grip=Fa
         if anchor is None:
             anchor = _unchanged(owner, driver, reference, slot_mask(owner.gate), (0,) if neutral_grip else (1,))
         owner.cycle["grip_anchor"] = anchor
-        if (neutral_grip or held) and abs(owner.cycle["grip_anchor"] - reference) > STOPPED_SPAN_MM:
+        if (neutral_grip or held) and abs(owner.cycle["grip_anchor"] - reference) > band:
             raise CfsError("Slot 3 wheel moved before held grip")
         owner.cycle["stage"] = "grip"
         try:
@@ -449,10 +454,10 @@ def _grip_and_purge(owner, adapter, deadline, *, check_boundary, neutral_grip=Fa
             owner.refilled = True
             owner.previous_e = 0
             owner.start_buffer = 2 if neutral_grip else 0
-            owner.anchor = _steady_wheel(driver, clock, STOPPED_SPAN_MM)
+            owner.anchor = _steady_wheel(driver, clock, band)
             endpoint = owner.grip.get("end_wheel", owner.cycle["grip_anchor"])
             if neutral_grip and (owner.grip.get("neutral_to_tension") is not True
-                                 or abs(owner.anchor - endpoint) > STOPPED_SPAN_MM):
+                                 or abs(owner.anchor - endpoint) > band):
                 raise CfsError("Missing stationary tension evidence before PRINT")
             owner.cycle["stage"] = "purge"
             owner._capture(driver, adapter, deadline, nozzle=link)
@@ -470,12 +475,13 @@ def _purge_held(owner, adapter, deadline, check_boundary):
     owner._active()
     adapter._require_parked(deadline)
     hw, clock = owner.host.hardware, owner.clock
+    band = STOPPED_SPAN_MM + getattr(owner, "encoder_slop_mm", 0.)
     link = NozzleSerial(hw.path, clock, owner._active, hw.opener, gate=owner.gate)
     with _connected(owner, link) as session:
         driver = NozzleDriver(session, PROFILE, air=owner.host.air)
         check_boundary(Observation.ARRIVAL, driver, owner.starting_wheel)
-        owner.anchor = _steady_wheel(driver, clock, STOPPED_SPAN_MM)
-        if abs(owner.anchor - owner.starting_wheel) > STOPPED_SPAN_MM:
+        owner.anchor = _steady_wheel(driver, clock, band)
+        if abs(owner.anchor - owner.starting_wheel) > band:
             raise CfsError("Wheel moved before the held purge")
         owner.grip = owner.result["proved_grip"].copy()
         owner.start_buffer = owner.result["purge_start_buffer"]

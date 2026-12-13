@@ -221,9 +221,10 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
     carried = getattr(supervisor, "result", {}).get("partial_purge_refills")
     grip_draw = supervisor.grip["extruded_mm"]
     measured_grip = supervisor.grip.get("neutral_to_tension") is True
+    slop = getattr(supervisor, "encoder_slop_mm", 0.)
     watch = (_RefillWatch(report, supervisor.start_buffer, fresh_load=previous == 0 or bool(carried), gate=gate,
                           neutral_settle=gate == 2 and bool(prior_refill),
-                          initial_draw=grip_draw if measured_grip else 26.)
+                          initial_draw=grip_draw if measured_grip else 26., encoder_slop_mm=slop)
              if supervisor.refilled else None)
     if watch and measured_grip and (supervisor.start_buffer == 2 or prior_refill):
         report["initial_draw_mm"] = grip_draw
@@ -283,7 +284,7 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
                 # from tension to compression and a quiet encoder dwell.
                 if state != 1 or progress < 1.:
                     stable = None
-                elif stable is None or abs(stable[1] - progress) > STOPPED_SPAN_MM:
+                elif stable is None or abs(stable[1] - progress) > STOPPED_SPAN_MM + slop:
                     stable = clock.now(), progress
                 elif clock.now() - stable[0] >= .5:
                     report["first_refill_mm"] = progress
@@ -355,7 +356,7 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
                     driver.mode(0)
                     if driver.connection_mask() != mask or driver.inlet_mask() != supervisor.inlets:
                         raise CfsError("Route changed during the final IDLE purge")
-                    if driver.buffer_state() not in (0, 1) or abs(driver.wheel_position()-anchor) > STOPPED_SPAN_MM:
+                    if driver.buffer_state() not in (0, 1) or abs(driver.wheel_position()-anchor) > STOPPED_SPAN_MM + slop:
                         raise CfsError("Buffer or wheel changed during the final IDLE purge")
                 while report["commanded_mm"] < budget:
                     check_idle_tail()
@@ -381,6 +382,7 @@ def _idle_window(supervisor, driver, origin, peak, *, gate=2, recoil_limit=.25):
     mask = slot_mask(gate)
     start = last = clock.now()
     stable = None
+    band = STOPPED_SPAN_MM + getattr(supervisor, "encoder_slop_mm", 0.)
     while clock.now() - start < 12.:
         supervisor._active()
         driver.mode(0)
@@ -391,14 +393,14 @@ def _idle_window(supervisor, driver, origin, peak, *, gate=2, recoil_limit=.25):
         if not 0 <= now - last <= MAX_SAMPLE_GAP:
             raise CfsError("Gap in IDLE wheel observations")
         last = now
-        if state == 2 or not -STOPPED_SPAN_MM <= wheel - (origin - peak) <= recoil_limit:
+        if state == 2 or not -band <= wheel - (origin - peak) <= recoil_limit:
             raise CfsError("Unexpected tension or wheel travel in IDLE")
         if show_gates:
             show_gates(mask, state, wheel)
         if stable is None:
             stable, low, high = now, wheel, wheel
         low, high = min(low, wheel), max(high, wheel)
-        if high - low > STOPPED_SPAN_MM:
+        if high - low > band:
             stable, low, high = clock.now(), wheel, wheel
         if now - stable >= QUIET_SECONDS:
             report.update(buffer=state, wheel_span=high-low, forward_mm=origin-wheel,

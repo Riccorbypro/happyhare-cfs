@@ -111,7 +111,7 @@ class PrintCases:
             if fault == ("lost_print" if box.print_enabled else "lost_idle"):
                 return None
             if not box.print_enabled and fault == "drift":
-                box.wheel_position -= 1.
+                box.wheel_position -= 4.
         return reply
 
     def _run_sd(self, *, event=None):

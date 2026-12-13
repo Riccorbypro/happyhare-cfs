@@ -92,7 +92,7 @@ class _Arrival(_EncoderArrivalUnit):
         arrived = super()._arrival_observed(switch, baseline, start)
         last = self.driver.trace.events[-1]
         if (not arrived and last["event"] == "stage5_reply"
-                and self.origin - last["position_mm"] >= MAX_FEED_MM):
+                and self.origin - last["position_mm"] >= MAX_FEED_MM + self.encoder_slop_mm):
             raise CfsError("No PC14 edge within the permitted rewind travel")
         return arrived
 
@@ -100,9 +100,10 @@ class _Arrival(_EncoderArrivalUnit):
 class _WarmupWindow:
     """Enforce every overlapping quiet second as well as the full ramp."""
 
-    def __init__(self, original=None):
+    def __init__(self, original=None, *, encoder_slop_mm=0.):
         self.samples = deque()
         self.original = original
+        self.encoder_slop_mm = encoder_slop_mm
 
     def check(self, point):
         now, wheel = point["t"], point["wheel"]
@@ -120,10 +121,10 @@ class _WarmupWindow:
         self.low, self.high = min(positions), max(positions)
         point.update(window_span_mm=self.high-self.low, window_seconds=now-self.samples[0][0],
                      advance_mm=point["high"]-wheel)
-        if (point["window_span_mm"] > STOPPED_SPAN_MM
-                or point["advance_mm"] > STOPPED_SPAN_MM
-                or (self.original is not None and wheel-self.original > WARMUP_SPAN_MM)
-                or point["span_mm"] > WARMUP_SPAN_MM):
+        if (point["window_span_mm"] > STOPPED_SPAN_MM + self.encoder_slop_mm
+                or point["advance_mm"] > STOPPED_SPAN_MM + self.encoder_slop_mm
+                or (self.original is not None and wheel-self.original > WARMUP_SPAN_MM + self.encoder_slop_mm)
+                or point["span_mm"] > WARMUP_SPAN_MM + self.encoder_slop_mm):
             raise CfsError("CFS wheel changed during compressed warmup")
 
 
@@ -135,6 +136,7 @@ class AttendedLoad:
     material = "PETG"
     heat_target = PETG_TARGET
     heat_ceiling = 270.
+    encoder_slop_mm = 0.
     compressed_warmup = False
     allow_neutral_arrival = False
     tool = 2
@@ -409,16 +411,18 @@ class AttendedLoad:
             raise CfsError(f"Inlet mask changed before slot {gate + 1} reload")
         if unit.rest not in (0, 2) or self.inlets & mask == 0:
             raise CfsError(f"Unexpected empty-path buffer or missing slot {gate + 1}")
-        unit.origin = _steady_wheel(driver, self.clock, STOPPED_SPAN_MM)
-        unit.pre_edge_minimum = unit.origin - MAX_FEED_MM
+        unit.encoder_slop_mm = self.encoder_slop_mm
+        unit.origin = _steady_wheel(driver, self.clock, STOPPED_SPAN_MM + self.encoder_slop_mm)
+        feed_limit = MAX_FEED_MM + self.encoder_slop_mm
+        unit.pre_edge_minimum = unit.origin - feed_limit
         if self.compressed_warmup:
-            unit.capture_minimum = unit.origin - _CAPTURE_PEAK_MM
+            unit.capture_minimum = unit.origin - (_CAPTURE_PEAK_MM + self.encoder_slop_mm)
         self.trace.record("baseline", wheel=unit.origin, buffer=unit.rest, inlets=self.inlets)
         if self.filament.edges_after(baseline) or driver.inlet_mask() != self.inlets:
             raise CfsError("The parked path changed")
         if self.clear_checkpoint is not None and (
                 self.filament.edges_after(self.clear_checkpoint)
-                or abs(unit.origin - self.cycle["finish_wheel"]) > STOPPED_SPAN_MM):
+                or abs(unit.origin - self.cycle["finish_wheel"]) > STOPPED_SPAN_MM + self.encoder_slop_mm):
             raise CfsError(f"The slot {gate + 1} path changed between unload and feed")
         result = unit._observe_arrival(gate)
         self.trace.deadline = None
@@ -437,8 +441,8 @@ class AttendedLoad:
         if self.filament.level is not True or len(self.filament.edges_after(baseline)) != 1:
             raise CfsError(f"Slot {slot} toolhead switch changed after stage 6")
         travel = unit.origin - result["wheel"]
-        if unit.capture_minimum is None and travel > MAX_FEED_MM:
-            raise CfsError(f"Slot {slot} settled travel {travel:.2f} mm exceeds {MAX_FEED_MM:g} mm")
+        if unit.capture_minimum is None and travel > feed_limit:
+            raise CfsError(f"Slot {slot} settled travel {travel:.2f} mm exceeds {feed_limit:g} mm")
         self.checkpoint = self.filament.checkpoint()
         self.arrived_at = self.clock.now()
         self.result = dict(result, forward_mm=travel, parked=self.parked)
@@ -466,7 +470,7 @@ class AttendedLoad:
             self.grip_samples.append(point)
         if capture and self._warming is not None:
             self._warming.check(self.capture_samples[-1])
-        if (self.high - self.low > STOPPED_SPAN_MM
+        if (self.high - self.low > STOPPED_SPAN_MM + self.encoder_slop_mm
                 and not (capture and self._warming is not None and self.capture["phase"] == "warmup")):
             raise CfsError("CFS wheel changed during gear capture")
         state = driver.buffer_state()
@@ -505,7 +509,8 @@ class AttendedLoad:
             if measured:
                 worst = max(worst, self.high - self.low)
                 low, high = min(low, self.low), max(high, self.high)
-                if high-low > DRAW_SPAN_MM or self.observed_wheel-low > STOPPED_SPAN_MM:
+                if (high-low > DRAW_SPAN_MM + self.encoder_slop_mm
+                        or self.observed_wheel-low > STOPPED_SPAN_MM + self.encoder_slop_mm):
                     raise CfsError("Unexpected cumulative travel or reversal during the neutral draw")
             if state not in (0, 2):
                 raise CfsError("Unexpected compression during neutral grip")
@@ -575,13 +580,14 @@ class AttendedLoad:
             prior = self.previous_e + self.grip.get("extruded_mm", 0)
         self.capture_samples.clear()
         self.capture = dict(kind="nozzle" if nozzle is not None else "neutral_grip" if neutral_grip else "grip",
-                            phase="preheat", anchor=self.low, limit_mm=STOPPED_SPAN_MM, sample_count=0,
+                            phase="preheat", anchor=self.low, limit_mm=STOPPED_SPAN_MM + self.encoder_slop_mm,
+                            sample_count=0,
                             prior_e_mm=prior, attempted_mm=0, completed_mm=0)
         self._warming = None
         if (self.compressed_warmup and nozzle is None and not neutral_grip
                 and not self.grip and not prior and not self.previous_e):
-            self._warming = _WarmupWindow(self.cycle.get("original_anchor"))
-            self.capture["warmup_limit_mm"] = WARMUP_SPAN_MM
+            self._warming = _WarmupWindow(self.cycle.get("original_anchor"), encoder_slop_mm=self.encoder_slop_mm)
+            self.capture["warmup_limit_mm"] = WARMUP_SPAN_MM + self.encoder_slop_mm
         heater = self.head.get_extruder().get_heater()
         for _ in range(6):
             if neutral_grip:

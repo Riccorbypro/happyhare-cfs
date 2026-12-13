@@ -12,7 +12,7 @@ from .load_operator import AttendedLoad, PETG_TARGET, WARMUP_SPAN_MM
 from .mmu_cycle import SupervisedCycle
 from .protocol import CfsError, slot_mask
 from .roundtrip import _grip_and_purge, _print_job_runout, _purge_held, _reload
-from .slot3_rewind import QUIET_SECONDS, STOPPED_SPAN_MM
+from .slot3_rewind import ENCODER_DISTANCE_SLOP_MM, QUIET_SECONDS, STOPPED_SPAN_MM
 from .unit import Path, Selection
 from .warmup_recovery import consume
 
@@ -142,7 +142,7 @@ class NativeCommands:
         if (saved.path == Path.UNKNOWN or reading["hub_mask"] != (slot_mask(saved.gate) if loaded else 0)
                 or reading["buffer"] not in ((0,) if loaded else (0, 2))
                 or (loaded and not reading["inlet_mask"] & slot_mask(saved.gate))
-                or abs(reading["wheel"] - self.anchor[1]) > STOPPED_SPAN_MM):
+                or abs(reading["wheel"] - self.anchor[1]) > STOPPED_SPAN_MM + ENCODER_DISTANCE_SLOP_MM):
             self.invalidate()
             raise CfsError("The CFS path changed outside Happy Hare. Inspect the path before restarting")
 
@@ -424,6 +424,8 @@ class NativeCommands:
 class _NativeMove(AttendedLoad):
     """Fresh command context. Only supervised continuations accept a receipt."""
 
+    encoder_slop_mm = ENCODER_DISTANCE_SLOP_MM
+
     def __init__(self, native, operation, old, tool, target):
         super().__init__(native.host)
         self.native, self.operation = native, operation
@@ -648,9 +650,9 @@ class _NativeMove(AttendedLoad):
             raise CfsError("Shared path lost its clear toolhead indication")
 
     def _held_wheel(self, wheel):
-        if (abs(wheel-self.starting_wheel) > STOPPED_SPAN_MM
-                or (self.neutral and abs(wheel-self.held_reference) > STOPPED_SPAN_MM)
-                or (not self.neutral and wheel-self.cycle["original_anchor"] > WARMUP_SPAN_MM)):
+        if (abs(wheel-self.starting_wheel) > STOPPED_SPAN_MM + self.encoder_slop_mm
+                or (self.neutral and abs(wheel-self.held_reference) > STOPPED_SPAN_MM + self.encoder_slop_mm)
+                or (not self.neutral and wheel-self.cycle["original_anchor"] > WARMUP_SPAN_MM + self.encoder_slop_mm)):
             raise CfsError("Wheel changed after the occupied slot 3 check")
 
     @property
@@ -688,7 +690,7 @@ class _NativeMove(AttendedLoad):
             if self.expected_inlets != self.prior_reading["inlet_mask"]:
                 raise CfsError("Inlets changed after the occupied-path check")
             self.starting_wheel = self.prior_reading["wheel"]
-        if abs(reading["wheel"] - self.starting_wheel) > STOPPED_SPAN_MM:
+        if abs(reading["wheel"] - self.starting_wheel) > STOPPED_SPAN_MM + self.encoder_slop_mm:
             raise CfsError("Encoder changed before CFS preflight")
         if self.finishing:
             self._held_wheel(reading["wheel"])

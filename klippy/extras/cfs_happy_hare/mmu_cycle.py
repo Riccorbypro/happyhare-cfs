@@ -3,8 +3,9 @@
 
 from math import isfinite
 
+from .arrival_trial import _TOTAL_RECOIL_MM
 from .driver import WireProfile
-from .load_operator import DRAW_LIMIT_MM, DRAW_SPAN_MM, MAX_FEED_MM, PROFILE
+from .load_operator import DRAW_LIMIT_MM, DRAW_SPAN_MM, MAX_FEED_MM, PROFILE, _CAPTURE_PEAK_MM
 from .nozzle_trial import NozzleDriver, PathSerial, PRIME_TOTAL, REFILL_LIMIT
 from .protocol import CfsError, slot_mask
 from .read_first import REPLY_TIMEOUT
@@ -18,6 +19,10 @@ UNLOAD = "MMU_UNLOAD RESTORE=0"
 LOAD = "MMU_LOAD TOOL=2 RESTORE=0"
 LOADED = Selection(Path.LOADED, 2, 2)
 EMPTY = Selection(Path.EMPTY, 2, 2)
+# The wheel can ease back after the stage 6 link has closed. These limits
+# apply only to the read-only handoff with continuous slot 3 compression.
+_ARRIVAL_HANDOFF_RECOIL_MM = .10
+_ARRIVAL_HANDOFF_BAND_MM = .010
 
 
 def _full_prime(grip, nozzle, *, neutral_start=False, draw=False):
@@ -118,6 +123,7 @@ class SupervisedCycle:
         self.after_arrival = after_arrival
         self.neutral_start = after_arrival and self.report.get("neutral_at_cutoff") is True
         self.held_buffer = 0 if self.neutral_start else 1
+        self.arrival_recoil = None
         if after_arrival and "prior_draw_mm" in self.report:
             self.report.update(draw_commands=self.report["commands"], draw_windows=self.report["windows"],
                                draw_anchor=self.report["grip_anchor"], stage="occupied")
@@ -131,9 +137,15 @@ class SupervisedCycle:
                                after_arrival=True, stage="occupied")
         self.report.update(commands=[], windows={}, hub_idle_confirmed=False)
 
-    def _window(self, name, driver, wheel, hub, buffers, *, tolerance=STOPPED_SPAN_MM):
+    def _window(self, name, driver, wheel, hub, buffers, *, tolerance=STOPPED_SPAN_MM, recoil=None):
         clock = self.owner.clock
         last = clock.now()
+        if recoil is not None:
+            deadline = min(self.deadline, last + 3.)
+            peak = wheel
+            minimum = wheel + self.owner.result["forward_mm"] - _CAPTURE_PEAK_MM
+            evidence = self.report["arrival_handoff"] = dict(reference_wheel=wheel, reverse_limit_mm=recoil)
+        quiet_band = STOPPED_SPAN_MM if recoil is None else _ARRIVAL_HANDOFF_BAND_MM
         first = None
         while True:
             self.owner._active()
@@ -142,13 +154,22 @@ class SupervisedCycle:
             now = clock.now()
             if not 0 <= now - last <= MAX_SAMPLE_GAP:
                 raise CfsError(f"Wheel sample gap during {name}")
-            if abs(current - wheel) > tolerance:
+            if recoil is not None:
+                peak = max(peak, current)
+                evidence.update(wheel=current, advance_mm=peak-current, reverse_mm=peak-wheel)
+                if now >= deadline:
+                    raise CfsError("Filament did not settle during ARRIVAL")
+                if current < minimum or peak - current > quiet_band or peak - wheel > recoil:
+                    raise CfsError("Wheel position changed during ARRIVAL")
+            elif abs(current - wheel) > tolerance:
                 raise CfsError(f"Wheel position changed during {name}")
             if first is None:
                 first, low, high = now, current, current
             low, high = min(low, current), max(high, current)
-            if high - low > STOPPED_SPAN_MM:
-                raise CfsError(f"Filament moved during {name}")
+            if high - low > quiet_band:
+                if recoil is None:
+                    raise CfsError(f"Filament moved during {name}")
+                first, low, high = now, current, current
             if self.on_sample:
                 self.on_sample(hub, buffer, current)
             if now - first >= QUIET_SECONDS:
@@ -163,6 +184,8 @@ class SupervisedCycle:
         mask = slot_mask(self.owner.gate)
         hub, buffers = {Observation.START: (mask, (2,)), Observation.FINISH: (0, (0, 2)),
                         Observation.ARRIVAL: (mask, (self.held_buffer,))}[stage]
+        if stage is Observation.ARRIVAL and self.arrival_recoil is not None:
+            return self._window(stage.name, driver, wheel, hub, buffers, recoil=self.arrival_recoil)
         self._window(stage.name, driver, wheel, hub, buffers)
 
     def select_arrival_buffer(self, buffer):
@@ -172,6 +195,15 @@ class SupervisedCycle:
         self.neutral_start = buffer == 0
         if self.neutral_start:
             self.report["bounded_neutral_draw"] = True
+        elif self.owner.compressed_warmup:
+            # Allow late relaxation with headroom for wheel play. The early
+            # capture recoil still shares the total travel cap.
+            arrival = self.owner.result
+            reverse = arrival["max_reverse_excursion_mm"]
+            early = arrival.get("capture_recoil_mm", 0.)
+            remaining = min(_ARRIVAL_HANDOFF_RECOIL_MM + early, _TOTAL_RECOIL_MM) - reverse
+            if remaining > _ARRIVAL_HANDOFF_BAND_MM:
+                self.arrival_recoil = remaining
 
     def _read_path(self, name, wheel, *, hub=None, buffers=(0,), **kwargs):
         owner, hw = self.owner, self.host.hardware

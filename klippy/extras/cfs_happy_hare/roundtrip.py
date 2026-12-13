@@ -437,9 +437,10 @@ def _grip_and_purge(owner, adapter, deadline, *, check_boundary, neutral_grip=Fa
         driver = NozzleDriver(session, PROFILE, air=owner.host.air)
         held = "prior_draw_mm" in owner.cycle or "original_anchor" in owner.cycle
         reference = owner.starting_wheel if held else owner.result["wheel"]
-        if check_boundary is not None:
-            check_boundary(Observation.ARRIVAL, driver, reference)
-        owner.cycle["grip_anchor"] = _unchanged(owner, driver, reference, slot_mask(owner.gate), (0,) if neutral_grip else (1,))
+        anchor = check_boundary(Observation.ARRIVAL, driver, reference) if check_boundary is not None else None
+        if anchor is None:
+            anchor = _unchanged(owner, driver, reference, slot_mask(owner.gate), (0,) if neutral_grip else (1,))
+        owner.cycle["grip_anchor"] = anchor
         if (neutral_grip or held) and abs(owner.cycle["grip_anchor"] - reference) > STOPPED_SPAN_MM:
             raise CfsError("Slot 3 wheel moved before held grip")
         owner.cycle["stage"] = "grip"

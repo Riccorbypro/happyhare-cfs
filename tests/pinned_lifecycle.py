@@ -1784,6 +1784,30 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
         self.assertIsNone(self.status()["sensors"]["mmu_pre_gate"])
         self.assertIsNone(self.status()["sensors"]["mmu_gate"])
 
+    def test_native_load_settles_small_reverse_travel_after_reopening_the_link(self):
+        self.setup_printer(gates="2")
+        self.empty()
+        respond = self.port.respond
+        offsets = iter((.004, .005, .004, .003))
+
+        def recoil(frame):
+            move = self.p.mmu.native.current
+            if (frame.function == Command.MEASURING_WHEEL and move and move.result
+                    and move.cycle["stage"] == "feed"):
+                self.assertEqual(self.hot["target"], 0.)
+                self.box.wheel_position += next(offsets, 0.)
+            return respond(frame)
+
+        self.port.respond = recoil
+        self.run_code("MMU_LOAD TOOL=0")
+        status = self.status()
+        self.assertEqual(status["filament"], "Loaded")
+        cycle = status["cfs_load"]["cycle"]
+        self.assertAlmostEqual(cycle["arrival_handoff"]["reverse_mm"], .016, delta=.000123)
+        self.assertGreaterEqual(cycle["windows"]["ARRIVAL"]["seconds"], 1.)
+        self.assertEqual([stage for command, _, stage, *_ in self.writes if command == Command.FEED].count(6), 1)
+        self.clean()
+
     def test_native_sensor_readings_clear_on_warmup_wheel_fault(self):
         self.setup_printer(gates="2")
         self.empty()

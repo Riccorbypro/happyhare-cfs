@@ -5,8 +5,9 @@ import json
 from types import SimpleNamespace
 import unittest
 
-from klippy.extras.cfs_happy_hare.mmu_cycle import LOAD, UNLOAD, prior_wheel
+from klippy.extras.cfs_happy_hare.mmu_cycle import LOAD, UNLOAD, Observation, SupervisedCycle, prior_wheel
 from klippy.extras.cfs_happy_hare.protocol import CfsError
+from sim import SimClock
 
 
 def history():
@@ -62,3 +63,56 @@ class CycleEvidenceTests(unittest.TestCase):
                 mmu["cfs_load"][field][key] = value
                 with self.assertRaises(CfsError):
                     self.wheel(mmu)
+
+
+class ArrivalHandoffTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = SimClock()
+        self.owner = SimpleNamespace(host=None, clock=self.clock, _active=lambda: None, cycle={},
+                                     gate=2, expected_inlets=14, compressed_warmup=True,
+                                     result={"max_reverse_excursion_mm": .0213, "forward_mm": 1043.21})
+        self.cycle = SupervisedCycle(self.owner, None, 10.)
+
+    def check(self, positions, *, buffer=1):
+        driver = SimpleNamespace(mode=lambda mode: self.assertEqual(mode, 0),
+                                 connection_mask=lambda: 4, inlet_mask=lambda: 14,
+                                 buffer_state=lambda: buffer,
+                                 wheel_position=lambda: positions(self.clock.now()))
+        return self.cycle._boundary(Observation.ARRIVAL, driver, 0.)
+
+    def test_fresh_compressed_arrival_requalifies_reverse_settling(self):
+        self.cycle.select_arrival_buffer(1)
+        self.assertEqual(self.check(lambda now: min(.036, .040 * now)), .036)
+        window = self.owner.cycle["windows"]["ARRIVAL"]
+        self.assertGreaterEqual(window["seconds"], 1.)
+        self.assertLessEqual(window["span_mm"], .010)
+        self.assertGreater(self.clock.now(), 1.6)
+
+    def test_rejects_movement_outside_the_remaining_stage6_budget(self):
+        self.cycle.select_arrival_buffer(1)
+        for position in (-.012, .08):
+            with self.subTest(position=position), self.assertRaisesRegex(CfsError, "Wheel position changed"):
+                self.check(lambda now: position)
+        with self.assertRaisesRegex(CfsError, "Wheel position changed"):
+            self.check(lambda now: .036 if now == 0. else .024)
+        self.owner.result["forward_mm"] = 1043.998
+        with self.assertRaisesRegex(CfsError, "Wheel position changed"):
+            self.check(lambda now: -.004)
+
+    def test_rejects_slow_drift_or_loss_of_compression(self):
+        self.cycle.select_arrival_buffer(1)
+        with self.assertRaisesRegex(CfsError, "did not settle"):
+            self.check(lambda now: .025 * now)
+        with self.assertRaisesRegex(CfsError, "Unexpected buffer"):
+            self.check(lambda now: .016, buffer=0)
+
+    def test_neutral_unqualified_or_already_held_paths_keep_the_strict_window(self):
+        with self.assertRaisesRegex(CfsError, "Wheel position changed"):
+            self.check(lambda now: .016)
+        self.cycle.select_arrival_buffer(0)
+        with self.assertRaisesRegex(CfsError, "Wheel position changed"):
+            self.check(lambda now: .016, buffer=0)
+        self.owner.compressed_warmup = False
+        self.cycle.select_arrival_buffer(1)
+        with self.assertRaisesRegex(CfsError, "Wheel position changed"):
+            self.check(lambda now: .016)

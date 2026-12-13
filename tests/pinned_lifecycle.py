@@ -3396,7 +3396,7 @@ class PinnedLifecycleTests(unittest.TestCase):
                     names = ("after-stage6-0.json", "after-stage6-1.json", "settled-after-exit.json")
                 grip_mm = 18 if draw else 12
                 first_refill_mm = grip_mm + previous_mm + .75
-                refill_target = first_refill_mm - 5.25 if fault == "first_short" else first_refill_mm
+                refill_target = first_refill_mm - 9. if fault == "first_short" else first_refill_mm
                 final_e = 150. - previous_mm
                 source = Path(home) / "cycle.json"
                 files = [("cycle.json", dict(complete=False, mmu=record["mmu"]))]

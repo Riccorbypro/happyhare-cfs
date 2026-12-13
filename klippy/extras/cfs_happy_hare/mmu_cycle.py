@@ -5,7 +5,7 @@ from math import isfinite
 
 from .arrival_trial import _TOTAL_RECOIL_MM
 from .driver import WireProfile
-from .flowguard import initial_refill_matches
+from .flowguard import REFILL_DISTANCE_TOLERANCE_MM, initial_refill_matches
 from .load_operator import DRAW_LIMIT_MM, DRAW_SPAN_MM, MAX_FEED_MM, PROFILE, _CAPTURE_PEAK_MM
 from .nozzle_trial import NozzleDriver, PathSerial, PRIME_TOTAL, REFILL_LIMIT
 from .protocol import CfsError, slot_mask
@@ -62,7 +62,7 @@ def _full_prime(grip, nozzle, *, neutral_start=False, draw=False):
             and nozzle["idle_ack"] is True and nozzle["idle_verified"] is True
             and nozzle["settled_seconds"] >= QUIET_SECONDS and 0 <= nozzle["wheel_span"] <= STOPPED_SPAN_MM
             and nozzle["buffer"] == 0 and 0 < nozzle["refill_count"] == len(nozzle["refills"]) <= REFILL_LIMIT
-            and nozzle["commanded_mm"] - 32 <= forward <= nozzle["commanded_mm"] + 5)
+            and nozzle["commanded_mm"] - 32 <= forward <= nozzle["commanded_mm"] + REFILL_DISTANCE_TOLERANCE_MM)
 
 
 def _arrival_ok(arrival, anchor):

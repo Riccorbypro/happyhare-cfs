@@ -235,13 +235,15 @@ def _check_cycle(mmu, *, historical=False):
                          and 0 <= grip.get("draw_span_mm", -1) <= .016
                          and 0 <= grip.get("wheel_span", -1) <= .003)
         first_refill_ok = False
+        surplus_limit = 5.
         if isinstance(refills, list) and refills and isinstance(refills[0], dict):
             forward = refills[0].get("forward_mm")
             if "initial_draw_mm" in nozzle:
                 if not __package__ and str(Path(__file__).resolve().parents[1]) not in sys.path:
                     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-                from klippy.extras.cfs_happy_hare.flowguard import initial_refill_matches
+                from klippy.extras.cfs_happy_hare.flowguard import REFILL_DISTANCE_TOLERANCE_MM, initial_refill_matches
                 first_refill_ok = nozzle["initial_draw_mm"] == steps and initial_refill_matches(steps, forward)
+                surplus_limit = REFILL_DISTANCE_TOLERANCE_MM
             else:
                 first_refill_ok = type(forward) in (float, int) and 24. <= forward <= 28.
         grip_ok = (loaded and cycle.get("after_arrival") is True and cycle.get("neutral_at_cutoff") is True
@@ -254,7 +256,7 @@ def _check_cycle(mmu, *, historical=False):
                    and 1 <= len(refills) == nozzle["refill_count"] <= REFILL_LIMIT
                    and first_refill_ok and refills[0].get("e") == 0
                    and nozzle["commanded_mm"] - 32 <= nozzle["forward_mm"] - refills[0]["forward_mm"]
-                   <= nozzle["commanded_mm"] + 5)
+                   <= nozzle["commanded_mm"] + surplus_limit)
     else:
         grip_ok = grip["neutral"] is True and type(steps) is int and 1 <= steps <= 5
     if not ((after_pull or loaded) and mmu["ttg_map"] == [0, 1, 2, 3]

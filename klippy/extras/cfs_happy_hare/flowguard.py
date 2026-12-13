@@ -13,6 +13,8 @@ REFILL_SECONDS = 1.8
 DRAW_LIMIT = 32.
 RELEASE_LIMIT = 5.
 COMPRESSED_RECOIL_MM = 10.
+ENCODER_DISTANCE_SLOP_MM = 3.
+REFILL_DISTANCE_TOLERANCE_MM = RELEASE_LIMIT + ENCODER_DISTANCE_SLOP_MM
 BUFFER_NAMES = ("neutral", "compressed", "tension")
 
 
@@ -22,7 +24,7 @@ def _finite(value):
 
 def initial_refill_matches(draw, forward):
     return (_finite(draw) and 0 < draw <= DRAW_LIMIT and _finite(forward)
-            and forward >= 1. and abs(forward - draw) <= 4.)
+            and forward >= 1. and abs(forward - draw) <= 4. + ENCODER_DISTANCE_SLOP_MM)
 
 
 class FlowGuard:
@@ -219,7 +221,7 @@ class RefillWatch:
             if state == 1 and draw > RELEASE_LIMIT:
                 self._trip("clog", f"Slot {self.slot} compression did not release. Possible clog or slip")
             return not self.waiting
-        if not self.released or delta > draw + 5.:
+        if not self.released or delta > draw + REFILL_DISTANCE_TOLERANCE_MM:
             self._trip("fault", "Refill without prior buffer release or demand")
         if state != 1:
             if self.hold is None:
@@ -248,7 +250,8 @@ class RefillWatch:
         edge_e = self.hold[2]
         if e - edge_e > RELEASE_LIMIT:
             self._trip("clog", f"Slot {self.slot} compression did not release. Possible clog or slip")
-        if abs(delta - (edge_e - self.last_e)) > 5. or (not self.stream and self.report["refill_count"] >= REFILL_LIMIT):
+        if (abs(delta - (edge_e - self.last_e)) > REFILL_DISTANCE_TOLERANCE_MM
+                or (not self.stream and self.report["refill_count"] >= REFILL_LIMIT)):
             self._trip("fault", "Unexpected refill distance or too many refills")
         if self.start_buffer == 2 and self.last_e < 0 and not initial_refill_matches(-self.last_e, delta):
             self._trip("fault", f"Initial refill did not match the {(-self.last_e):g} mm grip draw")
@@ -350,7 +353,7 @@ class PrintStream(RefillWatch):
         # Only new high-water E consumes draw. Still check the instantaneous
         # position for surplus filament during a retract or a refill.
         high = max(self.high_e, e)
-        if high - e > RELEASE_LIMIT or forward - (self.initial_draw + e) > RELEASE_LIMIT:
+        if high - e > RELEASE_LIMIT or forward - (self.initial_draw + e) > REFILL_DISTANCE_TOLERANCE_MM:
             self._trip("fault", "Excessive retraction or CFS supply during print")
         pending = self.initial_draw + high - forward
         if pending > DRAW_LIMIT:
@@ -370,7 +373,7 @@ class PrintStream(RefillWatch):
             # Compare every compression edge to the original baseline too.
             # Per-burst tolerance cannot accumulate as extra draw or slack.
             edge_e = self.hold[2] if self.hold is not None else high
-            if abs(self.initial_draw + edge_e - forward) > RELEASE_LIMIT:
+            if abs(self.initial_draw + edge_e - forward) > REFILL_DISTANCE_TOLERANCE_MM:
                 self._trip("fault", "Cumulative CFS refill imbalance")
             if high - edge_e > RELEASE_LIMIT:
                 self._trip("clog", f"Slot {self.slot} compression did not release. Possible clog or slip")

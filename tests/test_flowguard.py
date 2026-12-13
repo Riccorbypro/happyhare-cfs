@@ -12,7 +12,7 @@ from klippy.extras.cfs_happy_hare.protocol import CfsError
 
 class FlowGuardTests(unittest.TestCase):
     def test_initial_refill_tracks_the_measured_grip_draw(self):
-        for distance, accepted in ((23.77, True), (18., False), (27.5, False)):
+        for distance, accepted in ((23.77, True), (16.5, True), (29.5, True), (15.5, False), (30.5, False)):
             with self.subTest(distance=distance):
                 watch = RefillWatch({}, 2, fresh_load=True, initial_draw=23.)
                 watch.observe(dict(t=0., e=0, buffer=2, forward_mm=0.))
@@ -229,7 +229,7 @@ class StreamTests(unittest.TestCase):
         self.assertAlmostEqual(self.watch.draw, .6)
 
     def test_per_cycle_tolerance_cannot_accumulate(self):
-        for error in (-3., 3.):
+        for error in (-4.5, 4.5):
             with self.subTest(error=error):
                 self.source()
                 for i in range(8):

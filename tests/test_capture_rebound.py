@@ -210,11 +210,10 @@ class CaptureReboundTests(unittest.TestCase):
         self.assertNotIn("capture_recoil_mm", result)
         self.assertNotIn("rebound_seconds", result)
 
-    def test_capture_cap_is_peak_based_and_scoped_to_pinned_petg_path(self):
+    def test_pinned_slot_three_peak_and_historical_total_limits(self):
         spike = ((SMALL_REBOUND[0][0], -748.05),) + SMALL_REBOUND[1:]
         for options, message in ((dict(samples=spike), "peak travel"),
-                                 (dict(gate=0, baseline=301.988128662), "settled travel"),
-                                 (dict(profile=("PLA", 240), baseline=301.988128662), "settled travel"),
+                                 (dict(profile=None, baseline=301.988128662), "settled travel"),
                                  (dict(fault="inlet"), "inlet changed"),
                                  (dict(fault="compression"), "compression")):
             with self.subTest(options=options):
@@ -225,6 +224,24 @@ class CaptureReboundTests(unittest.TestCase):
                     capture.run()
                 self.assertEqual(capture.stages(), [0, 4, 5, 5, 6])
                 self.assertFalse(capture.owner.result)
+
+    def test_slot_two_allows_bounded_settling_after_arrival(self):
+        # Rounded encoder positions from a slot 2 load. Reproduce its final
+        # distance with a synthetic, continuously compressed stationary tail.
+        samples = ((.090, -1317.5168457),) + tuple(
+            (.198 + .108*i, -1317.1374512) for i in range(13))
+        settings = dict(samples=samples, gate=1, baseline=-266.120697,
+                        pre=-1303.347290, last=-1304.)
+        capture = Capture(**settings)
+        self.assertAlmostEqual(capture.run()["forward_mm"], 1051.02, places=2)
+        self.assertEqual(capture.stages(), [0, 4, 5, 5, 6])
+        for changes, message in (
+                (dict(pre=-1314.), "No PC14 edge"),
+                (dict(samples=((.090, -1332.),) + samples[1:]), "arrival travel cap"),
+                (dict(fault="hub"), "hub presence")):
+            with self.subTest(changes=changes):
+                with self.assertRaisesRegex(CfsError, message):
+                    Capture(**(settings | changes)).run()
 
     def test_neutral_arrival_requires_a_single_transition_and_still_correct_route(self):
         compressed_then_neutral = [1] * 5 + [0] * 12

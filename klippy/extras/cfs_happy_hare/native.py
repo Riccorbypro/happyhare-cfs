@@ -425,6 +425,7 @@ class _NativeMove(AttendedLoad):
     """Fresh command context. Only supervised continuations accept a receipt."""
 
     encoder_slop_mm = ENCODER_DISTANCE_SLOP_MM
+    allow_bounded_post_edge_travel = True
 
     def __init__(self, native, operation, old, tool, target):
         super().__init__(native.host)

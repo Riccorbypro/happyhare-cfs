@@ -139,6 +139,7 @@ class AttendedLoad:
     encoder_slop_mm = 0.
     compressed_warmup = False
     allow_neutral_arrival = False
+    allow_bounded_post_edge_travel = False
     tool = 2
     gate = 2
     expected_inlets = 15
@@ -441,7 +442,9 @@ class AttendedLoad:
         if self.filament.level is not True or len(self.filament.edges_after(baseline)) != 1:
             raise CfsError(f"Slot {slot} toolhead switch changed after stage 6")
         travel = unit.origin - result["wheel"]
-        if unit.capture_minimum is None and travel > feed_limit:
+        # The native arrival unit caps travel to PC14 and separately bounds
+        # the run-on after stage 6. The historical trial retains its total cap.
+        if not self.allow_bounded_post_edge_travel and unit.capture_minimum is None and travel > feed_limit:
             raise CfsError(f"Slot {slot} settled travel {travel:.2f} mm exceeds {feed_limit:g} mm")
         self.checkpoint = self.filament.checkpoint()
         self.arrived_at = self.clock.now()

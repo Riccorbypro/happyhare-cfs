@@ -175,7 +175,15 @@ keep normal Load locked. Never send a second feed to an occupied inlet.
 
 Native commands allow an additional 3 mm of measuring-wheel error in
 settling checks after IDLE, grip checks and the upper encoder travel
-limits for feed and rewind. The slot 3 PETG arrival also allows that
+limits for feed and rewind. The 1046 mm pre-arrival ceiling uses the
+test printer's 1042.5 mm rewind observation rounded to 1043 mm, plus
+the 3 mm encoder allowance. It bounds feed while PC14 is clear. Once
+a fresh PC14 edge triggers stage 6, the native driver checks travel
+from the last pre-edge sample, along with the settled wheel, toolhead
+switch, buffer and hub route. The qualified slot 3 PETG path also has
+its own capture peak limit.
+
+The slot 3 PETG arrival allows the same
 tolerance for a prompt spring-back after the stage 6 reply. The settle
 window starts over after the spring-back. Renewed forward travel,
 excessive further recoil, loss of compression, and a change at PC14 or

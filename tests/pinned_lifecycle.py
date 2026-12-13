@@ -2245,7 +2245,7 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
             edge, _, _, arrival = warmup_recovery.settled_neutral_arrival(prior)
             earlier = stopped_neutral_draw(arrival)
             finished_refill = stopped_refill()
-            self.box.wheel_position = finished_refill["checks"][-1]["wheel"]
+            self.box.wheel_position = finished_refill["checks"][-1]["wheel"] + (.004 if start_buffer == 0 else 0.)
             self.box.inlet_mask = 14
             self.box.buffer_state = start_buffer
             self.run_code("MMU_CHECK_GATES")
@@ -2255,6 +2255,9 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
                                 operator="SLOT3_PETG_NEUTRAL_QUIET", settled_neutral=prior,
                                 partial_neutral_draw=earlier, host_reboot=restart_readings(boot_id),
                                 stopped_first_refill=finished_refill)
+            if start_buffer == 0:
+                latest = self.status()["cfs_gates"]
+                self.payload["neutral_purge_checks"] = [dict(latest, captured_at=latest["captured_at"]-2.), latest]
             self.receipt.write_text(json.dumps(self.payload))
             self.receipt.chmod(0o600)
             marker = warmup_recovery.incident_path(self.receipt.parent, edge)

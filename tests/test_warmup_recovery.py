@@ -8,7 +8,8 @@ import unittest
 
 from klippy.extras.cfs_happy_hare.protocol import CfsError
 from klippy.extras.cfs_happy_hare.warmup_recovery import (
-    partial_neutral_draw, restart_neutral_reference, settled_neutral_arrival, stopped_first_refill, validate,
+    neutral_purge_reference, partial_neutral_draw, restart_neutral_reference, settled_neutral_arrival,
+    stopped_first_refill, validate,
 )
 from test_arrival_handoff import _record as _arrival_record
 
@@ -154,6 +155,16 @@ def stopped_refill():
 
 
 class WarmupRecoveryTests(unittest.TestCase):
+    def test_neutral_purge_permits_only_a_still_small_reverse_rebound(self):
+        samples = [dict(hub_mask=4, inlet_mask=14, buffer=0, captured_at=t, wheel=-529.996) for t in (50., 52.)]
+        self.assertEqual(neutral_purge_reference(samples, samples[-1].copy(), -530.), -529.996)
+        for fault in ({"wheel": -530.001}, {"wheel": -529.989}, {"wheel": -529.991},
+                      {"buffer": 2}, {"hub_mask": 8}, {"captured_at": 50.1}):
+            with self.subTest(fault=fault):
+                changed = deepcopy(samples)
+                changed[-1].update(fault)
+                with self.assertRaises(CfsError):
+                    neutral_purge_reference(changed, changed[-1].copy(), -530.)
     def test_short_initial_refill_recovery_requires_an_unmoved_e_and_a_stopped_compressed_path(self):
         record = stopped_refill()
         origin = record["stop"]["mmu"]["cfs_load"]["capture"]["anchor"]

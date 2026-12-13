@@ -374,6 +374,18 @@ def stopped_first_refill(history, prior_ref, prior_band):
     return wheels[-1], last, dict(e=0, forward_mm=capture["anchor"]-wheels[-1], peak_mm=peak), grip
 
 
+def neutral_purge_reference(samples, reading, reference):
+    """Verify limited spring-back to neutral, then re-anchor the still wheel."""
+    _check(len(samples) == 2 and samples[-1] == reading)
+    _check(_number(samples[1]["captured_at"])-_number(samples[0]["captured_at"]) >= QUIET_SECONDS)
+    wheels = [_number(sample["wheel"]) for sample in samples]
+    _check(all(sample["hub_mask"] == 4 and sample["inlet_mask"] == 14 and sample["buffer"] == 0
+               for sample in samples)
+           and 0. <= min(wheels)-reference <= max(wheels)-reference <= WARMUP_SPAN_MM
+           and max(wheels)-min(wheels) <= STOPPED_SPAN_MM)
+    return wheels[-1]
+
+
 def consume(host, reading, *, neutral, purge_only=False):
     """Only the local supervisor can provision the private startup receipt."""
     directory = Path.home() / ".cfs-happy-hare"
@@ -410,6 +422,9 @@ def consume(host, reading, *, neutral, purge_only=False):
                 restart_ref = restart_neutral_reference(data["host_reboot"], refill_start, reference, boot_id=boot_id)
                 reference, checked, refill, grip = stopped_first_refill(history, restart_ref, band)
                 _check(0 < current-checked <= 1800.)
+                if "neutral_purge_checks" in data:
+                    _check(_number(data["neutral_purge_checks"][0]["captured_at"]) > checked)
+                    reference = neutral_purge_reference(data["neutral_purge_checks"], reading, reference)
                 arrival.update(proved_refill=refill, proved_grip=grip, purge_start_buffer=reading["buffer"])
                 marker = marker.with_name(marker.name + "-purge")
             elif restarted:

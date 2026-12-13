@@ -218,6 +218,16 @@ PC14 remain stable, and the wheel stays within the warmup limits. It
 waits for the neutral-start temperature dwell and uses the guarded
 extruder draw to prove sustained tension before enabling refills.
 
+The supervised slot 2 startup recovery also accepts a saved T1 arrival
+that completed stage 6, then stopped on a compression-to-neutral change
+before any extruder draw. It checks the original feed against the
+configured travel limit, requires continuous PC14 presence through the
+straight exit, and requires pinned IDLE checks with unchanged filament
+before and after cold homing. With this evidence and an owner-only
+receipt, `MMU_LOAD RECOVERY_GATE=1 CONFIRM=NEUTRAL_AT_CUTOFF` attempts grip
+and purge on the held strand. The normal T1 and Load commands do not
+create these receipts.
+
 #### If compression was already lost while cold
 
 A change to neutral invalidates the compressed continuation. Do not use

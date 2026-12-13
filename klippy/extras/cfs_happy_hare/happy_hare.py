@@ -45,7 +45,8 @@ class ExternalFilamentCommands:
                 return self.unit.finish_purge(gcmd.get_int("RECOVERY_GATE", minval=2, maxval=2))
             if finish is None or confirmation not in ("ARRIVED_AT_CUTOFF", "NEUTRAL_AT_CUTOFF"):
                 raise gcmd.error("Warmup continuation needs the supervised arrival confirmation")
-            finish(gcmd.get_int("RECOVERY_GATE", minval=2, maxval=2), neutral=confirmation == "NEUTRAL_AT_CUTOFF")
+            neutral = confirmation == "NEUTRAL_AT_CUTOFF"
+            finish(gcmd.get_int("RECOVERY_GATE", minval=1 if neutral else 2, maxval=2), neutral=neutral)
             return
         self._require_options(gcmd, {"TOOL", "SKIP_PURGE", "RESTORE", "EXTRUDER_ONLY"})
         if gcmd.get_int("EXTRUDER_ONLY", 0, minval=0, maxval=1):

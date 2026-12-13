@@ -8,7 +8,7 @@ import unittest
 
 from klippy.extras.cfs_happy_hare.protocol import CfsError
 from klippy.extras.cfs_happy_hare.warmup_recovery import (
-    neutral_purge_reference, partial_neutral_draw, restart_neutral_reference, settled_neutral_arrival,
+    neutral_purge_reference, partial_neutral_draw, released_warmup_arrival, restart_neutral_reference, settled_neutral_arrival,
     stopped_arrival_handoff, stopped_first_refill, stopped_partial_purge, validate, visible_purge_evidence,
 )
 from test_arrival_handoff import _record as _arrival_record
@@ -93,6 +93,72 @@ def neutral_macro_stop():
     evidence["exit"]["mmu"]["cfs_gates"].update(buffer=0, wheel=-530., captured_at=20.)
     checks = [dict(hub_mask=4, inlet_mask=14, buffer=0, wheel=-530., captured_at=t) for t in (30., 35.)]
     return dict(stop=evidence["fault"], exit=evidence["exit"], checks=checks)
+
+
+def released_warmup_record():
+    record = history()
+    load = record["stop"]["report"]["cfs_load"]
+    load["cycle"].update(operation="change", source_gate=1, target_gate=1)
+    base = 1300.
+    load["trace"][0].update(wheel=base, inlets=14)
+    for item in load["trace"]:
+        if item["event"] == "hub_mask":
+            item["value"] = 2
+    for name in ("initial", "parked"):
+        load["cycle"]["windows"][name]["wheel"] = base
+    load["cycle"]["finish_wheel"] = base
+    wheel = load["arrival"]["wheel"]
+    load["arrival"].update(hub_mask="0x02", forward_mm=base-wheel)
+    load["capture_samples"] = [
+        dict(t=t, phase="warmup", e=0, wheel=wheel, buffer=buffer, target=260)
+        for t, buffer in ((13., 1), (13.25, 1), (13.5, 0))
+    ]
+    checkpoints = {}
+    for name in ("stop", "exit"):
+        state = record[name]["state"]
+        state.update(cfs_pc14_watch=record["exit"]["trace"]["cfs_pc14_watch"],
+                     webhooks=dict(state="ready"), print_stats=dict(state="standby"),
+                     virtual_sdcard=dict(is_active=False, file_path=None), pause_resume=dict(is_paused=True))
+        state["toolhead"]["homed_axes"] = "xyz"
+        state["mmu"].update(cfs_load=load, reason_for_pause="Buffer changed during heating")
+        checkpoints[name] = state
+    for name, times in (("before_home", (25., 30.)), ("after_home", (35., 40.))):
+        checkpoints[name] = [dict(mode=0, wheel=wheel, hub_mask=2, inlet_mask=14, buffer=0, captured_at=t)
+                             for t in times]
+    return deepcopy(checkpoints)
+
+
+class ReleasedWarmupRecoveryTests(unittest.TestCase):
+    def test_slot_two_replays_a_qualified_warmup_release(self):
+        history = released_warmup_record()
+        fresh = dict(history["after_home"][-1], captured_at=43.)
+        edge, arrival, _, reference = released_warmup_arrival(history, fresh, 1500.)
+        self.assertEqual((edge, reference), (10., fresh["wheel"]))
+        self.assertTrue(arrival["bounded_neutral_draw"])
+        self.assertGreater(arrival["forward_mm"], 1400.)
+        with self.assertRaises(CfsError):
+            released_warmup_arrival(history, fresh, 1300.)
+
+    def test_rejects_partial_grip_or_changed_route(self):
+        for invalid in ("moved_e", "moved_wheel", "new_edge", "drive_mode", "hub_changed", "pc14_cleared"):
+            with self.subTest(invalid=invalid):
+                history = released_warmup_record()
+                fresh = dict(history["after_home"][-1], captured_at=43.)
+                load = history["stop"]["mmu"]["cfs_load"]
+                if invalid == "moved_e":
+                    load["capture"]["attempted_mm"] = 1
+                elif invalid == "moved_wheel":
+                    history["before_home"][0]["wheel"] -= 1.
+                elif invalid == "new_edge":
+                    history["exit"]["cfs_pc14_watch"] = dict(available=True, level=True, edges=[])
+                elif invalid == "drive_mode":
+                    history["after_home"][0]["mode"] = 4
+                elif invalid == "hub_changed":
+                    fresh["hub_mask"] = 4
+                else:
+                    history["exit"]["mmu"]["cfs_sensor_levels"]["toolhead_runout_pin"] = False
+                with self.assertRaises(CfsError):
+                    released_warmup_arrival(history, fresh, 1500.)
 
 
 def arrival_handoff_stop(*, timeout=False):

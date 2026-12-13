@@ -291,23 +291,24 @@ class NativeCommands:
         return self.finish_arrival(gate, neutral=True, purge_only=True)
 
     def finish_arrival(self, gate, *, neutral, purge_only=False):
-        """Private, single-use continuation of an interrupted slot 3 load."""
+        """Private, single-use continuation of a recorded arrival."""
         host = self.host
         host.panel._require_idle()
         reading = host.panel.snapshot
         sensor = host.cfs_inputs["toolhead_runout_pin"]
         layout = host.hardware.layout
         allowed_buffers = (0, 1) if purge_only else (0,) if neutral else (1,)
-        if (gate != 2 or 2 not in self.gates or host.ttg_map != [0, 1, 2, 3]
+        eligible = gate == 2 or (gate == 1 and neutral and not purge_only)
+        if (not eligible or gate not in self.gates or host.ttg_map != [0, 1, 2, 3]
                 or layout.toolhead_runout_pin != "!ToolHead:PC14" or layout.cutter_pin != "ToolHead:PC13"
                 or layout.purge_position != (188., 303.5) or layout.safe_y != 285. or layout.safe_z != 40.
                 or self.current or self.last or self.anchor or self.failed or self.empty_prompt
-                or host.panel.target not in (-1, 2) or not host.flowguard.enabled
-                or not reading or not reading["inlet_mask"] & 4 or reading["hub_mask"] != 4
+                or host.panel.target not in (-1, gate) or not host.flowguard.enabled
+                or not reading or not reading["inlet_mask"] & slot_mask(gate) or reading["hub_mask"] != slot_mask(gate)
                 or reading["buffer"] not in allowed_buffers or sensor.level is not True
                 or self.recovery_edge != 0 or sensor.edges_after(0)):
-            raise CfsError("Need continuous startup presence and matching slot 3 buffer and route")
-        self._run("finish_purge" if purge_only else "finish_neutral" if neutral else "finish_arrival", 2)
+            raise CfsError("Need continuous startup presence and matching CFS buffer and route")
+        self._run("finish_purge" if purge_only else "finish_neutral" if neutral else "finish_arrival", gate)
 
     def rewind_gripped(self, gate):
         """An operator identified the strand in the gears after a restart.
@@ -343,7 +344,7 @@ class NativeCommands:
             if old.path != Path.UNKNOWN or self.failed:
                 raise CfsError("Recovery cannot overwrite a known path or reset a fault")
         elif operation in ("finish_arrival", "finish_neutral", "finish_purge"):
-            if old.path != Path.UNKNOWN or self.last or tool != 2:
+            if old.path != Path.UNKNOWN or self.last or (tool != 2 and (tool, operation) != (1, "finish_neutral")):
                 raise CfsError("Warmup continuation cannot replace a tool or repeat a move")
         elif operation == "rewind_gripped":
             if old.path != Path.UNKNOWN or source is None or self.failed:
@@ -359,9 +360,9 @@ class NativeCommands:
         move = _NativeMove(self, operation, old, tool, target)
         move.precheck()
         if move.finishing:
-            options = {"purge_only": True} if move.purge_only else {}
             move.result, move.cycle["original_anchor"], move.held_reference = consume(
-                host, move.prior_reading, neutral=move.neutral, **options)
+                host, move.prior_reading, neutral=move.neutral, purge_only=move.purge_only,
+                gate=move.gate, travel_limit=move.feed_limit_mm)
             move.cycle.update(neutral_at_cutoff=move.neutral, held_reference=move.held_reference)
             prior = move.result.get("prior_neutral_mm")
             if prior in (11, 16):
@@ -579,12 +580,13 @@ class _NativeMove(AttendedLoad):
 
     def precheck(self):
         self._guard()
-        if self.finishing and (self.feed or self.rewind or not self.compressed_warmup
+        if self.finishing and (self.feed or self.rewind
+                               or self.profiles[self.gate] != ("PETG", PETG_TARGET)
                                or self._label(self.gate) != ("PETG", PETG_TARGET)
                                or self._status("extruder")["temperature"] > 50.
                                or self.head.get_position()[3] != 0.
                                or self._status("stepper_enable")["steppers"]["extruder"] is not False):
-            raise CfsError("Continuation needs cold slot 3 PETG, untouched E and a disabled extruder")
+            raise CfsError("Continuation needs cold PETG, untouched E and a disabled extruder")
         if self.recovery and (self.feed or not self.rewind or self._status("extruder")["temperature"] > 50.):
             raise CfsError("Startup recovery requires a cool nozzle and a rewind-only operation")
         if self.loaded and not self.recovery and self.native.residual != self.profiles[self.gate]:

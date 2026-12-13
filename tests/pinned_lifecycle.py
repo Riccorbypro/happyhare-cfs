@@ -39,7 +39,8 @@ from test_gate_snapshot import AIR_READ, AIR_REPLY, GatePort, REQUESTS as GATE_R
 from test_mmu_cycle import history
 from test_partial_grip import draw_record, partial_grip_record
 from test_warmup_recovery import (
-    arrival_handoff_stop, history as warmup_history, neutral_macro_stop, partial_arrival_draw, restart_readings,
+    arrival_handoff_stop, history as warmup_history, neutral_macro_stop, partial_arrival_draw,
+    released_warmup_record, restart_readings,
     stopped_after_48, stopped_arrival_refill, stopped_neutral_draw, stopped_refill, visible_purge_records,
 )
 from klippy.extras.cfs_happy_hare import warmup_recovery
@@ -2168,8 +2169,8 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
         self.assertTrue(self.status()["cfs_faulted"])
         self.clean()
 
-    def held_arrival(self, home, *, receipt=True, gates="2"):
-        self.setup_printer(gates=gates, mapping=(0, 1, 2, 3))
+    def held_arrival(self, home, *, receipt=True, gates="2", feed_options=""):
+        self.setup_printer(gates=gates, mapping=(0, 1, 2, 3), feed_options=feed_options)
         self.p.clock.time = 110.
         self.box.connected_mask, self.box.inlet_mask, self.box.buffer_state = 4, 15, 1
         self.pos[3] = 0.
@@ -2445,6 +2446,52 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
             self.assertEqual((self.status()["filament"], self.status()["tool"]), ("Loaded", 2))
             self.assertEqual(self.writes, [(4, 4, 0), (4, 0, 1)])
             self.assertTrue(warmup_recovery.incident_path(self.receipt.parent, 13.5).exists())
+            self.clean()
+
+    def test_resume_slot_two_warmup_release_through_happy_hare_without_feed(self):
+        with TemporaryDirectory() as home, patch.object(warmup_recovery.Path, "home", return_value=Path(home)):
+            self.held_arrival(home, receipt=False, gates="0, 1, 2, 3", feed_options="native_feed_max_mm: 1500\n")
+            history = released_warmup_record()
+            for sample in (*history["before_home"], *history["after_home"]):
+                sample["captured_at"] += 45.
+            self.box.connected_mask, self.box.inlet_mask, self.box.buffer_state = 2, 14, 0
+            self.start_wheel = self.box.wheel_position = history["after_home"][-1]["wheel"]
+            self.run_code("MMU_CHECK_GATES")
+            command = "MMU_LOAD RECOVERY_GATE=1 CONFIRM=NEUTRAL_AT_CUTOFF"
+            self.rejected(command, "T1")
+            self.assertEqual((self.writes, self.moves, self.heat), ([], [], []))
+            self.payload.update(checked=self.status()["cfs_gates"]["captured_at"],
+                                operator="SLOT2_PETG_NEUTRAL_QUIET", released_warmup=history)
+            self.run_code("MMU_CHECK_GATES")
+            self.payload["checked"] = self.status()["cfs_gates"]["captured_at"]
+            self.receipt.write_text(json.dumps(self.payload))
+            self.receipt.chmod(0o600)
+            move, respond = self.p.objects["toolhead"].manual_move, self.port.respond
+
+            def draw(target, speed):
+                move(target, speed)
+                if not self.box.print_enabled and self.pos[3] == 24.:
+                    self.box.buffer_state = 2
+
+            def refill(frame):
+                self.assertNotIn(frame.function, (Command.FEED, Command.RETRACT))
+                reply = respond(frame)
+                if frame.function == Command.BOX_MODE and self.box.print_enabled:
+                    self.assertTrue(self.status()["cfs_load"]["grip"]["neutral_to_tension"])
+                    self.start_wheel -= 24.
+                    self.box.wheel_position = self.start_wheel
+                    self.box.buffer_state = 1
+                return reply
+
+            self.p.objects["toolhead"].manual_move = draw
+            self.port.respond = refill
+            self.run_code(command)
+            self.rejected(command)
+            status = self.status()
+            self.assertEqual((status["filament"], status["tool"], status["gate"]), ("Loaded", 1, 1))
+            self.assertEqual(self.writes, [(4, 2, 0), (4, 0, 1)])
+            self.assertEqual(self.heat, [260, 0])
+            self.assertTrue(self.marker.exists())
             self.clean()
 
     def test_native_warmup_neutral_requires_grip_then_counted_refill(self):

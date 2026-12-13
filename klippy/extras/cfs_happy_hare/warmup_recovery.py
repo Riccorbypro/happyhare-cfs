@@ -226,6 +226,57 @@ def settled_neutral_arrival(history):
     return edge, wheels[-1], last, arrival
 
 
+def stopped_arrival_handoff(history, reading, *, neutral):
+    """Reconcile a stage 6 arrival that stopped before any grip or heat."""
+    from .arrival_handoff import _arrival
+    from .mmu_cycle import _ARRIVAL_HANDOFF_BAND_MM, _ARRIVAL_HANDOFF_RECOIL_MM
+
+    fault, exit_record = history["fault"], history["exit"]
+    original = fault["state"]
+    load = fault["mmu"]["cfs_load"]
+    edge, _, anchor = _arrival(load, after_settling=True)
+    cycle = load["cycle"]
+    _check(set(cycle["windows"]) == {"initial", "parked"} and "grip_anchor" not in cycle)
+    _check(fault["mmu"]["reason_for_pause"] == "Wheel position changed during ARRIVAL")
+    watch = original["cfs_pc14_watch"]
+    edges = watch["edges"]
+    _check(watch["available"] is True and watch["level"] is True
+           and watch["edge_count"] == len(edges) and len(edges) in (1, 2) and edges[-1] == [edge, True])
+    if len(edges) == 2:
+        _check(edges[0][1] is False and 0 < _number(edges[0][0]) < load["trace"][0]["time"])
+    for state, y in ((original, 303.5), (exit_record, 285.)):
+        mmu = state["mmu"]
+        _check(state["toolhead"]["position"] == [188., y, 40., original["toolhead"]["position"][3]]
+               and state["toolhead"]["homed_axes"] == "xyz"
+               and state["webhooks"]["state"] == "ready" and state["print_stats"]["state"] == "standby"
+               and state["pause_resume"]["is_paused"] is True
+               and state["extruder"]["target"] == state["heater_bed"]["target"] == 0.
+               and mmu["filament"] == "Unknown" and mmu["motion_locked"] is True
+               and mmu["cfs_faulted"] is True and mmu["cfs_serial_open"] is False and mmu["operation"] is None
+               and mmu["cfs_sensor_levels"] == {"toolhead_runout_pin": True, "cutter_pin": False}
+               and state["cfs_pc14_watch"] == watch)
+    before = history["before_home"]
+    after = history["after_home"]
+    _check(len(before) == len(after) == 2)
+    last = load["trace"][-1]["time"]
+    peak = anchor
+    limit = _ARRIVAL_HANDOFF_RECOIL_MM - load["arrival"]["max_reverse_excursion_mm"]
+    for samples, buffers in (([exit_record["mmu"]["cfs_gates"]], (1,)), (before, (1,)),
+                              ([*after, reading], (0,) if neutral else (1,))):
+        for row in samples:
+            position = _number(row["wheel"])
+            when = _number(row["captured_at"])
+            _check(last < when <= edge + 7200. and row["hub_mask"] == 4 and row["inlet_mask"] == 14
+                   and row["buffer"] in buffers and peak-position <= _ARRIVAL_HANDOFF_BAND_MM
+                   and position-anchor <= limit)
+            peak, last = max(peak, position), when
+        if len(samples) > 1:
+            positions = [_number(row["wheel"]) for row in samples]
+            _check(max(positions)-min(positions) <= STOPPED_SPAN_MM
+                   and samples[1]["captured_at"]-samples[0]["captured_at"] >= QUIET_SECONDS)
+    return edge, load["arrival"], _number(reading["wheel"])
+
+
 def partial_neutral_draw(history, edge, arrival):
     """Reconcile a spent neutral arrival stopped after exactly 16 gear steps."""
     stop, leave = history["stop"], history["exit"]
@@ -443,7 +494,12 @@ def consume(host, reading, *, neutral, purge_only=False):
                and data["identity"] == identity_tag(host.hardware.expected_identity)
                and 0 <= host.reactor.monotonic()-current <= 60.)
         marker = None
-        if "settled_neutral" in data:
+        if "stopped_arrival_handoff" in data:
+            _check(not purge_only and data["operator"] == "SLOT3_PETG_ARRIVAL_QUIET")
+            edge, arrival, reference = stopped_arrival_handoff(data["stopped_arrival_handoff"], reading,
+                                                               neutral=neutral)
+            anchor = reference
+        elif "settled_neutral" in data:
             edge, reference, checked, arrival = settled_neutral_arrival(data["settled_neutral"])
             restarted = "host_reboot" in data
             if "partial_neutral_draw" in data:
@@ -493,11 +549,11 @@ def consume(host, reading, *, neutral, purge_only=False):
             _check(data["history"]["cold"]["captured_at"] < current and 0 < current-edge <= 7200.
                    and reading["hub_mask"] == 4 and reading["inlet_mask"] == 15)
             arrival = data["history"]["stop"]["report"]["cfs_load"]["arrival"]
-        if neutral and "settled_neutral" not in data:
+        if neutral and not ("settled_neutral" in data or "stopped_arrival_handoff" in data):
             _check(data["operator"] == "SLOT3_PETG_NEUTRAL_QUIET" and reading["buffer"] == 0)
             reference = neutral_reference(data["neutral"], data["history"]["cold"], current)
             _check(abs(reading["wheel"]-reference) <= STOPPED_SPAN_MM)
-        elif not neutral:
+        elif not neutral and "stopped_arrival_handoff" not in data:
             _check("neutral" not in data and reading["buffer"] == 1
                    and abs(reading["wheel"]-cold) <= STOPPED_SPAN_MM
                    and -STOPPED_SPAN_MM <= reading["wheel"]-anchor <= WARMUP_SPAN_MM)

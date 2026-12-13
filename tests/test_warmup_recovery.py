@@ -9,7 +9,7 @@ import unittest
 from klippy.extras.cfs_happy_hare.protocol import CfsError
 from klippy.extras.cfs_happy_hare.warmup_recovery import (
     neutral_purge_reference, partial_neutral_draw, restart_neutral_reference, settled_neutral_arrival,
-    stopped_first_refill, stopped_partial_purge, validate,
+    stopped_arrival_handoff, stopped_first_refill, stopped_partial_purge, validate,
 )
 from test_arrival_handoff import _record as _arrival_record
 
@@ -93,6 +93,68 @@ def neutral_macro_stop():
     evidence["exit"]["mmu"]["cfs_gates"].update(buffer=0, wheel=-530., captured_at=20.)
     checks = [dict(hub_mask=4, inlet_mask=14, buffer=0, wheel=-530., captured_at=t) for t in (30., 35.)]
     return dict(stop=evidence["fault"], exit=evidence["exit"], checks=checks)
+
+
+def arrival_handoff_stop():
+    evidence = _arrival_record()
+    fault, leave = evidence["fault"], evidence["exit"]
+    load = fault["mmu"]["cfs_load"]
+    trace = load["trace"]
+    first = next(i for i, event in enumerate(trace) if event["event"] == "wheel_reply")
+    del trace[first + 33:]
+    for i in range(first, len(trace), 3):
+        trace[i] = _sample("wheel_reply", trace[i]["time"], -530.)
+    load["cycle"]["windows"] = {name: dict(seconds=1.1, span_mm=0., wheel=500.)
+                                for name in ("initial", "parked")}
+    load["arrival"] = dict(stage6_completed=True, pc14="present", hub_mask="0x04", buffer_state=1, wheel=-530.,
+                           forward_mm=1030., parked=[188., 303.5, 40.], wheel_settled_seconds=1.10,
+                           settled_span_mm=0., max_reverse_excursion_mm=0.)
+    fault["mmu"]["reason_for_pause"] = "Wheel position changed during ARRIVAL"
+    for row in (fault, leave):
+        state = row["state"]
+        row["mmu"]["operation"] = None
+        state.update(webhooks=dict(state="ready"), mmu=row["mmu"], cfs_pc14_watch=row["watch"])
+        state["toolhead"]["homed_axes"] = "xyz"
+        state["toolhead"]["position"][3] = -12.
+    reading = dict(inlet_mask=14, hub_mask=4, buffer=1, wheel=-529.978)
+    leave["mmu"]["cfs_gates"].update(reading, captured_at=18.)
+    return dict(fault=fault, exit=leave["state"],
+                before_home=[dict(reading, captured_at=t) for t in (25., 30.)],
+                after_home=[dict(reading, captured_at=t) for t in (35., 40.)])
+
+
+class ArrivalHandoffRecoveryTests(unittest.TestCase):
+    def test_validates_fresh_compressed_or_neutral_path(self):
+        for buffer in (0, 1):
+            with self.subTest(buffer=buffer):
+                record = arrival_handoff_stop()
+                for row in record["after_home"]:
+                    row["buffer"] = buffer
+                reading = dict(record["after_home"][-1], captured_at=43.)
+                edge, arrival, wheel = stopped_arrival_handoff(record, reading, neutral=buffer == 0)
+                self.assertEqual((edge, arrival["wheel"], wheel), (13.5, -530., -529.978))
+
+    def test_rejects_grip_route_motion_or_spent_style_snapshot(self):
+        for fault in ("grip", "tool", "hub", "advance", "recoil", "torn", "stale"):
+            with self.subTest(fault=fault):
+                record = arrival_handoff_stop()
+                reading = dict(record["after_home"][-1], captured_at=43.)
+                if fault == "grip":
+                    record["fault"]["mmu"]["cfs_load"]["grip"]["extruded_mm"] = 1
+                elif fault == "tool":
+                    record["exit"]["toolhead"]["position"][3] += 1
+                elif fault == "hub":
+                    reading["hub_mask"] = 0
+                elif fault == "advance":
+                    reading["wheel"] -= .02
+                elif fault == "recoil":
+                    reading["wheel"] += .12
+                elif fault == "torn":
+                    record["exit"]["cfs_pc14_watch"] = dict(available=True, level=True, edge_count=0, edges=[])
+                else:
+                    reading["captured_at"] = record["after_home"][-1]["captured_at"]
+                with self.assertRaises(CfsError):
+                    stopped_arrival_handoff(record, reading, neutral=False)
 
 
 def stopped_neutral_draw(arrival):

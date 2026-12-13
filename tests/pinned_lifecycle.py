@@ -39,8 +39,8 @@ from test_gate_snapshot import AIR_READ, AIR_REPLY, GatePort, REQUESTS as GATE_R
 from test_mmu_cycle import history
 from test_partial_grip import draw_record, partial_grip_record
 from test_warmup_recovery import (
-    history as warmup_history, neutral_macro_stop, restart_readings, stopped_after_48, stopped_neutral_draw,
-    stopped_refill,
+    arrival_handoff_stop, history as warmup_history, neutral_macro_stop, restart_readings, stopped_after_48,
+    stopped_neutral_draw, stopped_refill,
 )
 from klippy.extras.cfs_happy_hare import warmup_recovery
 from pinned_print import PrintCases
@@ -2521,6 +2521,25 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
             self.assertFalse(self.writes)
             self.assertEqual(self.pos[3], 0.)
             self.assertLess(self.status()["cfs_load"]["capture_samples"][-1]["span_mm"], .006)
+            self.clean()
+
+    def test_native_recovery_after_arrival_handoff_only_runs_grip_and_purge(self):
+        with TemporaryDirectory() as home, patch.object(warmup_recovery.Path, "home", return_value=Path(home)):
+            self.held_arrival(home, receipt=False)
+            self.box.inlet_mask, self.box.wheel_position = 14, -529.978
+            self.run_code("MMU_CHECK_GATES")
+            self.payload.pop("history")
+            self.payload.update(stopped_arrival_handoff=arrival_handoff_stop(),
+                                operator="SLOT3_PETG_ARRIVAL_QUIET",
+                                checked=self.status()["cfs_gates"]["captured_at"])
+            self.receipt.write_text(json.dumps(self.payload))
+            self.receipt.chmod(0o600)
+            self.run_code(self.recovery)
+            status = self.status()
+            self.assertEqual((status["filament"], status["gate"], status["tool"]), ("Loaded", 2, 2))
+            self.assertEqual(self.writes, [(4, 4, 0), (4, 0, 1)])
+            self.assertTrue(warmup_recovery.incident_path(self.receipt.parent, 13.5).is_file())
+            self.rejected(self.recovery)
             self.clean()
 
     def test_native_warmup_recovery_no_feed_and_durable_one_use(self):

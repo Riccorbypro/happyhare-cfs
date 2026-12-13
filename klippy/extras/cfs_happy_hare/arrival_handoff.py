@@ -52,14 +52,21 @@ def _held(entry, y, edge, last, *, settled=False):
     return wheel
 
 
-def _arrival(load, *, settled=False, neutral=False):
+def _arrival(load, *, settled=False, neutral=False, after_settling=False):
+    settled = settled or after_settling
     cycle, trace = load["cycle"], load["trace"]
+    report = load["arrival"]
     _check(load["motion_attempted"] is True
-           and load["arrival"] == load["grip"] == load["capture"] == load["nozzle"] == {}
+           and (after_settling or report == {})
+           and load["grip"] == load["capture"] == load["nozzle"] == {}
            and load["capture_samples"] == load["grip_samples"] == []
            and cycle["operation"] == "load" and cycle["stage"] == "feed"
            and cycle["source_gate"] == cycle["target_gate"] == 2
            and cycle["cleared"] is True and cycle["commands"] == [])
+    if after_settling:
+        rebound = [e for e in trace if e["event"] == "passive_rebound"]
+        _check(len(rebound) <= 1)
+        trace = [e for e in trace if e["event"] != "passive_rebound"]
     names = [e["event"] for e in trace]
     i = names.index("pc14_edge")
     n = len(names) - i - 3
@@ -83,6 +90,9 @@ def _arrival(load, *, settled=False, neutral=False):
 
     samples = tail[::3]
     deadline = edge + SETTLING.max_arrival_seconds
+    if after_settling and rebound:
+        _check(0 <= deadline - _number(rebound[0]["time"]) <= 2*MAX_SAMPLE_GAP)
+        deadline += SETTLING.rebound_seconds
     buffers = [_number(e["value"]) for e in tail[2::3]]
     if neutral:
         transition = buffers.index(0) if 0 in buffers else len(buffers)
@@ -111,6 +121,15 @@ def _arrival(load, *, settled=False, neutral=False):
            and 0 < post[0]-low <= max(post)-low < SETTLING.max_travel_mm)
     if neutral:
         _check(origin-low <= _CAPTURE_PEAK_MM)
+    elif after_settling:
+        _check(origin-low <= _CAPTURE_PEAK_MM and last-low <= _REBOUND_MAX_MM
+               and report["stage6_completed"] is True and report["pc14"] == "present"
+               and report["hub_mask"] == "0x04" and report["buffer_state"] == 1
+               and report["wheel"] == last and report["forward_mm"] == origin-last
+               and report["parked"] == [188., 303.5, 40.]
+               and _number(report["wheel_settled_seconds"]) >= QUIET_SECONDS
+               and 0 <= _number(report["settled_span_mm"]) <= STOPPED_SPAN_MM
+               and last-low == _number(report["max_reverse_excursion_mm"]))
     elif settled:
         _check(MAX_FEED_MM < origin-last <= origin-low <= _CAPTURE_PEAK_MM and last-low <= _REBOUND_MAX_MM)
     else:

@@ -38,7 +38,7 @@ from test_arrival_recovery import arrival_record
 from test_gate_snapshot import AIR_READ, AIR_REPLY, GatePort, REQUESTS as GATE_REQUESTS, RFID_READS, TAG
 from test_mmu_cycle import history
 from test_partial_grip import draw_record, partial_grip_record
-from test_warmup_recovery import history as warmup_history, neutral_macro_stop, stopped_neutral_draw
+from test_warmup_recovery import history as warmup_history, neutral_macro_stop, restart_readings, stopped_neutral_draw
 from klippy.extras.cfs_happy_hare import warmup_recovery
 from pinned_print import PrintCases
 from test_read_first import Clock, Endpoint, REPLIES, TX, UID, VERSION
@@ -2173,8 +2173,8 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
                 self.clean()
 
     def test_resumed_neutral_draw_reuses_16_mm_and_never_repeats_feed(self):
-        for tension in (True, False):
-            with self.subTest(tension=tension), TemporaryDirectory() as home, patch.object(
+        for tension, restarted in ((True, False), (False, False), (True, True)):
+            with self.subTest(tension=tension, restarted=restarted), TemporaryDirectory() as home, patch.object(
                     warmup_recovery.Path, "home", return_value=Path(home)):
                 self.held_arrival(home, receipt=False, gates="0, 1, 2, 3")
                 prior = neutral_macro_stop()
@@ -2182,11 +2182,16 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
                 evidence = stopped_neutral_draw(arrival)
                 wheel, _, _ = warmup_recovery.partial_neutral_draw(evidence, edge, arrival)
                 self.box.wheel_position, self.box.inlet_mask, self.box.buffer_state = wheel, 14, 0
+                if restarted:
+                    self.p.clock.time = 8.
                 self.run_code("MMU_CHECK_GATES")
                 self.payload.pop("history")
                 self.payload.update(checked=self.status()["cfs_gates"]["captured_at"],
                                     operator="SLOT3_PETG_NEUTRAL_QUIET", settled_neutral=prior,
                                     partial_neutral_draw=evidence)
+                if restarted:
+                    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+                    self.payload["host_reboot"] = restart_readings(boot_id)
                 self.receipt.write_text(json.dumps(self.payload))
                 self.receipt.chmod(0o600)
                 cmd = self.recovery.replace("ARRIVED_AT_CUTOFF", "NEUTRAL_AT_CUTOFF")

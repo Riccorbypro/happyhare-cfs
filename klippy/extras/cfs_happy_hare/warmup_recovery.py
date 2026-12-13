@@ -285,6 +285,36 @@ def partial_neutral_draw(history, edge, arrival):
     return positions[-1], last, (min(low, *positions), max(high, *positions))
 
 
+def restart_neutral_reference(record, current, reference, *, boot_id):
+    """Bridge a host clock reset with a witnessed unchanged, powered CFS."""
+    _check(record["boot_id"] == boot_id and record["operator"] == "CFS_POWERED_PATH_UNTOUCHED")
+    checks = record["checks"]
+    _check(len(checks) == 2)
+    positions, times = [], []
+    for check in checks:
+        state, watch, reading = check["state"], check["watch"], check["reading"]
+        _check(state["webhooks"]["state"] == "ready" and state["print_stats"]["state"] == "standby"
+               and not state["virtual_sdcard"]["is_active"] and not state["virtual_sdcard"]["file_path"]
+               and not state["pause_resume"]["is_paused"]
+               and state["mmu"]["filament"] == "Unknown" and state["mmu"]["motion_locked"] is True
+               and state["mmu"]["operation"] is None and state["mmu"]["cfs_serial_open"] is False
+               and state["mmu"]["cfs_sensor_levels"]["toolhead_runout_pin"] is True
+               and state["mmu"]["cfs_sensor_levels"]["cutter_pin"] is False
+               and watch == dict(available=True, level=True, edge_count=0, edges=[])
+               and state["toolhead"]["position"] == [0.] * 4 and not state["toolhead"]["homed_axes"]
+               and state["toolhead"]["print_time"] == 0
+               and state["stepper_enable"]["steppers"] and not any(state["stepper_enable"]["steppers"].values())
+               and state["extruder"]["target"] == state["heater_bed"]["target"] == 0
+               and 0 < _number(state["extruder"]["temperature"]) < 50.
+               and reading["inlet_mask"] == 14 and reading["hub_mask"] == 4 and reading["buffer"] == 0)
+        positions.append(_number(reading["wheel"]))
+        times.append(_number(reading["captured_at"]))
+    _check(0 < times[0] and times[1]-times[0] >= QUIET_SECONDS
+           and 0 < current-times[1] <= 1800.
+           and max(reference, *positions)-min(reference, *positions) <= STOPPED_SPAN_MM)
+    return positions[-1]
+
+
 def consume(host, reading, *, neutral):
     """Only the local supervisor can provision the private startup receipt."""
     directory = Path.home() / ".cfs-happy-hare"
@@ -303,6 +333,7 @@ def consume(host, reading, *, neutral):
         marker = None
         if "settled_neutral" in data:
             edge, reference, checked, arrival = settled_neutral_arrival(data["settled_neutral"])
+            restarted = "host_reboot" in data
             if "partial_neutral_draw" in data:
                 original = incident_path(directory, edge)
                 meta = original.lstat()
@@ -310,8 +341,13 @@ def consume(host, reading, *, neutral):
                 reference, checked, band = partial_neutral_draw(data["partial_neutral_draw"], edge, arrival)
                 arrival.update(prior_neutral_mm=16, prior_neutral_band=band)
                 marker = original.with_name(original.name + "-draw16")
+            if restarted:
+                _check(marker is not None and current < edge)
+                boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+                reference = restart_neutral_reference(data["host_reboot"], current, reference, boot_id=boot_id)
+            else:
+                _check(0 < current-edge <= 7200. and 0 < current-checked <= 1800.)
             _check(neutral and data["operator"] == "SLOT3_PETG_NEUTRAL_QUIET"
-                   and 0 < current-edge <= 7200. and 0 < current-checked <= 1800.
                    and reading["hub_mask"] == 4 and reading["inlet_mask"] == 14 and reading["buffer"] == 0
                    and abs(reading["wheel"]-reference) <= STOPPED_SPAN_MM)
             anchor = reference

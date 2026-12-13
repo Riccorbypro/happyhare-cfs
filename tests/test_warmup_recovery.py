@@ -7,7 +7,9 @@ import struct
 import unittest
 
 from klippy.extras.cfs_happy_hare.protocol import CfsError
-from klippy.extras.cfs_happy_hare.warmup_recovery import partial_neutral_draw, settled_neutral_arrival, validate
+from klippy.extras.cfs_happy_hare.warmup_recovery import (
+    partial_neutral_draw, restart_neutral_reference, settled_neutral_arrival, validate,
+)
 from test_arrival_handoff import _record as _arrival_record
 
 
@@ -114,7 +116,40 @@ def stopped_neutral_draw(arrival):
                 checks=[dict(hub_mask=4, inlet_mask=14, buffer=0, wheel=trip, captured_at=t) for t in (71., 75.)])
 
 
+def restart_readings(boot_id):
+    trip = -530.003173828125
+    state = deepcopy(neutral_macro_stop()["exit"]["state"])
+    state.update(pause_resume=dict(is_paused=False), toolhead=dict(position=[0.] * 4, homed_axes="", print_time=0))
+    state["mmu"].update(cfs_faulted=False, print_state="ready")
+    checks = [dict(state=deepcopy(state), watch=dict(available=True, level=True, edge_count=0, edges=[]),
+                   reading=dict(hub_mask=4, inlet_mask=14, buffer=0, wheel=trip, captured_at=t)) for t in (1., 3.)]
+    return dict(boot_id=boot_id, operator="CFS_POWERED_PATH_UNTOUCHED", checks=checks)
+
+
 class WarmupRecoveryTests(unittest.TestCase):
+    def test_host_restart_requires_a_witness_and_two_unchanged_cold_checks(self):
+        record = restart_readings("boot")
+        wheel = record["checks"][-1]["reading"]["wheel"]
+        self.assertEqual(restart_neutral_reference(record, 5., wheel, boot_id="boot"), wheel)
+        for fault in ("boot", "power", "move", "edge", "wheel", "time"):
+            with self.subTest(fault=fault):
+                changed = deepcopy(record)
+                row = changed["checks"][-1]
+                if fault == "boot":
+                    changed["boot_id"] = "other boot"
+                elif fault == "power":
+                    changed["operator"] = "POWER_CHANGED"
+                elif fault == "move":
+                    row["state"]["toolhead"]["print_time"] = 1.
+                elif fault == "edge":
+                    row["watch"]["edges"] = [[2.5, False], [2.6, True]]
+                elif fault == "wheel":
+                    row["reading"]["wheel"] += .004
+                elif fault == "time":
+                    row["reading"]["captured_at"] = 2.5
+                with self.assertRaises(CfsError):
+                    restart_neutral_reference(changed, 4. if fault != "time" else 1900., wheel, boot_id="boot")
+
     def test_partial_draw_preserves_the_original_16_mm_and_wheel_envelope(self):
         edge, _, _, arrival = settled_neutral_arrival(neutral_macro_stop())
         evidence = stopped_neutral_draw(arrival)

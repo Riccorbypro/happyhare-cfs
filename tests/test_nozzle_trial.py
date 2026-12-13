@@ -10,6 +10,7 @@ from klippy.extras.cfs_happy_hare.driver import Command
 from klippy.extras.cfs_happy_hare.nozzle_trial import NozzleSerial, _RefillWatch, _idle_window
 from klippy.extras.cfs_happy_hare.protocol import CfsError, Frame, REQUEST
 from klippy.extras.cfs_happy_hare.roundtrip import _UnloadSerial
+from sim import SimClock
 
 
 class GearedWireTests(unittest.TestCase):
@@ -105,7 +106,7 @@ class RefillTests(unittest.TestCase):
         self.assertEqual(self.report["refill_count"], 2)
 
     def test_no_continued_drive_release_or_large_reverse_on_compression(self):
-        for state, wheel, reason in [(1, 26.01, "continued to advance"), (1, 25.74, "wheel travel"),
+        for state, wheel, reason in [(1, 26.01, "continued to advance"), (1, 25.49, "wheel travel"),
                                      (0, 26., "Compression lost")]:
             with self.subTest(state=state, wheel=wheel):
                 self.watch = _RefillWatch(self.report)
@@ -161,6 +162,17 @@ class RefillTests(unittest.TestCase):
                 self.assertLessEqual(host.nozzle["wheel_span"], .003)
                 if rate:
                     self.assertGreater(clock.time, 4.)
+
+    def test_idle_can_verify_the_settled_wheel_after_a_confirmed_refill(self):
+        clock = SimClock()
+        host = SimpleNamespace(clock=clock, nozzle={}, _active=lambda: True, inlets=15)
+        driver = SimpleNamespace(mode=lambda value: self.assertEqual(value, 0), connection_mask=lambda: 4,
+                                 inlet_mask=lambda: 15, buffer_state=lambda: 1,
+                                 wheel_position=lambda: -26. + min(clock.now(), 1.) * .36)
+        _idle_window(host, driver, 0., 26., recoil_limit=.50)
+        self.assertGreaterEqual(clock.now(), 2.)
+        self.assertAlmostEqual(host.nozzle["forward_mm"], 25.64)
+        self.assertLessEqual(host.nozzle["wheel_span"], .003)
 
 
 class NozzleAllowlistTests(unittest.TestCase):

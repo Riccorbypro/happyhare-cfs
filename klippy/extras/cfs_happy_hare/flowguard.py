@@ -12,6 +12,7 @@ REFILL_LIMIT = 6
 REFILL_SECONDS = 1.8
 DRAW_LIMIT = 32.
 RELEASE_LIMIT = 5.
+COMPRESSED_RECOIL_MM = .50
 BUFFER_NAMES = ("neutral", "compressed", "tension")
 
 
@@ -182,7 +183,15 @@ class RefillWatch:
             allowance = DRAW_LIMIT
         if draw > allowance:
             self._trip("fault", f"Slot {self.slot} exceeded the {allowance:g} mm draw limit before refill")
-        if delta > 35 or delta - draw > 25 or wheel < self.peak - .25:
+        minimum = self.peak - .25
+        if not self.stream:
+            if self.hold is not None and state == 1 and e == self.hold[2]:
+                minimum = self.peak - COMPRESSED_RECOIL_MM
+            elif self.hold is None and not self.waiting:
+                # Keep the confirmed refill peak as the global limit. Use
+                # its settled endpoint for the next draw and burst.
+                minimum = max(self.peak - COMPRESSED_RECOIL_MM, self.origin - .25)
+        if delta > 35 or delta - draw > 25 or wheel < minimum:
             self._trip("fault", f"Unexpected slot {self.slot} wheel travel during refill")
         self.peak = max(wheel, self.peak)
         if window_start is not None and now - window_start >= REFILL_SECONDS:
@@ -225,8 +234,8 @@ class RefillWatch:
         if self.hold is None:
             self.hold = now, wheel, e
             return False
-        # The wheel backed off 0.065 mm after the observed burst. Reject
-        # continued forward drive. Require a separate full dwell in IDLE.
+        # Compression can ease back after the drive stops. Any advance
+        # beyond its recorded edge still trips before counting the refill.
         if wheel > self.hold[1] + STOPPED_SPAN_MM:
             self._trip("fault", "CFS continued to advance into compression")
         # In a stream the switch may have been read at any point in the

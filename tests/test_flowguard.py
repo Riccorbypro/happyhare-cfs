@@ -97,6 +97,29 @@ class FlowGuardTests(unittest.TestCase):
         with self.assertRaisesRegex(CfsError, "continued to advance"):
             watch.observe(dict(t=16., e=29, buffer=1, forward_mm=26.98))
 
+    def test_purge_rebound_is_bounded_after_compression_with_e_held(self):
+        for case in ("settle", "before_compression", "excessive", "advance", "extrusion"):
+            with self.subTest(case=case):
+                watch = RefillWatch({}, 0, fresh_load=True)
+                self.assertTrue(watch.observe(dict(t=0., e=0, buffer=0, forward_mm=0.)))
+                self.assertFalse(watch.observe(dict(t=10., e=24, buffer=0, forward_mm=15.5)))
+                if case == "before_compression":
+                    with self.assertRaisesRegex(CfsError, "wheel travel"):
+                        watch.observe(dict(t=10.1, e=24, buffer=0, forward_mm=15.19))
+                    continue
+                self.assertFalse(watch.observe(dict(t=10.1, e=24, buffer=1, forward_mm=24.08)))
+                if case == "settle":
+                    self.assertFalse(watch.observe(dict(t=10.3, e=24, buffer=1, forward_mm=23.809)))
+                    self.assertTrue(watch.observe(dict(t=10.7, e=24, buffer=1, forward_mm=23.70)))
+                    self.assertEqual(watch.report["refill_count"], 1)
+                    self.assertAlmostEqual(watch.report["refills"][0]["peak_mm"], 24.08)
+                    self.assertTrue(watch.observe(dict(t=12., e=26, buffer=0, forward_mm=23.68)))
+                else:
+                    wheel, e = {"excessive": (23.57, 24), "advance": (24.09, 24), "extrusion": (23.80, 25)}[case]
+                    with self.assertRaises(CfsError):
+                        watch.observe(dict(t=10.3, e=e, buffer=1, forward_mm=wheel))
+                    self.assertEqual(watch.report["refill_count"], 0)
+
 
 class StreamTests(unittest.TestCase):
     def source(self, gate=2, *, initial_draw=0., first_buffer=0, first_started=.07):

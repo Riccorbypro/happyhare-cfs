@@ -9,7 +9,7 @@ from math import isfinite
 
 from .arrival_trial import _READS
 from .driver import Command, Driver
-from .flowguard import REFILL_LIMIT, RefillWatch as _RefillWatch
+from .flowguard import COMPRESSED_RECOIL_MM, REFILL_LIMIT, RefillWatch as _RefillWatch
 from .protocol import CfsError, Frame, LinkError, REQUEST, slot_mask
 from .read_first import ADDRESS, SerialIO
 from .slot3_rewind import MAX_SAMPLE_GAP, QUIET_SECONDS, STOPPED_SPAN_MM
@@ -341,7 +341,8 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
         # stream before releasing the adapter or allowing any XY travel.
         if watch:
             report["output_seen"] = supervisor.output_seen
-            _idle_window(supervisor, driver, origin, watch.peak, gate=gate)
+            recoil_limit = COMPRESSED_RECOIL_MM if watch.origin > 0. else .25
+            _idle_window(supervisor, driver, origin, watch.peak, gate=gate, recoil_limit=recoil_limit)
             remaining = budget - report["commanded_mm"]
             if carried and report["refill_count"] == REFILL_LIMIT and 0 < remaining <= 8:
                 # The final verified refill can leave a few mm to purge. Keep
@@ -360,7 +361,7 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
                     adapter.execute(Action.CAPTURE_SECOND, Extrusion(1., 2.), deadline)
                     report["commanded_mm"] += 1
                     check_idle_tail()
-                _idle_window(supervisor, driver, origin, watch.peak, gate=gate)
+                _idle_window(supervisor, driver, origin, watch.peak, gate=gate, recoil_limit=recoil_limit)
             return
     clock.sleep(.25)
     supervisor.low = supervisor.high = driver.wheel_position()
@@ -371,7 +372,7 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
     report.update(wheel_span=supervisor.high-supervisor.low, forward_mm=origin-supervisor.low)
 
 
-def _idle_window(supervisor, driver, origin, peak, *, gate=2):
+def _idle_window(supervisor, driver, origin, peak, *, gate=2, recoil_limit=.25):
     """Allow bounded spring-back only in verified IDLE. End on a full quiet second."""
     clock, report = supervisor.clock, supervisor.nozzle
     show_gates = getattr(supervisor, "show_gates", None)
@@ -388,7 +389,7 @@ def _idle_window(supervisor, driver, origin, peak, *, gate=2):
         if not 0 <= now - last <= MAX_SAMPLE_GAP:
             raise CfsError("Gap in IDLE wheel observations")
         last = now
-        if state == 2 or not -.003 <= wheel - (origin - peak) <= .25:
+        if state == 2 or not -STOPPED_SPAN_MM <= wheel - (origin - peak) <= recoil_limit:
             raise CfsError("Unexpected tension or wheel travel in IDLE")
         if show_gates:
             show_gates(mask, state, wheel)

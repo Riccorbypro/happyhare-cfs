@@ -226,13 +226,14 @@ class NativeCommands:
         reading = host.panel.snapshot
         sensor = host.cfs_inputs["toolhead_runout_pin"]
         layout = host.hardware.layout
+        allowed_buffers = (0, 1) if purge_only else (0,) if neutral else (1,)
         if (gate != 2 or 2 not in self.gates or host.ttg_map != [0, 1, 2, 3]
                 or layout.toolhead_runout_pin != "!ToolHead:PC14" or layout.cutter_pin != "ToolHead:PC13"
                 or layout.purge_position != (188., 303.5) or layout.safe_y != 285. or layout.safe_z != 40.
                 or self.current or self.last or self.anchor or self.failed or self.empty_prompt
                 or host.panel.target not in (-1, 2) or not host.flowguard.enabled
                 or not reading or not reading["inlet_mask"] & 4 or reading["hub_mask"] != 4
-                or reading["buffer"] != (0 if neutral and not purge_only else 1) or sensor.level is not True
+                or reading["buffer"] not in allowed_buffers or sensor.level is not True
                 or self.recovery_edge != 0 or sensor.edges_after(0)):
             raise CfsError("Need continuous startup presence and matching slot 3 buffer and route")
         self._run("finish_purge" if purge_only else "finish_neutral" if neutral else "finish_arrival", 2)
@@ -619,7 +620,10 @@ class _NativeMove(AttendedLoad):
         self.expected_inlets = reading["inlet_mask"]
         buffers = (0, 2)
         if self.occupied:
-            buffers = (1,) if self.finishing and (not self.neutral or self.purge_only) else (0,)
+            if self.purge_only:
+                buffers = (self.result["purge_start_buffer"],)
+            else:
+                buffers = (1,) if self.finishing and not self.neutral else (0,)
         if (reading["hub_mask"] != (slot_mask(self.gate) if self.occupied else 0)
                 or reading["buffer"] not in buffers):
             raise CfsError("Hub or buffer disagrees with the expected CFS path")

@@ -410,7 +410,7 @@ def consume(host, reading, *, neutral, purge_only=False):
                 restart_ref = restart_neutral_reference(data["host_reboot"], refill_start, reference, boot_id=boot_id)
                 reference, checked, refill, grip = stopped_first_refill(history, restart_ref, band)
                 _check(0 < current-checked <= 1800.)
-                arrival.update(proved_refill=refill, proved_grip=grip)
+                arrival.update(proved_refill=refill, proved_grip=grip, purge_start_buffer=reading["buffer"])
                 marker = marker.with_name(marker.name + "-purge")
             elif restarted:
                 _check(marker is not None and current < edge)
@@ -420,7 +420,7 @@ def consume(host, reading, *, neutral, purge_only=False):
                 _check(0 < current-edge <= 7200. and 0 < current-checked <= 1800.)
             _check(neutral and data["operator"] == "SLOT3_PETG_NEUTRAL_QUIET"
                    and reading["hub_mask"] == 4 and reading["inlet_mask"] == 14
-                   and reading["buffer"] == (1 if purge_only else 0)
+                   and reading["buffer"] in ((0, 1) if purge_only else (0,))
                    and abs(reading["wheel"]-reference) <= STOPPED_SPAN_MM)
             anchor = reference
         else:

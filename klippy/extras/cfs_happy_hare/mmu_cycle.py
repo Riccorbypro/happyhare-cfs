@@ -33,7 +33,8 @@ def _full_prime(grip, nozzle, *, neutral_start=False, draw=False):
         # limit, but compare only the later travel to the PRINT-phase draw.
         recovered = nozzle.get("recovered_initial_refill") is True
         if not (grip.get("neutral_to_tension") is True and grip["neutral"] is False
-                and 258. <= grip["temperature"] <= 262. and nozzle["start_buffer"] == (1 if recovered else 2)
+                and 258. <= grip["temperature"] <= 262.
+                and nozzle["start_buffer"] in ((0, 1) if recovered else (2,))
                 and nozzle["refills"] and nozzle["refills"][0]["e"] == 0
                 and (23.5 if recovered else 24.) <= nozzle["refills"][0]["forward_mm"] <= 28.):
             return False

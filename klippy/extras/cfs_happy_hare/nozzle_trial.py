@@ -221,8 +221,8 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
              if supervisor.refilled else None)
     prior_refill = getattr(supervisor, "result", {}).get("proved_refill")
     if prior_refill:
-        if watch is None or supervisor.start_buffer != 1 or previous != 0:
-            raise CfsError("Prior refill requires a fresh, compressed purge window")
+        if watch is None or supervisor.start_buffer not in (0, 1) or previous != 0:
+            raise CfsError("Prior refill requires a fresh purge window with no tension")
         report.update(refill_count=1, refills=[prior_refill.copy()], recovered_initial_refill=True)
     guard = getattr(supervisor, "flowguard", None)
     show_gates = getattr(supervisor, "show_gates", None)

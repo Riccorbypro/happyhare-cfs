@@ -472,7 +472,7 @@ def _purge_held(owner, adapter, deadline, check_boundary):
         if abs(owner.anchor - owner.starting_wheel) > STOPPED_SPAN_MM:
             raise CfsError("Wheel moved before the held purge")
         owner.grip = owner.result["proved_grip"].copy()
-        owner.start_buffer = 1
+        owner.start_buffer = owner.result["purge_start_buffer"]
         owner.refilled = True
         owner.cycle["stage"] = "purge"
         owner._capture(driver, adapter, deadline, nozzle=link)

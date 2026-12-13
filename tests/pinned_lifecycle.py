@@ -2234,6 +2234,11 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
                 self.clean()
 
     def test_held_purge_counts_the_previous_refill_and_skips_feed_and_grip(self):
+        for start_buffer in (0, 1):
+            with self.subTest(start_buffer=start_buffer):
+                self.check_held_purge(start_buffer)
+
+    def check_held_purge(self, start_buffer):
         with TemporaryDirectory() as home, patch.object(warmup_recovery.Path, "home", return_value=Path(home)):
             self.held_arrival(home, receipt=False, gates="0, 1, 2, 3")
             prior = neutral_macro_stop()
@@ -2242,6 +2247,7 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
             finished_refill = stopped_refill()
             self.box.wheel_position = finished_refill["checks"][-1]["wheel"]
             self.box.inlet_mask = 14
+            self.box.buffer_state = start_buffer
             self.run_code("MMU_CHECK_GATES")
             boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
             self.payload.pop("history")
@@ -2276,6 +2282,7 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
             self.assertEqual(self.heat, [260, 0])
             report = status["cfs_load"]["nozzle"]
             self.assertTrue(report["recovered_initial_refill"])
+            self.assertEqual(report["start_buffer"], start_buffer)
             self.assertEqual(report["refill_count"], len(report["refills"]))
             self.assertAlmostEqual(report["refills"][0]["forward_mm"], 23.6)
             self.assertEqual(self.writes, [(4, 4, 0), (4, 0, 1)])

@@ -348,6 +348,16 @@ an empty path passed arrival settling but exceeded the stationary wheel
 band during warmup, before any extruder step. Both stops leave the path unknown.
 Do not repeat the feed into an occupied switch or declare it loaded.
 
+A subsequent supervised test completed the cut and rewind through
+`MMU_UNLOAD`. `MMU_LOAD` reached PC14 but paused after a 0.31 mm
+spring-back. The retained trace validated the arrival, and the operator
+resumed grip and purge at 260 °C with the existing filament at PC14.
+The operator saw PETG exit the nozzle. Happy Hare paused at the sixth
+refill after 146 mm of combined grip and purge, four millimetres before
+the 150 mm target. The driver verified IDLE, shut off the heater and
+exited the bucket at Z40. Two later reads showed a neutral buffer.
+This was a witnessed purge with a supervised continuation.
+
 `tests/pinned_lifecycle.py` uses the actual patched Happy Hare dispatcher
 and pinned Kalico parser. Simulated hardware exercises all four material
 profiles, a remapped gate, a tool alias, cross-gate cut and reload, blocked

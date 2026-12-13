@@ -140,6 +140,7 @@ class AttendedLoad:
     compressed_warmup = False
     allow_neutral_arrival = False
     allow_bounded_post_edge_travel = False
+    allow_neutral_warmup = False
     tool = 2
     gate = 2
     expected_inlets = 15
@@ -589,6 +590,8 @@ class AttendedLoad:
         prior = self.cycle.get("prior_draw_mm", self.cycle.get("partial_grip_mm", 0))
         if nozzle is not None:
             prior = self.previous_e + self.grip.get("extruded_mm", 0)
+        allow_release = (nozzle is None and self.allow_neutral_warmup and self.checkpoint is not None
+                         and not prior and not self.grip)
         self.capture_samples.clear()
         self.capture = dict(kind="nozzle" if nozzle is not None else "neutral_grip" if neutral_grip else "grip",
                             phase="preheat", anchor=self.low, limit_mm=STOPPED_SPAN_MM + self.encoder_slop_mm,
@@ -619,8 +622,18 @@ class AttendedLoad:
             while True:
                 if neutral_grip:
                     driver.mode(0)
-                if self._observe(driver, allow_tension=expected == 2, capture=True) != expected:
-                    raise CfsError("Buffer changed during heating")
+                state = self._observe(driver, allow_tension=expected == 2, capture=True)
+                if state != expected:
+                    if not (allow_release and expected == 1 and state == 0):
+                        raise CfsError("Buffer changed during heating")
+                    # The wheel and route checks just passed, and no E step
+                    # has run. Require neutral from here until a guarded draw
+                    # proves gear uptake by reaching sustained tension.
+                    expected, neutral_grip = 0, True
+                    stable = None
+                    heating_deadline = min(heating_deadline, deadline - 45.)
+                    self.capture["kind"] = "neutral_grip"
+                    self.cycle.update(warmup_buffer_released=True, bounded_neutral_draw=True)
                 now = self.clock.now()
                 temp, target = heater.get_temp(now)
                 self._record_capture_heat(temp, target)

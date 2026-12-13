@@ -1768,7 +1768,8 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
             self.assertEqual((s["gate"], s["cfs_sensor_gate"]), (gate, gate))
             if stage == "feed" and s["filament_position"] > 0.:
                 self.assertEqual(s["filament_pos"], 3)
-                self.assertEqual(s["bowden_progress"], min(99, round(s["filament_position"] * 100 / 1046)))
+                self.assertEqual(s["bowden_progress"],
+                                 min(99, round(s["filament_position"] * 100 / move.feed_limit_mm)))
                 progress.add("feed")
             elif stage == "feed":
                 self.assertEqual((s["filament_pos"], s["bowden_progress"]), (2, 0))
@@ -2482,6 +2483,69 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
             self.assertNotIn("warmup", s["cfs_load"]["cycle"])
             self.held_arrival(home)
             self.rejected(self.recovery)
+
+    def test_slot_two_warmup_switches_to_neutral_grip_before_the_first_e_step(self):
+        for transition in ("stays_neutral", "compression_returns", "tension", "switch_clears"):
+            with self.subTest(transition=transition):
+                self.setup_printer(gates="1", mapping=(0, 1, 2, 3))
+                self.box.inlet_mask = 14
+                self.empty()
+                origin = self.pos[3]
+                move, respond = self.p.objects["toolhead"].manual_move, self.port.respond
+                samples = 0
+
+                def draw(target, speed):
+                    previous = self.pos[3]
+                    move(target, speed)
+                    if self.pos[3] != previous and not self.box.print_enabled:
+                        capture = self.status()["cfs_load"]["capture"]
+                        self.assertEqual(capture["kind"], "neutral_grip")
+                        if self.pos[3] == origin + 24.:
+                            self.box.buffer_state = 2
+
+                def wire(frame):
+                    nonlocal samples
+                    owner = self.p.mmu.native.current
+                    if (frame.function == Command.BUFFER_STATE and owner.capture.get("phase") == "warmup"
+                            and owner.cycle["stage"] == "grip"):
+                        samples += 1
+                        self.assertEqual(self.pos[3], origin)
+                        self.hot["temperature"] = 60. if samples < 5 else 260.
+                        if samples == 3:
+                            self.box.buffer_state = 2 if transition == "tension" else 0
+                            if transition == "switch_clears":
+                                self.pc14(False)
+                        elif samples == 4 and transition == "compression_returns":
+                            self.box.buffer_state = 1
+                    reply = respond(frame)
+                    if frame.function == Command.BOX_MODE and self.box.print_enabled:
+                        self.assertEqual(self.pos[3], origin + 24.)
+                        self.box.wheel_position = self.start_wheel = self.start_wheel - 24.
+                        self.box.buffer_state = 1
+                    return reply
+
+                self.p.objects["toolhead"].manual_move = draw
+                self.port.respond = wire
+                if transition == "stays_neutral":
+                    self.run_code("T1")
+                    s = self.status()
+                    self.assertEqual((s["filament"], s["gate"]), ("Loaded", 1))
+                    load = s["cfs_load"]
+                    self.assertTrue(load["cycle"]["warmup_buffer_released"])
+                    self.assertEqual(load["grip"]["extruded_mm"], 24)
+                    self.assertTrue(load["grip"]["neutral_to_tension"])
+                    self.assertEqual(load["nozzle"]["refills"][0]["e"], 0)
+                    self.assertEqual([w for w in self.writes if w[0] == Command.BOX_MODE],
+                                     [(4, 2, 0), (4, 0, 1)])
+                else:
+                    self.rejected("T1")
+                    s = self.status()
+                    self.assertEqual((s["filament"], s["motion_locked"]), ("Unknown", True))
+                    self.assertEqual(self.pos[3], origin)
+                    self.assertFalse(any(w[0] == Command.BOX_MODE for w in self.writes))
+                self.assertEqual(self.heat, [260, 0])
+                self.assertEqual(self.writes.count((Command.FEED, 2, 6, 0)), 1)
+                self.clean()
 
     def test_native_purge_finishes_a_short_sixth_refill_remainder_only_in_idle(self):
         for result in ("neutral", "long_remainder", "tension", "stays_compressed"):

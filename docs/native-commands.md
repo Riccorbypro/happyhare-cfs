@@ -211,6 +211,13 @@ transitions, and the commanded extrusion and time limits retain their
 existing bounds. An encoder window alone cannot confirm that a motor
 stopped.
 
+During a native PETG load at 260 °C, the buffer can relax from
+compression to neutral before the first extruder step. The driver accepts
+one such transition while the pinned CFS reports IDLE, the route and
+PC14 remain stable, and the wheel stays within the warmup limits. It
+waits for the neutral-start temperature dwell and uses the guarded
+extruder draw to prove sustained tension before enabling refills.
+
 #### If compression was already lost while cold
 
 A change to neutral invalidates the compressed continuation. Do not use

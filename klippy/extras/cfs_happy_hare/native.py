@@ -526,6 +526,10 @@ class _NativeMove(AttendedLoad):
     def allow_neutral_arrival(self):
         return self.compressed_warmup
 
+    @property
+    def allow_neutral_warmup(self):
+        return self.feed and self.profiles[self.gate] == ("PETG", PETG_TARGET)
+
     def _status(self, name):
         obj = self.host.printer.lookup_object(name, None)
         if obj is None:

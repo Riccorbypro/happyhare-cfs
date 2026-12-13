@@ -451,6 +451,7 @@ def _grip_and_purge(owner, adapter, deadline, *, check_boundary, neutral_grip=Fa
         owner.cycle["stage"] = "grip"
         try:
             owner._capture(driver, adapter, deadline, neutral_grip=neutral_grip, keep_heat=True)
+            neutral_grip = neutral_grip or owner.cycle.get("warmup_buffer_released") is True
             owner.refilled = True
             owner.previous_e = 0
             owner.start_buffer = 2 if neutral_grip else 0

@@ -308,7 +308,8 @@ class SupervisedCycle:
 
     def verify_prime(self):
         owner = self.owner
-        if not _full_prime(owner.grip, owner.nozzle, neutral_start=self.neutral_start,
+        neutral_start = self.neutral_start or self.report.get("warmup_buffer_released") is True
+        if not _full_prime(owner.grip, owner.nozzle, neutral_start=neutral_start,
                            draw=self.report.get("prior_draw_mm") == 7, encoder_slop_mm=self.encoder_slop_mm):
             raise CfsError("The slot 3 purge was incomplete or not neutral")
         self.report["stage"] = "exited"

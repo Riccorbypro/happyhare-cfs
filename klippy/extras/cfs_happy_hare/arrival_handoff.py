@@ -8,10 +8,10 @@ import stat
 import time
 
 from .arrival_recovery import _number, _sample
-from .arrival_trial import _REBOUND_MAX_MM, _STAGE6_MAX_POLL_AGE
+from .arrival_trial import _FIRST_RECOIL_SECONDS, _REBOUND_MAX_MM, _STAGE6_MAX_POLL_AGE, _TOTAL_RECOIL_MM
 from .load_operator import MAX_FEED_MM, SETTLING, _CAPTURE_PEAK_MM
 from .protocol import CfsError
-from .slot3_rewind import MAX_SAMPLE_GAP, QUIET_SECONDS, STOPPED_SPAN_MM
+from .slot3_rewind import ENCODER_DISTANCE_SLOP_MM, MAX_SAMPLE_GAP, QUIET_SECONDS, STOPPED_SPAN_MM
 from .warmup_recovery import identity_tag, incident_path
 
 
@@ -52,7 +52,7 @@ def _held(entry, y, edge, last, *, settled=False):
     return wheel
 
 
-def _arrival(load, *, settled=False, neutral=False, after_settling=False):
+def _arrival(load, *, settled=False, neutral=False, after_settling=False, after_timeout=False):
     settled = settled or after_settling
     cycle, trace = load["cycle"], load["trace"]
     report = load["arrival"]
@@ -63,7 +63,7 @@ def _arrival(load, *, settled=False, neutral=False, after_settling=False):
            and cycle["operation"] == "load" and cycle["stage"] == "feed"
            and cycle["source_gate"] == cycle["target_gate"] == 2
            and cycle["cleared"] is True and cycle["commands"] == [])
-    if after_settling:
+    if after_settling or after_timeout:
         rebound = [e for e in trace if e["event"] == "passive_rebound"]
         _check(len(rebound) <= 1)
         trace = [e for e in trace if e["event"] != "passive_rebound"]
@@ -80,7 +80,7 @@ def _arrival(load, *, settled=False, neutral=False, after_settling=False):
     times = [_number(e["time"]) for e in trace if e is not switch]
     _check(0 < times[0] < times[1] < times[2] and times[1]-times[0] <= 8. and edge-times[1] <= 10.
            and all(0 < b-a <= MAX_SAMPLE_GAP for a, b in zip(times[2:], times[3:]))
-           and base["inlets"] == 14 and _number(base["buffer"]) in ((0, 2) if settled else (0,))
+           and base["inlets"] == 14 and _number(base["buffer"]) in ((0, 2) if settled or after_timeout else (0,))
            and abs(origin-_number(cycle["finish_wheel"])) <= STOPPED_SPAN_MM
            and start["raw"] == "00" and prepare["raw"] == ""
            and switch["present"] is True and polls[-2]["time"] <= edge <= write["time"]
@@ -90,7 +90,7 @@ def _arrival(load, *, settled=False, neutral=False, after_settling=False):
 
     samples = tail[::3]
     deadline = edge + SETTLING.max_arrival_seconds
-    if after_settling and rebound:
+    if (after_settling or after_timeout) and rebound:
         _check(0 <= deadline - _number(rebound[0]["time"]) <= 2*MAX_SAMPLE_GAP)
         deadline += SETTLING.rebound_seconds
     buffers = [_number(e["value"]) for e in tail[2::3]]
@@ -112,13 +112,14 @@ def _arrival(load, *, settled=False, neutral=False, after_settling=False):
     post = feed[pre:] + after
     last = after[-1]
     low = post[0]
-    reverse_limit = _REBOUND_MAX_MM if neutral else .5
+    slop = ENCODER_DISTANCE_SLOP_MM if after_timeout else 0.
+    reverse_limit = _TOTAL_RECOIL_MM + slop if after_timeout else _REBOUND_MAX_MM if neutral else .5
     for wheel in post:
         low = min(low, wheel)
         _check(wheel-low <= reverse_limit)
     _check(origin > feed[0] and all(a > b for a, b in zip(feed, feed[1:]))
-           and 0 < origin-feed[pre] < MAX_FEED_MM and 950. <= origin-last
-           and 0 < post[0]-low <= max(post)-low < SETTLING.max_travel_mm)
+           and 0 < origin-feed[pre] < MAX_FEED_MM + slop and 950. <= origin-last
+           and 0 < post[0]-low <= max(post)-low < SETTLING.max_travel_mm + slop)
     if neutral:
         _check(origin-low <= _CAPTURE_PEAK_MM)
     elif after_settling:
@@ -130,6 +131,12 @@ def _arrival(load, *, settled=False, neutral=False, after_settling=False):
                and _number(report["wheel_settled_seconds"]) >= QUIET_SECONDS
                and 0 <= _number(report["settled_span_mm"]) <= STOPPED_SPAN_MM
                and last-low == _number(report["max_reverse_excursion_mm"]))
+    elif after_timeout:
+        _check(origin-low <= _CAPTURE_PEAK_MM + slop and len(after) >= 3
+               and samples[1]["time"] - edge <= _FIRST_RECOIL_SECONDS
+               and after[0] == low and _REBOUND_MAX_MM < after[1]-low <= reverse_limit
+               and all(a <= b for a, b in zip(after[1:], after[2:]))
+               and after[-1]-after[1] <= _REBOUND_MAX_MM)
     elif settled:
         _check(MAX_FEED_MM < origin-last <= origin-low <= _CAPTURE_PEAK_MM and last-low <= _REBOUND_MAX_MM)
     else:
@@ -142,7 +149,7 @@ def _arrival(load, *, settled=False, neutral=False, after_settling=False):
         while max(after[first:j+1])-min(after[first:j+1]) > STOPPED_SPAN_MM:
             first += 1
         dwell = sample["time"]-samples[first]["time"] >= QUIET_SECONDS
-        _check(not dwell or (settled and j == len(samples)-1))
+        _check(not dwell or ((settled or after_timeout) and j == len(samples)-1))
     _check(not settled or dwell)
     return edge, origin-last, last
 

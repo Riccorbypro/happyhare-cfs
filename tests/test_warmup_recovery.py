@@ -95,28 +95,34 @@ def neutral_macro_stop():
     return dict(stop=evidence["fault"], exit=evidence["exit"], checks=checks)
 
 
-def arrival_handoff_stop():
+def arrival_handoff_stop(*, timeout=False):
     evidence = _arrival_record()
     fault, leave = evidence["fault"], evidence["exit"]
     load = fault["mmu"]["cfs_load"]
     trace = load["trace"]
     first = next(i for i, event in enumerate(trace) if event["event"] == "wheel_reply")
-    del trace[first + 33:]
-    for i in range(first, len(trace), 3):
-        trace[i] = _sample("wheel_reply", trace[i]["time"], -530.)
+    if not timeout:
+        del trace[first + 33:]
+    trace[0]["buffer"] = 2 if timeout else 0
+    for step, i in enumerate(range(first, len(trace), 3)):
+        offset = .312 + (step - 1) * .0015 if timeout and step else 0.
+        trace[i] = _sample("wheel_reply", trace[i]["time"], -530. + offset)
     load["cycle"]["windows"] = {name: dict(seconds=1.1, span_mm=0., wheel=500.)
                                 for name in ("initial", "parked")}
     load["arrival"] = dict(stage6_completed=True, pc14="present", hub_mask="0x04", buffer_state=1, wheel=-530.,
                            forward_mm=1030., parked=[188., 303.5, 40.], wheel_settled_seconds=1.10,
                            settled_span_mm=0., max_reverse_excursion_mm=0.)
-    fault["mmu"]["reason_for_pause"] = "Wheel position changed during ARRIVAL"
+    if timeout:
+        load["arrival"] = {}
+    else:
+        fault["mmu"]["reason_for_pause"] = "Wheel position changed during ARRIVAL"
     for row in (fault, leave):
         state = row["state"]
         row["mmu"]["operation"] = None
         state.update(webhooks=dict(state="ready"), mmu=row["mmu"], cfs_pc14_watch=row["watch"])
         state["toolhead"]["homed_axes"] = "xyz"
         state["toolhead"]["position"][3] = -12.
-    reading = dict(inlet_mask=14, hub_mask=4, buffer=1, wheel=-529.978)
+    reading = dict(inlet_mask=14, hub_mask=4, buffer=1, wheel=-529.65 if timeout else -529.978)
     leave["mmu"]["cfs_gates"].update(reading, captured_at=18.)
     return dict(fault=fault, exit=leave["state"],
                 before_home=[dict(reading, captured_at=t) for t in (25., 30.)],
@@ -124,6 +130,22 @@ def arrival_handoff_stop():
 
 
 class ArrivalHandoffRecoveryTests(unittest.TestCase):
+    def test_replays_acknowledged_arrival_timeout_before_grip(self):
+        record = arrival_handoff_stop(timeout=True)
+        reading = dict(record["after_home"][-1], captured_at=43.)
+        edge, arrival, wheel = stopped_arrival_handoff(record, reading, neutral=False)
+        self.assertEqual((edge, wheel, arrival["buffer_state"]), (13.5, -529.65, 1))
+        self.assertAlmostEqual(arrival["max_reverse_excursion_mm"], .342, places=3)
+        self.assertTrue(arrival["stage6_completed"])
+        for event, changes in (("stage6_reply", dict(valid=False)),
+                               ("buffer_state", dict(value=0)), ("hub_mask", dict(value=8))):
+            with self.subTest(event=event):
+                corrupt = deepcopy(record)
+                trace = corrupt["fault"]["mmu"]["cfs_load"]["trace"]
+                next(row for row in trace if row["event"] == event).update(changes)
+                with self.assertRaises(CfsError):
+                    stopped_arrival_handoff(corrupt, reading, neutral=False)
+
     def test_validates_fresh_compressed_or_neutral_path(self):
         for buffer in (0, 1):
             with self.subTest(buffer=buffer):

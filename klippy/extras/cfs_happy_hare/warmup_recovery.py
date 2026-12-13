@@ -12,7 +12,7 @@ from .arrival_trial import _STAGE6_MAX_POLL_AGE
 from .flowguard import initial_refill_matches
 from .load_operator import DRAW_SPAN_MM, MAX_FEED_MM, SETTLING, WARMUP_SPAN_MM
 from .protocol import CfsError
-from .slot3_rewind import MAX_SAMPLE_GAP, QUIET_SECONDS, STOPPED_SPAN_MM
+from .slot3_rewind import ENCODER_DISTANCE_SLOP_MM, MAX_SAMPLE_GAP, QUIET_SECONDS, STOPPED_SPAN_MM
 
 
 def _check(ok):
@@ -235,10 +235,18 @@ def stopped_arrival_handoff(history, reading, *, neutral):
     fault, exit_record = history["fault"], history["exit"]
     original = fault["state"]
     load = fault["mmu"]["cfs_load"]
-    edge, _, anchor = _arrival(load, after_settling=True)
+    reason = fault["mmu"]["reason_for_pause"]
+    timeout = reason == "Slot 3 filament did not settle before the PC14 deadline"
+    _check(timeout or reason == "Wheel position changed during ARRIVAL")
+    edge, travel, anchor = _arrival(load, after_settling=not timeout, after_timeout=timeout)
+    arrival = load["arrival"]
+    if timeout:
+        peak = min(row["position_mm"] for row in load["trace"] if row["event"] == "wheel_reply")
+        arrival = dict(stage6_completed=True, pc14="present", hub_mask="0x04", buffer_state=1,
+                       wheel=anchor, forward_mm=travel, max_reverse_excursion_mm=anchor-peak,
+                       parked=[188., 303.5, 40.])
     cycle = load["cycle"]
     _check(set(cycle["windows"]) == {"initial", "parked"} and "grip_anchor" not in cycle)
-    _check(fault["mmu"]["reason_for_pause"] == "Wheel position changed during ARRIVAL")
     watch = original["cfs_pc14_watch"]
     edges = watch["edges"]
     _check(watch["available"] is True and watch["level"] is True
@@ -261,7 +269,7 @@ def stopped_arrival_handoff(history, reading, *, neutral):
     _check(len(before) == len(after) == 2)
     last = load["trace"][-1]["time"]
     peak = anchor
-    limit = _ARRIVAL_HANDOFF_RECOIL_MM - load["arrival"]["max_reverse_excursion_mm"]
+    limit = _ARRIVAL_HANDOFF_RECOIL_MM + (ENCODER_DISTANCE_SLOP_MM if timeout else 0.) - arrival["max_reverse_excursion_mm"]
     for samples, buffers in (([exit_record["mmu"]["cfs_gates"]], (1,)), (before, (1,)),
                               ([*after, reading], (0,) if neutral else (1,))):
         for row in samples:
@@ -275,7 +283,7 @@ def stopped_arrival_handoff(history, reading, *, neutral):
             positions = [_number(row["wheel"]) for row in samples]
             _check(max(positions)-min(positions) <= STOPPED_SPAN_MM
                    and samples[1]["captured_at"]-samples[0]["captured_at"] >= QUIET_SECONDS)
-    return edge, load["arrival"], _number(reading["wheel"])
+    return edge, arrival, _number(reading["wheel"])
 
 
 def partial_neutral_draw(history, edge, arrival, *, steps=16):

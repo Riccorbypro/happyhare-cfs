@@ -250,12 +250,14 @@ class _EncoderArrivalUnit(ExternalCfsUnit):
             readings += 1
             if (self.capture_minimum is not None and gate == 2 and readings == 2 and compressed
                     and reverse == 0. and sampled - edge <= _FIRST_RECOIL_SECONDS
-                    and _REBOUND_MAX_MM < wheel - previous_wheel <= _FIRST_RECOIL_MM):
+                    and _REBOUND_MAX_MM < wheel - previous_wheel <= _FIRST_RECOIL_MM + self.encoder_slop_mm):
                 early_recoil = wheel - previous_wheel
+                if self.encoder_slop_mm:
+                    window.clear()
             if early_recoil:
                 if wheel < previous_wheel:
                     raise CfsError("Renewed advance after slot 3 capture recoil")
-                if wheel - low > _TOTAL_RECOIL_MM or wheel - low - early_recoil > _REBOUND_MAX_MM:
+                if wheel - low > _TOTAL_RECOIL_MM + self.encoder_slop_mm or wheel - low - early_recoil > _REBOUND_MAX_MM:
                     raise CfsError("Excessive recoil after slot 3 capture")
             previous_wheel = wheel
             low, high = min(low, wheel), max(high, wheel)
@@ -291,7 +293,11 @@ class _EncoderArrivalUnit(ExternalCfsUnit):
             while True:
                 positions = [position for _, position in window]
                 span = max(positions) - min(positions)
-                if span <= limits.stationary_band_mm:
+                # A prompt reverse settle can use the native encoder
+                # allowance once hub, compression and the fresh PC14
+                # edge have all been checked. Ordinary advance stays strict.
+                band = limits.stationary_band_mm + (self.encoder_slop_mm if early_recoil else 0.)
+                if span <= band:
                     break
                 window.popleft()
             stable_since = window[0][0]

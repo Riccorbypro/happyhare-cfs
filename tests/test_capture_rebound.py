@@ -44,7 +44,7 @@ NEUTRAL_ARRIVAL = (
 
 class Capture:
     def __init__(self, samples=RECORDED + STILL, *, gate=2, profile=("PETG", 260), fault=None,
-                 baseline=299.078827, pre=-727.57446, last=-733.494812, buffers=None):
+                 baseline=299.078827, pre=-727.57446, last=-733.494812, buffers=None, encoder_slop=None):
         self.clock = clock = SimClock()
         clock.wait_until = lambda at: clock.sleep(max(0., at-clock.now()))
         head = SimpleNamespace(check_busy=lambda now: (0., now, True), get_position=lambda: (188., 303.5, 40., 0.))
@@ -57,6 +57,8 @@ class Capture:
         else:
             self.owner = AttendedLoad(host)
             self.owner.filament = host.cfs_inputs["toolhead_runout_pin"]
+        if encoder_slop is not None:
+            self.owner.encoder_slop_mm = encoder_slop
         self.source = SimTransport(clock, self.reply)
         self.mask = 1 << gate
         self.samples, self.fault = iter(samples), fault
@@ -125,11 +127,11 @@ class Capture:
 
 class CaptureReboundTests(unittest.TestCase):
     def test_recorded_recoil_needs_a_fresh_quiet_tail(self):
-        stopped = Capture(RECORDED)
+        stopped = Capture(RECORDED, encoder_slop=0.)
         with self.assertRaises(ReplyTimeout):
             stopped.run()
         self.assertFalse(stopped.owner.result)
-        capture = Capture()
+        capture = Capture(encoder_slop=0.)
         result = capture.run()
         self.assertEqual(capture.stages(), [0, 4, 5, 5, 6])
         self.assertFalse(result["hub_idle_confirmed"])
@@ -150,7 +152,7 @@ class CaptureReboundTests(unittest.TestCase):
                         dict(samples=((.089, -744.70),) + RECORDED[1:]),
                         dict(samples=RECORDED[:6] + ((.733, -744.389),) + RECORDED[7:])):
             with self.subTest(options=options):
-                capture = Capture(**options)
+                capture = Capture(encoder_slop=0., **options)
                 with self.assertRaises(CfsError):
                     capture.run()
                 self.assertFalse(any(e["event"] == "passive_rebound" for e in capture.owner.trace.events))
@@ -160,11 +162,27 @@ class CaptureReboundTests(unittest.TestCase):
             with self.subTest(fault=fault):
                 tail = {"advance": (2.572, -744.4), "reverse": (2.572, -744.393),
                         "gap": (2.82, -744.394592)}.get(fault, STILL[0])
-                capture = Capture(RECORDED + (tail,) + STILL[1:], fault=fault)
+                capture = Capture(RECORDED + (tail,) + STILL[1:], fault=fault, encoder_slop=0.)
                 with self.assertRaises(CfsError):
                     capture.run()
                 self.assertEqual(capture.stages(), [0, 4, 5, 5, 6])
                 self.assertFalse(capture.owner.result)
+
+    def test_native_capture_tolerates_prompt_spring_back_before_quiet_tail(self):
+        samples = ((.089, -744.736),) + RECORDED[1:]
+        capture = Capture(samples)
+        result = capture.run()
+        self.assertEqual(capture.stages(), [0, 4, 5, 5, 6])
+        self.assertAlmostEqual(result["capture_recoil_mm"], .312, places=3)
+        self.assertAlmostEqual(result["stable_since_seconds_from_pc14"], .196, places=3)
+        self.assertGreaterEqual(result["wheel_settled_seconds"], 1.)
+        self.assertFalse(result["hub_idle_confirmed"])
+        self.assertNotIn("rebound_seconds", result)
+        for position, message in ((-744.42, "Renewed advance"), (-744.36, "Excessive recoil")):
+            with self.subTest(position=position):
+                drift = samples[:5] + ((.626, position),) + samples[6:]
+                with self.assertRaisesRegex(CfsError, message):
+                    Capture(drift).run()
 
     def test_reject_late_edge_and_excessive_peak_or_post_edge_travel(self):
         for options, message in ((dict(baseline=302.4), "peak travel"),

@@ -147,9 +147,10 @@ three triggered switches is insufficient. Leave filament in place and
 keep normal Load locked. Never send a second feed to an occupied inlet.
 
 * The local supervisor checks the original empty preflight, raw stage 5
-  encoder replies, one recorded arrival edge, stage 6 reply, settling,
-  unchanged E and disabled extruder at the stop and exit, two stationary
-  checks and a later cold check. Missing evidence rules out this route.
+  encoder replies, one recorded arrival edge, stage 6 reply, no grip or
+  heat on arrival, and unchanged E through the straight exit. Check for a
+  stationary wheel before and after cold homing. The extruder must be
+  disabled before the continuation. Missing evidence rules out this route.
 * With the operator at both stops, confirm a clear plate, nozzle, bucket
   and travel path, seated tube, compressed buffer, quiet drive and free
   spool. The separate neutral procedure below requires a free neutral
@@ -174,7 +175,15 @@ keep normal Load locked. Never send a second feed to an occupied inlet.
 
 Native commands allow an additional 3 mm of measuring-wheel error in
 settling checks after IDLE, grip checks and the upper encoder travel
-limits for feed and rewind. The compressed slot 3 PETG warmup checks
+limits for feed and rewind. The slot 3 PETG arrival also allows that
+tolerance for a prompt spring-back after the stage 6 reply. The settle
+window starts over after the spring-back. Renewed forward travel,
+excessive further recoil, loss of compression, and a change at PC14 or
+the shared hub still abort the arrival. A recorded timeout with this
+spring-back signature can use the same one-shot warmup receipt if the
+raw reply and sensor history validate and the fresh readings are stable.
+
+The compressed slot 3 PETG warmup checks
 every overlapping second, including the bracketing sample, with a
 3.003 mm window and a 3.010 mm total span. It still rejects sample gaps
 over 0.35 s. PC14 and the buffer must still make their required

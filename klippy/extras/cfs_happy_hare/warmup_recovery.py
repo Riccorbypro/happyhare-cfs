@@ -485,6 +485,33 @@ def visible_purge_evidence(stop, leave):
     return wheels[-1], previous
 
 
+def _restart_purge_witness(record, directory):
+    state, checks = record["restart_check"]["state"], record["restart_check"]["reads"]
+    mmu = state["mmu"]
+    _check(record["boot_id"] == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+           and state["webhooks"]["state"] == "ready" and state["print_stats"]["state"] == "standby"
+           and state["virtual_sdcard"]["is_active"] is False and not state["virtual_sdcard"]["file_path"]
+           and state["pause_resume"]["is_paused"] is False
+           and state["toolhead"]["homed_axes"] == "" and state["toolhead"]["position"] == [0.]*4
+           and state["toolhead"]["print_time"] == 0
+           and not any(state["stepper_enable"]["steppers"].values())
+           and state["extruder"]["target"] == state["heater_bed"]["target"] == 0.
+           and mmu["filament"] == "Unknown" and mmu["motion_locked"] is True and mmu["cfs_faulted"] is False
+           and mmu["cfs_serial_open"] is False and mmu["operation"] is None and not mmu["flowguard"]["active"]
+           and mmu["cfs_sensor_levels"] == {"toolhead_runout_pin": True, "cutter_pin": False}
+           and state["cfs_pc14_watch"] == dict(available=True, level=True, edge_count=0, edges=[])
+           and len(checks) == 2 and state["mmu"]["cfs_gates"] == checks[-1])
+    first, last = checks
+    stopped = _number(last["captured_at"])
+    wheels = [_number(row["wheel"]) for row in checks]
+    _check(stopped-_number(first["captured_at"]) >= QUIET_SECONDS
+           and abs(wheels[1]-wheels[0]) <= STOPPED_SPAN_MM
+           and all((row["inlet_mask"], row["hub_mask"], row["buffer"]) == (14, 4, 0) for row in checks))
+    witness = record["witness_id"]
+    _check(type(witness) is str and len(witness) == 32 and all(c in "0123456789abcdef" for c in witness))
+    return wheels[-1], stopped, directory / ("loaded-witness-" + witness)
+
+
 def consume_visible_purge(host, readings):
     """Use a local nozzle-output witness once, with a fresh stationary route."""
     directory = Path.home() / ".cfs-happy-hare"
@@ -498,19 +525,22 @@ def consume_visible_purge(host, readings):
         record = json.loads(path.read_bytes())
         now = host.reactor.monotonic()
         _check(record["pid"] == os.getpid() and record["identity"] == identity_tag(host.hardware.expected_identity)
-               and record["operator"] == "VISIBLE_SLOT3_PETG"
                and 0 <= now-_number(record["checked"]) <= 120.)
-        reference, stopped = visible_purge_evidence(record["stop"], record["exit"])
+        if record["operator"] == "VISIBLE_SLOT3_PETG_AFTER_RESTART":
+            reference, stopped, claimed = _restart_purge_witness(record, directory)
+        else:
+            _check(record["operator"] == "VISIBLE_SLOT3_PETG")
+            reference, stopped = visible_purge_evidence(record["stop"], record["exit"])
+            original = incident_path(directory, _number(record["edge"]))
+            purge = original.with_name(original.name+"-draw11-purge")
+            meta = purge.lstat()
+            _check(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid() and stat.S_IMODE(meta.st_mode) == 0o600)
+            claimed = purge.with_name(purge.name+"-loaded")
         _check(0 < record["checked"]-stopped <= 1800. and len(readings) == 2)
         wheels = [_number(row["wheel"]) for row in readings]
         _check(all(row["inlet_mask"] == 14 and row["hub_mask"] == 4 and row["buffer"] == 0 for row in readings)
                and max(wheels)-min(wheels) <= STOPPED_SPAN_MM
                and all(abs(wheel-reference) <= .05 for wheel in wheels))
-        original = incident_path(directory, _number(record["edge"]))
-        purge = original.with_name(original.name+"-draw11-purge")
-        meta = purge.lstat()
-        _check(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid() and stat.S_IMODE(meta.st_mode) == 0o600)
-        claimed = purge.with_name(purge.name+"-loaded")
         fd = os.open(claimed, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         try:
             os.fsync(fd)

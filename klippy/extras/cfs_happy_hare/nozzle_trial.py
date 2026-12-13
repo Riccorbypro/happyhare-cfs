@@ -341,7 +341,9 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
         # stream before releasing the adapter or allowing any XY travel.
         if watch:
             report["output_seen"] = supervisor.output_seen
-            recoil_limit = COMPRESSED_RECOIL_MM if watch.origin > 0. else .25
+            # Apply the allowance already measured against compression plus
+            # the ordinary IDLE margin, up to the configured recoil ceiling.
+            recoil_limit = min(COMPRESSED_RECOIL_MM, watch.peak - watch.origin + .25)
             _idle_window(supervisor, driver, origin, watch.peak, gate=gate, recoil_limit=recoil_limit)
             remaining = budget - report["commanded_mm"]
             if carried and report["refill_count"] == REFILL_LIMIT and 0 < remaining <= 8:

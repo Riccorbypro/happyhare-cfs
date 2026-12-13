@@ -2662,6 +2662,45 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
             self.rejected(command)
             self.assertEqual(len(self.port.opened), self.port.closed)
 
+    def test_native_reconciles_a_witnessed_purge_after_trace_loss_on_restart(self):
+        with TemporaryDirectory() as home, patch.object(warmup_recovery.Path, "home", return_value=Path(home)):
+            self.held_arrival(home, receipt=False)
+            self.pos[:] = [0.] * 4
+            self.geometry["homed_axes"] = ""
+            self.box.inlet_mask, self.box.buffer_state, self.box.wheel_position = 14, 0, -1025.
+            self.box.air = (28, 30)
+            self.run_code("MMU_CHECK_GATES")
+            latest = self.status()["cfs_gates"]
+            before = dict(latest, captured_at=latest["captured_at"]-2.)
+            watch = dict(available=True, level=True, edge_count=0, edges=[])
+            state = dict(webhooks=dict(state="ready"), print_stats=dict(state="standby"),
+                         virtual_sdcard=dict(is_active=False, file_path=None), pause_resume=dict(is_paused=False),
+                         toolhead=dict(homed_axes="", position=[0.]*4, print_time=0.),
+                         stepper_enable=dict(steppers=self.stepper), extruder=dict(target=0.), heater_bed=dict(target=0.),
+                         cfs_pc14_watch=watch, mmu=dict(filament="Unknown", motion_locked=True, cfs_faulted=False,
+                           cfs_serial_open=False, operation=None, flowguard=dict(active=False), cfs_gates=latest,
+                           cfs_sensor_levels=dict(toolhead_runout_pin=True, cutter_pin=False)))
+            path = self.receipt.with_name("loaded.json")
+            witness = "1" * 32
+            record = dict(pid=os.getpid(), identity=self.payload["identity"], checked=self.p.clock.now()+.01,
+                          operator="VISIBLE_SLOT3_PETG_AFTER_RESTART", witness_id=witness, boot_id="wrong",
+                          restart_check=dict(state=state, reads=[before, latest]))
+            path.write_text(json.dumps(record))
+            path.chmod(0o600)
+            command = "MMU_RECOVER LOADED=1"
+            self.rejected(command)
+            record["boot_id"] = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            path.write_text(json.dumps(record))
+            self.run_code(command)
+            stamp = path.with_name("loaded-witness-"+witness)
+            self.assertTrue(stamp.is_file())
+            self.assertEqual(self.status()["filament"], "Loaded")
+            self.assertEqual(self.status()["cfs_loaded_slot"], 3)
+            self.assertEqual((self.moves, self.writes, self.heat), ([], [], []))
+            self.assertTrue(self.status()["motion_locked"])
+            self.assertIsNone(self.p.mmu.native.print_source)
+            self.rejected(command)
+
     def test_native_purge_carries_the_actual_grip_and_the_stopped_initial_refill(self):
         with TemporaryDirectory() as home, patch.object(warmup_recovery.Path, "home", return_value=Path(home)):
             self.held_arrival(home, receipt=False)

@@ -106,7 +106,7 @@ class RefillTests(unittest.TestCase):
         self.assertEqual(self.report["refill_count"], 2)
 
     def test_no_continued_drive_release_or_large_reverse_on_compression(self):
-        for state, wheel, reason in [(1, 26.01, "continued to advance"), (1, 25.49, "wheel travel"),
+        for state, wheel, reason in [(1, 26.01, "continued to advance"), (1, 15.99, "wheel travel"),
                                      (0, 26., "Compression lost")]:
             with self.subTest(state=state, wheel=wheel):
                 self.watch = _RefillWatch(self.report)

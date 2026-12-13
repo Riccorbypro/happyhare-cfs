@@ -386,6 +386,47 @@ def neutral_purge_reference(samples, reading, reference):
     return wheels[-1]
 
 
+def stopped_partial_purge(history, reference, initial_refill, grip):
+    """Preserve one 48 mm purge stopped on a settled neutral refill."""
+    stop, leave = history["stop"], history["exit"]
+    load = stop["mmu"]["cfs_load"]
+    _check(leave["mmu"]["cfs_load"] == load and load["grip"] == grip and load["trace"] == [])
+    cycle, capture, nozzle = (load[part] for part in ("cycle", "capture", "nozzle"))
+    anchor = _number(capture["anchor"])
+    _check(cycle["operation"] == "finish_purge" and cycle["stage"] == "purge" and cycle["target_gate"] == 2
+           and cycle["commands"] == [] and capture["prior_e_mm"] == 22 and capture["phase"] == "prime"
+           and 0 <= anchor-reference <= WARMUP_SPAN_MM
+           and nozzle["commanded_mm"] == 48 and nozzle["previous_mm"] == 0 and nozzle["start_buffer"] == 0
+           and nozzle["recovered_initial_refill"] is True and nozzle["refill_count"] == len(nozzle["refills"]) == 2
+           and nozzle["refills"][0] == initial_refill and nozzle["refills"][1]["e"] == 24
+           and nozzle["idle_ack"] is True and nozzle["idle_verified"] is False)
+    first = _number(nozzle["refills"][1]["forward_mm"])
+    _check(19. <= first <= 29. and 0 <= _number(nozzle["refills"][1]["peak_mm"])-first <= .25)
+    compressed, relaxed = nozzle["samples"][-2:]
+    peak, released, last = _number(compressed["forward_mm"]), _number(relaxed["forward_mm"]), _number(relaxed["t"])
+    _check(compressed["e"] == relaxed["e"] == 48 and compressed["buffer"] == 1 and relaxed["buffer"] == 0
+           and 0 < last-_number(compressed["t"]) <= MAX_SAMPLE_GAP
+           and 19. <= released-first <= 29. and -.003 <= peak-released <= .25)
+    for record,y in ((stop,303.5),(leave,285.)):
+        s,m=record["state"],record["mmu"]
+        _check(record["watch"] == dict(available=True, level=True, edge_count=0, edges=[])
+               and s["toolhead"]["position"] == [188.,y,40.,48.] and s["extruder"]["target"] == 0
+               and m["reason_for_pause"] == "Compression lost during refill observation"
+               and m["motion_locked"] is True and m["cfs_faulted"] is True and m["filament"] == "Unknown")
+    wheels = []
+    for row in [leave["mmu"]["cfs_gates"], *history["checks"]]:
+        wheel, when = _number(row["wheel"]), _number(row["captured_at"])
+        _check(when > last and row["hub_mask"] == 4 and row["inlet_mask"] == 14 and row["buffer"] == 0
+               and -.003 <= peak-(anchor-wheel) <= .25 and 19. <= anchor-wheel-first <= 29.)
+        last = when
+        wheels.append(wheel)
+    _check(len(history["checks"]) == 2
+           and history["checks"][-1]["captured_at"]-history["checks"][0]["captured_at"] >= QUIET_SECONDS
+           and max(wheels)-min(wheels) <= STOPPED_SPAN_MM)
+    refill = dict(e=48, forward_mm=anchor-wheels[-1]-first, peak_mm=peak-first)
+    return wheels[-1], last, [*nozzle["refills"], refill]
+
+
 def consume(host, reading, *, neutral, purge_only=False):
     """Only the local supervisor can provision the private startup receipt."""
     directory = Path.home() / ".cfs-happy-hare"
@@ -421,12 +462,20 @@ def consume(host, reading, *, neutral, purge_only=False):
                 refill_start = _number(history["stop"]["mmu"]["cfs_load"]["nozzle"]["samples"][0]["t"])
                 restart_ref = restart_neutral_reference(data["host_reboot"], refill_start, reference, boot_id=boot_id)
                 reference, checked, refill, grip = stopped_first_refill(history, restart_ref, band)
+                marker = marker.with_name(marker.name + "-purge")
+                if "stopped_partial_purge" in data:
+                    meta = marker.lstat()
+                    _check(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid()
+                           and stat.S_IMODE(meta.st_mode) == 0o600)
+                    reference, checked, history = stopped_partial_purge(
+                        data["stopped_partial_purge"], reference, refill, grip)
+                    arrival["partial_purge_refills"] = history
+                    marker = marker.with_name(marker.name + "-48")
                 _check(0 < current-checked <= 1800.)
                 if "neutral_purge_checks" in data:
                     _check(_number(data["neutral_purge_checks"][0]["captured_at"]) > checked)
                     reference = neutral_purge_reference(data["neutral_purge_checks"], reading, reference)
                 arrival.update(proved_refill=refill, proved_grip=grip, purge_start_buffer=reading["buffer"])
-                marker = marker.with_name(marker.name + "-purge")
             elif restarted:
                 _check(marker is not None and current < edge)
                 boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()

@@ -9,7 +9,7 @@ import unittest
 from klippy.extras.cfs_happy_hare.protocol import CfsError
 from klippy.extras.cfs_happy_hare.warmup_recovery import (
     neutral_purge_reference, partial_neutral_draw, restart_neutral_reference, settled_neutral_arrival,
-    stopped_first_refill, validate,
+    stopped_first_refill, stopped_partial_purge, validate,
 )
 from test_arrival_handoff import _record as _arrival_record
 
@@ -154,7 +154,37 @@ def stopped_refill():
                 checks=[dict(hub_mask=4, inlet_mask=14, buffer=1, wheel=wheel, captured_at=t) for t in (57., 59.)])
 
 
+def stopped_after_48(initial_refill, grip, reference):
+    origin = reference+.004
+    wheel = origin-47.55
+    load = dict(grip=grip, trace=[], cycle=dict(operation="finish_purge", stage="purge", target_gate=2, commands=[]),
+                capture=dict(anchor=origin, prior_e_mm=22, phase="prime"),
+                nozzle=dict(commanded_mm=48, previous_mm=0, start_buffer=0, recovered_initial_refill=True,
+                            refill_count=2, refills=[initial_refill, dict(e=24, forward_mm=23.84, peak_mm=23.86)],
+                            idle_ack=True, idle_verified=False,
+                            samples=[dict(e=48, buffer=1, forward_mm=47.6, t=89.),
+                                     dict(e=48, buffer=0, forward_mm=47.59, t=89.09)]))
+    def snapshot(y):
+        return dict(state=dict(toolhead=dict(position=[188.,y,40.,48.]),extruder=dict(target=0)),
+                    mmu=dict(cfs_load=deepcopy(load),reason_for_pause="Compression lost during refill observation",
+                             motion_locked=True,cfs_faulted=True,filament="Unknown",
+                             cfs_gates=dict(wheel=wheel,buffer=0,hub_mask=4,inlet_mask=14,captured_at=91.)),
+                    watch=dict(available=True,level=True,edge_count=0,edges=[]))
+    return dict(stop=snapshot(303.5),exit=snapshot(285.),
+                checks=[dict(wheel=wheel,buffer=0,hub_mask=4,inlet_mask=14,captured_at=t) for t in (93.,95.)])
+
+
 class WarmupRecoveryTests(unittest.TestCase):
+    def test_partial_purge_counts_only_a_settled_refill_at_the_existing_e_position(self):
+        reference, _, first, grip = stopped_first_refill(stopped_refill(), -530.004, (-530.003173828125, -530.))
+        data = stopped_after_48(first, grip, reference)
+        _, _, refills = stopped_partial_purge(data, reference, first, grip)
+        self.assertEqual([r["e"] for r in refills], [0, 24, 48])
+        for change in ({"wheel": -700.}, {"buffer": 2}, {"hub_mask": 8}):
+            broken = deepcopy(data)
+            broken["checks"][-1].update(change)
+            with self.assertRaises(CfsError):
+                stopped_partial_purge(broken, reference, first, grip)
     def test_neutral_purge_permits_only_a_still_small_reverse_rebound(self):
         samples = [dict(hub_mask=4, inlet_mask=14, buffer=0, captured_at=t, wheel=-529.996) for t in (50., 52.)]
         self.assertEqual(neutral_purge_reference(samples, samples[-1].copy(), -530.), -529.996)

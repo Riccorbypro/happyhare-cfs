@@ -217,13 +217,20 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
     report.update(commanded_mm=0, idle_verified=False, samples=[])
     previous = supervisor.previous_e
     report["previous_mm"] = previous
-    watch = (_RefillWatch(report, supervisor.start_buffer, fresh_load=previous == 0, gate=gate)
-             if supervisor.refilled else None)
     prior_refill = getattr(supervisor, "result", {}).get("proved_refill")
+    carried = getattr(supervisor, "result", {}).get("partial_purge_refills")
+    watch = (_RefillWatch(report, supervisor.start_buffer, fresh_load=previous == 0 or bool(carried), gate=gate,
+                          neutral_settle=gate == 2 and bool(prior_refill))
+             if supervisor.refilled else None)
     if prior_refill:
-        if watch is None or supervisor.start_buffer not in (0, 1) or previous != 0:
+        if watch is None or supervisor.start_buffer not in (0, 1) or (previous != 0 and not carried):
             raise CfsError("Prior refill requires a fresh purge window with no tension")
         report.update(refill_count=1, refills=[prior_refill.copy()], recovered_initial_refill=True)
+    if carried:
+        if not prior_refill or previous != 48 or len(carried) != 3 or carried[-1]["e"] != previous:
+            raise CfsError("Unexpected history before partial purge continuation")
+        report.update(refill_count=len(carried), refills=[r.copy() for r in carried], partial_purge_carried=True)
+        watch.high_e = watch.last_e = watch.start_e = previous
     guard = getattr(supervisor, "flowguard", None)
     show_gates = getattr(supervisor, "show_gates", None)
     total = PRIME_TOTAL if watch else SENSOR_TO_NOZZLE + WITNESS_PRIME
@@ -250,7 +257,10 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
                     raise CfsError(f"Gap in slot {gate + 1} refill observations")
                 supervisor._active()
                 last = now
-                ready = watch.observe(report["samples"][-1], window_start=start)
+                sample = report["samples"][-1]
+                if carried:
+                    sample = dict(sample, e=sample["e"] + previous)
+                ready = watch.observe(sample, window_start=start)
                 if show_gates:
                     show_gates(mask, state, wheel)
                 if ready:
@@ -305,7 +315,8 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
                 if clock.now() + 5. >= deadline:
                     raise CfsError("Insufficient time for another nozzle step")
                 remaining = budget - report["commanded_mm"]
-                step = min(watch.next_step(report["commanded_mm"]) if watch else 2, remaining)
+                e = report["commanded_mm"] + (previous if carried else 0)
+                step = min(watch.next_step(e) if watch else 2, remaining)
                 report["last_temperature"] = hot()
                 adapter.execute(Action.CAPTURE_SECOND, Extrusion(step, 2.), deadline)
                 report["commanded_mm"] += step

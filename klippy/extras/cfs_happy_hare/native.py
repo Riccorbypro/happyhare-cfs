@@ -320,8 +320,9 @@ class NativeCommands:
                 host.panel.counts["unloads"] += 1
             if move.loading:
                 self.residual = move.profiles[result.gate]
+                previous = move.nozzle["previous_mm"] if move.nozzle.get("partial_purge_carried") else 0
                 self.print_source = (move.expected_inlets,
-                                     move.nozzle["commanded_mm"] - move.nozzle["refills"][-1]["e"])
+                                     previous + move.nozzle["commanded_mm"] - move.nozzle["refills"][-1]["e"])
                 host.panel.counts["loads"] += 1
             if old.path == Path.LOADED and result.tool != old.tool:
                 self.last_tool = old.tool

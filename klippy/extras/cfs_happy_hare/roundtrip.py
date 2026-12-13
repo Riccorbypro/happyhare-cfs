@@ -473,6 +473,7 @@ def _purge_held(owner, adapter, deadline, check_boundary):
             raise CfsError("Wheel moved before the held purge")
         owner.grip = owner.result["proved_grip"].copy()
         owner.start_buffer = owner.result["purge_start_buffer"]
+        owner.previous_e = 48 if owner.result.get("partial_purge_refills") else 0
         owner.refilled = True
         owner.cycle["stage"] = "purge"
         owner._capture(driver, adapter, deadline, nozzle=link)

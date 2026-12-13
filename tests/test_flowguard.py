@@ -11,6 +11,24 @@ from klippy.extras.cfs_happy_hare.protocol import CfsError
 
 
 class FlowGuardTests(unittest.TestCase):
+    def test_neutral_refill_counts_only_stationary_bounded_springback(self):
+        for fault in ("none", "strict", "tension", "forward", "reverse", "extruder"):
+            with self.subTest(fault=fault):
+                watch = RefillWatch({}, 0, fresh_load=True, neutral_settle=fault != "strict")
+                def read(t, e, state, wheel):
+                    return watch.observe(dict(t=t, e=e, buffer=state, forward_mm=wheel))
+                read(0., 0, 0, 0.)
+                self.assertFalse(read(12., 24, 1, 23.8))
+                if fault == "none":
+                    self.assertFalse(read(12.1, 24, 0, 23.76))
+                    self.assertTrue(read(12.6, 24, 0, 23.75))
+                    self.assertEqual(watch.report["refill_count"], 1)
+                else:
+                    with self.assertRaises(CfsError):
+                        read(12.1, 25 if fault == "extruder" else 24, 2 if fault == "tension" else 0,
+                             23.9 if fault == "forward" else 23.5 if fault == "reverse" else 23.76)
+                    self.assertEqual(watch.report["refill_count"], 0)
+
     def test_measured_prime_does_not_false_trigger(self):
         path = Path(__file__).parent / "fixtures/k1_max_prime_observations.json"
         points = json.loads(path.read_text(encoding="utf-8"))["samples"]

@@ -96,11 +96,13 @@ class RefillWatch:
 
     stream = False
 
-    def __init__(self, report, start_buffer=1, *, fresh_load=False, gate=2):
+    def __init__(self, report, start_buffer=1, *, fresh_load=False, gate=2, neutral_settle=False):
         self.report = report
         self.slot = gate + 1
         self.start_buffer = start_buffer
         self.fresh_load = fresh_load
+        self.neutral_settle = neutral_settle
+        self.relaxed = False
         report.update(refill_count=0 if fresh_load else 1, refills=[], start_buffer=start_buffer)
         self.origin = self.peak = 0.
         # A late demand is charged to the completed draw, never added to E.
@@ -114,6 +116,7 @@ class RefillWatch:
         self.level = self.max_clog = self.max_tangle = 0.
         self.buffer = self.last_time = self.wait_start = None
         self.high_e = self.draw = self.forward = 0.
+        self.start_e = 0.
 
     def _level(self, value):
         self.level = max(-1., min(1., value))
@@ -162,7 +165,7 @@ class RefillWatch:
             self.tension_since = None
         elif self.tension_since is None:
             self.tension_since = now
-        if e == 0 and self.start_buffer != 2 and (state != self.start_buffer or abs(delta) > STOPPED_SPAN_MM):
+        if e == self.start_e and self.start_buffer != 2 and (state != self.start_buffer or abs(delta) > STOPPED_SPAN_MM):
             self._trip("fault", "Unexpected movement or buffer change on entering PRINT")
         # The larger attended draw requires a measured initial refill.
         # Beyond 24 mm use single millimetres with a fresh neutral check.
@@ -202,9 +205,13 @@ class RefillWatch:
         if not self.released or delta > draw + 5.:
             self._trip("fault", "Refill without prior buffer release or demand")
         if state != 1:
-            if self.hold is not None:
+            if self.hold is None:
+                return False
+            if not (self.neutral_settle and state == 0 and e == self.hold[2]):
                 self._trip("fault", "Compression lost during refill observation")
-            return False
+            self.relaxed = True
+        elif self.relaxed:
+            self._trip("fault", "Compression returned during neutral refill settling")
         self.phase = "settling"
         self._level(0.)
         if self.hold is None:
@@ -232,6 +239,7 @@ class RefillWatch:
         if not self.stream:
             self.report["refills"].append(dict(e=e, forward_mm=delta, peak_mm=self.peak - self.origin))
         self.origin, self.last_e, self.hold, self.released = wheel, edge_e, None, False
+        self.relaxed = False
         self.waiting = False
         self.phase = "compressed"
         self.wait_start = None

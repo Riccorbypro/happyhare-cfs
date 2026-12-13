@@ -39,7 +39,8 @@ from test_gate_snapshot import AIR_READ, AIR_REPLY, GatePort, REQUESTS as GATE_R
 from test_mmu_cycle import history
 from test_partial_grip import draw_record, partial_grip_record
 from test_warmup_recovery import (
-    history as warmup_history, neutral_macro_stop, restart_readings, stopped_neutral_draw, stopped_refill,
+    history as warmup_history, neutral_macro_stop, restart_readings, stopped_after_48, stopped_neutral_draw,
+    stopped_refill,
 )
 from klippy.extras.cfs_happy_hare import warmup_recovery
 from pinned_print import PrintCases
@@ -2238,14 +2239,20 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
             with self.subTest(start_buffer=start_buffer):
                 self.check_held_purge(start_buffer)
 
-    def check_held_purge(self, start_buffer):
+    def test_partial_purge_finishes_only_the_remaining_80_mm(self):
+        self.check_held_purge(0, partial=True)
+
+    def check_held_purge(self, start_buffer, *, partial=False):
         with TemporaryDirectory() as home, patch.object(warmup_recovery.Path, "home", return_value=Path(home)):
             self.held_arrival(home, receipt=False, gates="0, 1, 2, 3")
             prior = neutral_macro_stop()
             edge, _, _, arrival = warmup_recovery.settled_neutral_arrival(prior)
             earlier = stopped_neutral_draw(arrival)
             finished_refill = stopped_refill()
-            self.box.wheel_position = finished_refill["checks"][-1]["wheel"] + (.004 if start_buffer == 0 else 0.)
+            released, _, first, grip = warmup_recovery.stopped_first_refill(
+                finished_refill, -530.004, (-530.003173828125, -530.))
+            evidence = stopped_after_48(first, grip, released) if partial else finished_refill
+            self.box.wheel_position = evidence["checks"][-1]["wheel"] + (.004 if start_buffer == 0 else 0.)
             self.box.inlet_mask = 14
             self.box.buffer_state = start_buffer
             self.run_code("MMU_CHECK_GATES")
@@ -2258,6 +2265,8 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
             if start_buffer == 0:
                 latest = self.status()["cfs_gates"]
                 self.payload["neutral_purge_checks"] = [dict(latest, captured_at=latest["captured_at"]-2.), latest]
+            if partial:
+                self.payload["stopped_partial_purge"] = evidence
             self.receipt.write_text(json.dumps(self.payload))
             self.receipt.chmod(0o600)
             marker = warmup_recovery.incident_path(self.receipt.parent, edge)
@@ -2267,6 +2276,9 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
             self.assertEqual(self.writes, [])
             marker = marker.with_name(marker.name + "-draw16")
             marker.touch(mode=0o600)
+            if partial:
+                marker = marker.with_name(marker.name + "-purge")
+                marker.touch(mode=0o600)
             respond = self.port.respond
 
             def wire(frame):
@@ -2279,9 +2291,9 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
             self.run_code(command)
             self.rejected(command)
             status = self.status()
-            self.assertTrue(marker.with_name(marker.name+"-purge").exists())
+            self.assertTrue(marker.with_name(marker.name+("-48" if partial else "-purge")).exists())
             self.assertEqual(status["filament"], "Loaded")
-            self.assertEqual(self.pos[3], 128.)
+            self.assertEqual(self.pos[3], 80. if partial else 128.)
             self.assertEqual(self.heat, [260, 0])
             report = status["cfs_load"]["nozzle"]
             self.assertTrue(report["recovered_initial_refill"])

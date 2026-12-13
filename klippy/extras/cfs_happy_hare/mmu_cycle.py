@@ -42,10 +42,12 @@ def _full_prime(grip, nozzle, *, neutral_start=False, draw=False):
             forward -= nozzle["refills"][0]["forward_mm"]
     elif grip["neutral"] is not True or "neutral_to_tension" in grip or nozzle.get("start_buffer", 0) != 0:
         return False
+    previous = nozzle["previous_mm"]
+    expected_previous = 48 if neutral_start and nozzle.get("partial_purge_carried") is True else 0
     return (type(steps) is int and 1 <= steps <= limit
             and 0 <= grip["wheel_span"] <= STOPPED_SPAN_MM
-            and nozzle["previous_mm"] == 0 and type(nozzle["commanded_mm"]) is int
-            and grip["extruded_mm"] + nozzle["commanded_mm"] == PRIME_TOTAL
+            and previous == expected_previous and type(nozzle["commanded_mm"]) is int
+            and grip["extruded_mm"] + previous + nozzle["commanded_mm"] == PRIME_TOTAL
             and nozzle["idle_ack"] is True and nozzle["idle_verified"] is True
             and nozzle["settled_seconds"] >= QUIET_SECONDS and 0 <= nozzle["wheel_span"] <= STOPPED_SPAN_MM
             and nozzle["buffer"] == 0 and 0 < nozzle["refill_count"] == len(nozzle["refills"]) <= REFILL_LIMIT

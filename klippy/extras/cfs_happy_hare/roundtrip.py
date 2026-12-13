@@ -444,17 +444,22 @@ def _grip_and_purge(owner, adapter, deadline, *, check_boundary, neutral_grip=Fa
         if (neutral_grip or held) and abs(owner.cycle["grip_anchor"] - reference) > STOPPED_SPAN_MM:
             raise CfsError("Slot 3 wheel moved before held grip")
         owner.cycle["stage"] = "grip"
-        owner._capture(driver, adapter, deadline, neutral_grip=neutral_grip)
-        owner.refilled = True
-        owner.previous_e = 0
-        owner.start_buffer = 2 if neutral_grip else 0
-        owner.anchor = _steady_wheel(driver, clock, STOPPED_SPAN_MM)
-        endpoint = owner.grip.get("end_wheel", owner.cycle["grip_anchor"])
-        if neutral_grip and (owner.grip.get("neutral_to_tension") is not True
-                             or abs(owner.anchor - endpoint) > STOPPED_SPAN_MM):
-            raise CfsError("Missing stationary tension evidence before PRINT")
-        owner.cycle["stage"] = "purge"
-        owner._capture(driver, adapter, deadline, nozzle=link)
+        try:
+            owner._capture(driver, adapter, deadline, neutral_grip=neutral_grip, keep_heat=True)
+            owner.refilled = True
+            owner.previous_e = 0
+            owner.start_buffer = 2 if neutral_grip else 0
+            owner.anchor = _steady_wheel(driver, clock, STOPPED_SPAN_MM)
+            endpoint = owner.grip.get("end_wheel", owner.cycle["grip_anchor"])
+            if neutral_grip and (owner.grip.get("neutral_to_tension") is not True
+                                 or abs(owner.anchor - endpoint) > STOPPED_SPAN_MM):
+                raise CfsError("Missing stationary tension evidence before PRINT")
+            owner.cycle["stage"] = "purge"
+            owner._capture(driver, adapter, deadline, nozzle=link)
+        finally:
+            if owner.heating:
+                owner.head.get_extruder().get_heater().set_temp(0.)
+                owner.heating = False
     owner._active()
     owner.parked = None
     adapter.leave_purge(deadline)

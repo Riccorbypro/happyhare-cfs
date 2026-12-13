@@ -1182,7 +1182,7 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
                 self.run_code(f"T{tool}")
                 self.assertEqual(self.status()["gate"], gate)
                 self.assertEqual(self.status()["cfs_nozzle_residual"], dict(material=material, temperature=target))
-                self.assertEqual(self.heat, ([old["temperature"], 0.] * 2 if old else []) + [target, 0.] * 2)
+                self.assertEqual(self.heat, ([old["temperature"], 0.] * 2 if old else []) + [target, 0.])
                 self.assertEqual(self.status()["cfs_load"]["grip"]["temperature"], target)
                 self.assertEqual(self.status()["cfs_load"]["nozzle"]["last_temperature"], target)
                 self.clean()
@@ -1275,7 +1275,7 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
                     self.rejected("T1")
                     self.assertTrue(self.status()["cfs_faulted"])
                     self.assertEqual(self.status()["cfs_load"]["nozzle"]["commanded_mm"], 0)
-                self.assertEqual(self.heat, [270., 0.] * 2)
+                self.assertEqual(self.heat, [270., 0.])
                 self.clean()
 
     def test_native_wrong_profile_and_queue_before_cut(self):
@@ -1807,6 +1807,42 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
         self.assertGreaterEqual(cycle["windows"]["ARRIVAL"]["seconds"], 1.)
         self.assertEqual([stage for command, _, stage, *_ in self.writes if command == Command.FEED].count(6), 1)
         self.clean()
+
+    def test_t2_keeps_one_heat_target_from_grip_through_purge(self):
+        for fault in (False, True):
+            with self.subTest(fault=fault):
+                self.setup_printer(gates="2", mapping=(0, 1, 2, 3))
+                self.empty()
+                heater = self.p.objects["extruder"].get_heater()
+                set_temp = heater.set_temp
+                respond = self.port.respond
+
+                def thermal_cycle(value):
+                    set_temp(value)
+                    if value and self.heat.count(260) > 1:
+                        self.hot["temperature"] = 265.2
+
+                def purge_precheck(frame):
+                    reply = respond(frame)
+                    move = self.p.mmu.native.current
+                    if (fault and frame.function == Command.BOX_STATE and move
+                            and move.cycle["stage"] == "purge" and move.capture["phase"] == "preheat"):
+                        self.assertEqual(self.hot["target"], 260)
+                        return replace(reply, data=bytes((0, 0, 0, 2)))
+                    return reply
+
+                heater.set_temp = thermal_cycle
+                self.port.respond = purge_precheck
+                if fault:
+                    self.rejected("T2")
+                    self.assertEqual(self.status()["filament"], "Unknown")
+                    self.assertNotIn((4, 4, 0), self.writes)
+                else:
+                    self.run_code("T2")
+                    self.assertEqual(self.status()["filament"], "Loaded")
+                    self.assertTrue(self.status()["cfs_load"]["nozzle"]["idle_verified"])
+                self.assertEqual(self.heat, [260, 0])
+                self.clean()
 
     def test_native_sensor_readings_clear_on_warmup_wheel_fault(self):
         self.setup_printer(gates="2")
@@ -2413,7 +2449,7 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
             self.assertEqual((s["filament"], s["tool"], s["gate"]), ("Loaded", 2, 2))
             self.assertEqual(self.pos, [188., 285., 40., 150.])
             self.assertEqual(self.writes, [(4, 4, 0), (4, 0, 1)])
-            self.assertEqual(self.heat, [260, 0, 260, 0])
+            self.assertEqual(self.heat, [260, 0])
             self.assertTrue(self.marker.exists())
             self.assertEqual(s["cfs_load"]["nozzle"]["refills"][0]["e"], 0)
             self.assertNotIn("warmup", s["cfs_load"]["cycle"])
@@ -2682,7 +2718,7 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
             self.assertEqual((s["cfs_counts"]["loads"], s["cfs_counts"]["unloads"]), (1, 0))
             self.assertEqual(self.writes, [(4, 4, 0), (4, 0, 1)])
             self.assertEqual(self.pos, [188., 285., 40., 150.])
-            self.assertEqual(self.heat, [260, 0, 260, 0])
+            self.assertEqual(self.heat, [260, 0])
             self.assertNotIn("Cutting Tip", self.actions)
             self.assertEqual(s["cfs_load"]["trace"], [])
             self.assertTrue(s["cfs_load"]["nozzle"]["idle_verified"])
@@ -3330,7 +3366,8 @@ class PinnedLifecycleTests(unittest.TestCase):
                     path = Path(home) / name
                     path.write_text(json.dumps(data))
                     path.chmod(0o600)
-                os.utime(source, (record["recorded"], record["recorded"]))
+                    recorded = data.get("recorded", record["recorded"])
+                    os.utime(path, (recorded, recorded))
                 p = FixturePrinter(pinned=True, ttg_map=(0, 1, 2, 3), unit_options=(
                     "hardware_backend: klippy\nk1_purge_bucket: True\nsafe_z: 40\nsafe_y: 285\n"
                     "toolhead_runout_pin: !ToolHead:PC14\ncutter_pin: ToolHead:PC13\n"

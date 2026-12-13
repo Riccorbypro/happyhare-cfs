@@ -562,7 +562,7 @@ class AttendedLoad:
         if measured:
             self.grip.update(wheel_span=worst, draw_span_mm=high-low, end_wheel=self.observed_wheel)
 
-    def _capture(self, driver, adapter, deadline, nozzle=None, *, neutral_grip=False):
+    def _capture(self, driver, adapter, deadline, nozzle=None, *, neutral_grip=False, keep_heat=False):
         if neutral_grip and (nozzle is not None or self.checkpoint is None):
             raise CfsError("Neutral grip requires a PC14 checkpoint and a separate grip operation")
         expected = self.start_buffer if nozzle is not None else (0 if neutral_grip else 1)
@@ -590,10 +590,12 @@ class AttendedLoad:
                 raise CfsError("Buffer changed before heating")
             self.clock.sleep(.2)
         self._active()
+        grip_verified = False
         try:
             self.capture["phase"] = "warmup"
-            self.heating = True
-            heater.set_temp(self.heat_target)
+            if not self.heating:
+                self.heating = True
+                heater.set_temp(self.heat_target)
             stable = None
             reserve = 120. if nozzle is not None else (45. if neutral_grip else 15.)
             heating_deadline = min(self.clock.now() + 150., deadline - reserve)
@@ -631,12 +633,14 @@ class AttendedLoad:
                                             span_mm=point["span_mm"], window_span_mm=point["window_span_mm"],
                                             window_seconds=point["window_seconds"])
                 # Carry a full quiet window into grip. No more drift allowance
-                # and no re-anchoring between steps or during nozzle reheat.
+                # and no re-anchoring between steps.
                 self.low, self.high = self._warming.low, self._warming.high
                 self._warming = None
             self.capture["phase"] = "grip"
             if neutral_grip:
-                return self._neutral_grip(driver, adapter, heater, deadline)
+                self._neutral_grip(driver, adapter, heater, deadline)
+                grip_verified = True
+                return
             for i in range(1, 6):
                 if self._observe(driver, capture=True) != 1:
                     raise CfsError("Lost compression before a capture step")
@@ -655,8 +659,10 @@ class AttendedLoad:
                         if self._observe(driver, capture=True) != 0:
                             raise CfsError("The neutral buffer indication was transient")
                     self.grip.update(neutral=True, wheel_span=self.high - self.low)
+                    grip_verified = True
                     return
             raise CfsError("No compression release in 5 mm of commanded extrusion")
         finally:
-            heater.set_temp(0.)
-            self.heating = False
+            if not (keep_heat and grip_verified):
+                heater.set_temp(0.)
+                self.heating = False

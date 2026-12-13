@@ -292,8 +292,11 @@ class NativeCommands:
             move.result, move.cycle["original_anchor"], move.held_reference = consume(
                 host, move.prior_reading, neutral=move.neutral, **options)
             move.cycle.update(neutral_at_cutoff=move.neutral, held_reference=move.held_reference)
-            if move.result.get("prior_neutral_mm") == 16:
-                move.cycle.update(prior_draw_mm=16, prior_neutral_band=move.result["prior_neutral_band"])
+            prior = move.result.get("prior_neutral_mm")
+            if prior in (11, 16):
+                move.cycle.update(prior_draw_mm=prior, prior_neutral_band=move.result["prior_neutral_band"])
+            if move.result.get("bounded_neutral_draw") is True:
+                move.cycle["bounded_neutral_draw"] = True
         # Claim the operation before opening the adapter or yielding to the
         # reactor. Nested actions cannot consume the same path evidence.
         self.current = move
@@ -584,8 +587,9 @@ class _NativeMove(AttendedLoad):
         # prime() monitors PRINT separately after the one allowed mode change.
         driver.mode(0)
         state = super()._observe(driver, **kwargs)
-        if (self.neutral and self.cycle["stage"] == "grip"
-                and not (self.cycle.get("prior_draw_mm") == 16 and self.capture.get("phase") == "grip")):
+        bounded_draw = self.capture.get("phase") == "grip" and (
+            self.cycle.get("prior_draw_mm") in (11, 16) or self.cycle.get("bounded_neutral_draw") is True)
+        if self.neutral and self.cycle["stage"] == "grip" and not bounded_draw:
             self._held_wheel(self.observed_wheel)
         self.show_gates(slot_mask(self.gate), state, self.observed_wheel)
         return state

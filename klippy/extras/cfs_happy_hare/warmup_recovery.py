@@ -277,8 +277,8 @@ def stopped_arrival_handoff(history, reading, *, neutral):
     return edge, load["arrival"], _number(reading["wheel"])
 
 
-def partial_neutral_draw(history, edge, arrival):
-    """Reconcile a spent neutral arrival stopped after exactly 16 gear steps."""
+def partial_neutral_draw(history, edge, arrival, *, steps=16):
+    """Reconcile a spent neutral arrival stopped at a recorded gear step."""
     stop, leave = history["stop"], history["exit"]
     load = stop["mmu"]["cfs_load"]
     _check(load == leave["mmu"]["cfs_load"] and load["arrival"] == arrival)
@@ -290,14 +290,14 @@ def partial_neutral_draw(history, edge, arrival):
            and cycle["target_gate"] == 2 and cycle["neutral_at_cutoff"] is True and cycle["commands"] == []
            and load["nozzle"] == {} and load["trace"] == []
            and capture["kind"] == "neutral_grip" and capture["phase"] == "grip"
-           and capture["prior_e_mm"] == 0 and capture["attempted_mm"] == capture["completed_mm"] == 16
-           and grip["extruded_mm"] == 16 and grip["neutral_to_tension"] is False
+           and capture["prior_e_mm"] == 0 and capture["attempted_mm"] == capture["completed_mm"] == steps
+           and grip["extruded_mm"] == steps and grip["neutral_to_tension"] is False
            and capture["limit_mm"] == STOPPED_SPAN_MM and capture["anchor"] == cycle["grip_anchor"]
-           and len(rows) >= 17 and rows[0]["e"] == 0 and rows[-1]["e"] == 16)
-    last, low, high = edge, rows[0]["wheel"], rows[0]["wheel"]
+           and len(rows) > steps and rows[0]["e"] == 0 and rows[-1]["e"] == steps)
+    last, low, high = edge, cycle["grip_anchor"], cycle["grip_anchor"]
     for i, row in enumerate(rows):
-        wheel, when, steps = _number(row["wheel"]), _number(row["t"]), _number(row["e"])
-        _check(when > last and (i == 0 or steps in (rows[i-1]["e"], rows[i-1]["e"]+1)))
+        wheel, when, count = _number(row["wheel"]), _number(row["t"]), _number(row["e"])
+        _check(when > last and (i == 0 or count in (rows[i-1]["e"], rows[i-1]["e"]+1)))
         low, high = min(low, wheel), max(high, wheel)
         _check(row["low"] == low and row["high"] == high and wheel-low <= STOPPED_SPAN_MM)
         if i < len(rows)-1:
@@ -307,7 +307,7 @@ def partial_neutral_draw(history, edge, arrival):
     trip = load["capture_samples"][-1]
     _check(trip["t"] == last and trip["wheel"] == rows[-1]["wheel"]
            and trip["span_mm"] == high-low and STOPPED_SPAN_MM < high-low <= .004
-           and trip["e"] == 16 and "buffer" not in trip and "temperature" not in trip)
+           and trip["e"] == steps and "buffer" not in trip and "temperature" not in trip)
     for record,y in ((stop, 303.5), (leave, 285.)):
         state, mmu = record["state"], record["mmu"]
         state_mmu = state["mmu"]
@@ -318,7 +318,7 @@ def partial_neutral_draw(history, edge, arrival):
                and state_mmu["cfs_serial_open"] is False and state_mmu["operation"] is None
                and state_mmu["cfs_sensor_levels"]["toolhead_runout_pin"] is True
                and state_mmu["cfs_sensor_levels"]["cutter_pin"] is False
-               and state["toolhead"]["position"] == [188., y, 40., 16.]
+               and state["toolhead"]["position"] == [188., y, 40., float(steps)]
                and state["extruder"]["target"] == state["heater_bed"]["target"] == 0.
                and mmu["reason_for_pause"] == "CFS wheel changed during gear capture")
     samples = [leave["mmu"]["cfs_gates"], *history["checks"]]
@@ -496,8 +496,30 @@ def consume(host, reading, *, neutral, purge_only=False):
         marker = None
         if "stopped_arrival_handoff" in data:
             _check(not purge_only and data["operator"] == "SLOT3_PETG_ARRIVAL_QUIET")
-            edge, arrival, reference = stopped_arrival_handoff(data["stopped_arrival_handoff"], reading,
-                                                               neutral=neutral)
+            if "partial_arrival_draw" in data:
+                _check(neutral)
+                prior_reading = data["arrival_reading"]
+                edge, arrival, prior = stopped_arrival_handoff(data["stopped_arrival_handoff"], prior_reading,
+                                                               neutral=True)
+                original = incident_path(directory, edge)
+                meta = original.lstat()
+                _check(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid()
+                       and stat.S_IMODE(meta.st_mode) == 0o600)
+                partial = data["partial_arrival_draw"]
+                load = partial["stop"]["mmu"]["cfs_load"]
+                _check(load["cycle"]["grip_anchor"] == prior
+                       and _number(load["grip_samples"][0]["t"]) > _number(prior_reading["captured_at"]))
+                reference, checked, band = partial_neutral_draw(partial, edge, arrival, steps=11)
+                _check(0 < current-checked <= 1800. and 0 < current-edge <= 7200.
+                       and reading["hub_mask"] == 4 and reading["inlet_mask"] == 14 and reading["buffer"] == 0
+                       and abs(_number(reading["wheel"])-reference) <= STOPPED_SPAN_MM)
+                arrival = dict(arrival, prior_neutral_mm=11, prior_neutral_band=band)
+                marker = original.with_name(original.name + "-draw11")
+            else:
+                edge, arrival, reference = stopped_arrival_handoff(data["stopped_arrival_handoff"], reading,
+                                                                  neutral=neutral)
+                if neutral:
+                    arrival = dict(arrival, bounded_neutral_draw=True)
             anchor = reference
         elif "settled_neutral" in data:
             edge, reference, checked, arrival = settled_neutral_arrival(data["settled_neutral"])

@@ -39,8 +39,8 @@ from test_gate_snapshot import AIR_READ, AIR_REPLY, GatePort, REQUESTS as GATE_R
 from test_mmu_cycle import history
 from test_partial_grip import draw_record, partial_grip_record
 from test_warmup_recovery import (
-    arrival_handoff_stop, history as warmup_history, neutral_macro_stop, restart_readings, stopped_after_48,
-    stopped_neutral_draw, stopped_refill,
+    arrival_handoff_stop, history as warmup_history, neutral_macro_stop, partial_arrival_draw, restart_readings,
+    stopped_after_48, stopped_neutral_draw, stopped_refill,
 )
 from klippy.extras.cfs_happy_hare import warmup_recovery
 from pinned_print import PrintCases
@@ -2540,6 +2540,55 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
             self.assertEqual(self.writes, [(4, 4, 0), (4, 0, 1)])
             self.assertTrue(warmup_recovery.incident_path(self.receipt.parent, 13.5).is_file())
             self.rejected(self.recovery)
+            self.clean()
+
+    def test_native_arrival_grip_resumes_after_eleven_mm(self):
+        with TemporaryDirectory() as home, patch.object(warmup_recovery.Path, "home", return_value=Path(home)):
+            self.held_arrival(home, receipt=False)
+            history, prior, draw = partial_arrival_draw()
+            self.box.inlet_mask, self.box.buffer_state = 14, 0
+            self.box.wheel_position = draw["checks"][-1]["wheel"]
+            self.run_code("MMU_CHECK_GATES")
+            self.payload.pop("history")
+            self.payload.update(stopped_arrival_handoff=history, arrival_reading=prior, partial_arrival_draw=draw,
+                                operator="SLOT3_PETG_ARRIVAL_QUIET", checked=self.status()["cfs_gates"]["captured_at"])
+            self.receipt.write_text(json.dumps(self.payload))
+            self.receipt.chmod(0o600)
+            cmd = self.recovery.replace("ARRIVED_AT_CUTOFF", "NEUTRAL_AT_CUTOFF")
+            self.rejected(cmd)
+            self.assertEqual((self.moves, self.writes, self.heat), ([], [], []))
+            marker = warmup_recovery.incident_path(self.receipt.parent, 13.5)
+            marker.touch(mode=0o600)
+            move, respond = self.p.objects["toolhead"].manual_move, self.port.respond
+
+            def draw_remaining(target, speed):
+                old = self.pos[3]
+                move(target, speed)
+                if not self.box.print_enabled and self.pos[3] != old:
+                    # Each observed step stays in its local band, but the
+                    # encoder drift across steps exceeds the old 0.003 mm.
+                    self.box.wheel_position -= .0007
+                    if self.pos[3] == 11.:
+                        self.box.buffer_state = 2
+
+            def refill(frame):
+                self.assertNotIn(frame.function, (Command.FEED, Command.RETRACT))
+                reply = respond(frame)
+                if frame.function == Command.BOX_MODE and self.box.print_enabled:
+                    self.assertEqual(self.status()["cfs_load"]["grip"]["extruded_mm"], 22)
+                    self.start_wheel -= 26.
+                    self.box.wheel_position = self.start_wheel
+                    self.box.buffer_state = 1
+                return reply
+
+            self.p.objects["toolhead"].manual_move = draw_remaining
+            self.port.respond = refill
+            self.run_code(cmd)
+            self.assertEqual(self.status()["filament"], "Loaded")
+            self.assertEqual(self.pos, [188., 285., 40., 139.])
+            self.assertEqual(self.writes, [(4, 4, 0), (4, 0, 1)])
+            self.assertTrue(marker.with_name(marker.name + "-draw11").exists())
+            self.rejected(cmd)
             self.clean()
 
     def test_native_warmup_recovery_no_feed_and_durable_one_use(self):

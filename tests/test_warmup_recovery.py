@@ -156,27 +156,44 @@ class ArrivalHandoffRecoveryTests(unittest.TestCase):
                 with self.assertRaises(CfsError):
                     stopped_arrival_handoff(record, reading, neutral=False)
 
+    def test_partial_arrival_draw_preserves_the_exact_extrusion_count(self):
+        history, prior, partial = partial_arrival_draw()
+        edge, arrival, _ = stopped_arrival_handoff(history, prior, neutral=True)
+        reference, checked, band = partial_neutral_draw(partial, edge, arrival, steps=11)
+        self.assertEqual((reference, checked, band), (partial["checks"][-1]["wheel"], 75., (reference, prior["wheel"])))
+        with self.assertRaises(CfsError):
+            partial_neutral_draw(partial, edge, arrival)
 
-def stopped_neutral_draw(arrival):
-    trip = -530.003173828125
-    rows = [dict(t=45.+step, e=step, wheel=-530., low=-530., high=-530., buffer=0, temperature=260.)
-            for step in range(16)]
-    rows.append(dict(t=61., e=16, wheel=trip, low=trip, high=-530.))
-    load = dict(arrival=arrival, grip=dict(extruded_mm=16, neutral_to_tension=False), nozzle={}, trace=[],
+
+def stopped_neutral_draw(arrival, *, steps=16, anchor=-530.):
+    trip = anchor - .003173828125
+    rows = [dict(t=45.+step, e=step, wheel=anchor, low=anchor, high=anchor, buffer=0, temperature=260.)
+            for step in range(steps)]
+    rows.append(dict(t=45.+steps, e=steps, wheel=trip, low=trip, high=anchor))
+    load = dict(arrival=arrival, grip=dict(extruded_mm=steps, neutral_to_tension=False), nozzle={}, trace=[],
                 cycle=dict(operation="finish_neutral", stage="grip", target_gate=2,
-                           neutral_at_cutoff=True, commands=[], grip_anchor=-530.),
-                capture=dict(kind="neutral_grip", phase="grip", prior_e_mm=0, attempted_mm=16,
-                             completed_mm=16, limit_mm=.003, anchor=-530.),
-                grip_samples=rows, capture_samples=[dict(t=61., wheel=trip, span_mm=-530.-trip, e=16)])
+                           neutral_at_cutoff=True, commands=[], grip_anchor=anchor),
+                capture=dict(kind="neutral_grip", phase="grip", prior_e_mm=0, attempted_mm=steps,
+                             completed_mm=steps, limit_mm=.003, anchor=anchor),
+                grip_samples=rows, capture_samples=[dict(t=45.+steps, wheel=trip, span_mm=anchor-trip, e=steps)])
     def snapshot(y, t):
         state = deepcopy(neutral_macro_stop()["exit"]["state"])
-        state["toolhead"]["position"] = [188., y, 40., 16.]
+        state["toolhead"]["position"] = [188., y, 40., float(steps)]
         wheel = dict(hub_mask=4, inlet_mask=14, buffer=0, wheel=trip, captured_at=t)
         return dict(state=state, mmu=dict(cfs_load=deepcopy(load), cfs_gates=wheel,
                                         reason_for_pause="CFS wheel changed during gear capture"),
                     watch=dict(available=True, level=True, edge_count=0, edges=[]))
     return dict(stop=snapshot(303.5, 62.), exit=snapshot(285., 64.),
                 checks=[dict(hub_mask=4, inlet_mask=14, buffer=0, wheel=trip, captured_at=t) for t in (71., 75.)])
+
+
+def partial_arrival_draw():
+    history = arrival_handoff_stop()
+    for row in history["after_home"]:
+        row["buffer"] = 0
+    prior = dict(history["after_home"][-1], captured_at=43.)
+    return history, prior, stopped_neutral_draw(history["fault"]["mmu"]["cfs_load"]["arrival"],
+                                                steps=11, anchor=prior["wheel"])
 
 
 def restart_readings(boot_id):

@@ -337,6 +337,25 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
         if watch:
             report["output_seen"] = supervisor.output_seen
             _idle_window(supervisor, driver, origin, watch.peak, gate=gate)
+            remaining = budget - report["commanded_mm"]
+            if carried and report["refill_count"] == REFILL_LIMIT and 0 < remaining <= 8:
+                # The final verified refill can leave a few mm to purge. Keep
+                # the box in IDLE so this tail cannot request another refill.
+                anchor = report["idle_wheel"]
+                def check_idle_tail():
+                    supervisor._active()
+                    driver.mode(0)
+                    if driver.connection_mask() != mask or driver.inlet_mask() != supervisor.inlets:
+                        raise CfsError("Route changed during the final IDLE purge")
+                    if driver.buffer_state() not in (0, 1) or abs(driver.wheel_position()-anchor) > STOPPED_SPAN_MM:
+                        raise CfsError("Buffer or wheel changed during the final IDLE purge")
+                while report["commanded_mm"] < budget:
+                    check_idle_tail()
+                    report["last_temperature"] = hot()
+                    adapter.execute(Action.CAPTURE_SECOND, Extrusion(1., 2.), deadline)
+                    report["commanded_mm"] += 1
+                    check_idle_tail()
+                _idle_window(supervisor, driver, origin, watch.peak, gate=gate)
             return
     clock.sleep(.25)
     supervisor.low = supervisor.high = driver.wheel_position()

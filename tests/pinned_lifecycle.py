@@ -2242,7 +2242,10 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
     def test_partial_purge_finishes_only_the_remaining_80_mm(self):
         self.check_held_purge(0, partial=True)
 
-    def check_held_purge(self, start_buffer, *, partial=False):
+    def test_partial_purge_finishes_eight_mm_in_idle_after_the_sixth_refill(self):
+        self.check_held_purge(0, partial=True, idle_tail=True)
+
+    def check_held_purge(self, start_buffer, *, partial=False, idle_tail=False):
         with TemporaryDirectory() as home, patch.object(warmup_recovery.Path, "home", return_value=Path(home)):
             self.held_arrival(home, receipt=False, gates="0, 1, 2, 3")
             prior = neutral_macro_stop()
@@ -2280,14 +2283,27 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
                 marker = marker.with_name(marker.name + "-purge")
                 marker.touch(mode=0o600)
             respond = self.port.respond
+            idle_at = []
 
             def wire(frame):
                 self.assertNotIn(frame.function, (Command.FEED, Command.RETRACT))
                 if frame.function == Command.BOX_MODE and frame.data[1] == 0:
                     self.assertEqual(self.pos[3], 0.)
+                if frame.function == Command.BOX_MODE and frame.data[1] == 1:
+                    idle_at.append(self.pos[3])
                 return respond(frame)
 
             self.port.respond = wire
+            if idle_tail:
+                move = self.p.objects["toolhead"].manual_move
+                def short_refills(target, speed):
+                    previous = self.pos[3]
+                    move(target, speed)
+                    if self.box.print_enabled and previous != self.pos[3]:
+                        count, remainder = divmod(self.pos[3]-self.start_e, 24.)
+                        self.box.wheel_position = self.start_wheel - 24.*count
+                        self.box.buffer_state = int(count > 0 and remainder <= 2.)
+                self.p.objects["toolhead"].manual_move = short_refills
             self.run_code(command)
             self.rejected(command)
             status = self.status()
@@ -2301,6 +2317,8 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
             self.assertEqual(report["refill_count"], len(report["refills"]))
             self.assertAlmostEqual(report["refills"][0]["forward_mm"], 23.6)
             self.assertEqual(self.writes, [(4, 4, 0), (4, 0, 1)])
+            if idle_tail:
+                self.assertEqual((idle_at, report["refill_count"]), ([72.], 6))
             self.clean()
 
     def test_resume_settled_neutral_slot_three_without_dispatching_feed(self):

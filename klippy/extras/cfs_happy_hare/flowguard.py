@@ -19,6 +19,11 @@ def _finite(value):
     return type(value) in (int, float) and isfinite(value)
 
 
+def initial_refill_matches(draw, forward):
+    return (_finite(draw) and 0 < draw <= DRAW_LIMIT and _finite(forward)
+            and forward >= 1. and abs(forward - draw) <= 4.)
+
+
 class FlowGuard:
     """Happy Hare status for one stock PRINT interval. No bus or actuator."""
 
@@ -96,7 +101,8 @@ class RefillWatch:
 
     stream = False
 
-    def __init__(self, report, start_buffer=1, *, fresh_load=False, gate=2, neutral_settle=False):
+    def __init__(self, report, start_buffer=1, *, fresh_load=False, gate=2, neutral_settle=False,
+                 initial_draw=26.):
         self.report = report
         self.slot = gate + 1
         self.start_buffer = start_buffer
@@ -106,7 +112,9 @@ class RefillWatch:
         report.update(refill_count=0 if fresh_load else 1, refills=[], start_buffer=start_buffer)
         self.origin = self.peak = 0.
         # A late demand is charged to the completed draw, never added to E.
-        self.last_e = -26 if start_buffer == 2 else 0
+        if start_buffer == 2 and not (_finite(initial_draw) and 0 < initial_draw <= DRAW_LIMIT):
+            raise CfsError("Invalid grip draw before the initial CFS refill")
+        self.last_e = -initial_draw if start_buffer == 2 else 0
         self.hold = None
         self.released = start_buffer == 2
         self.waiting = start_buffer == 2
@@ -233,8 +241,8 @@ class RefillWatch:
             self._trip("clog", f"Slot {self.slot} compression did not release. Possible clog or slip")
         if abs(delta - (edge_e - self.last_e)) > 5. or (not self.stream and self.report["refill_count"] >= REFILL_LIMIT):
             self._trip("fault", "Unexpected refill distance or too many refills")
-        if self.start_buffer == 2 and self.last_e < 0 and not 24. <= delta <= 28.:
-            self._trip("fault", "Initial refill did not match the prior 26 mm draw")
+        if self.start_buffer == 2 and self.last_e < 0 and not initial_refill_matches(-self.last_e, delta):
+            self._trip("fault", f"Initial refill did not match the {(-self.last_e):g} mm grip draw")
         self.report["refill_count"] += 1
         if not self.stream:
             self.report["refills"].append(dict(e=e, forward_mm=delta, peak_mm=self.peak - self.origin))

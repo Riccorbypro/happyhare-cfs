@@ -233,6 +233,29 @@ def stopped_refill():
                 checks=[dict(hub_mask=4, inlet_mask=14, buffer=1, wheel=wheel, captured_at=t) for t in (57., 59.)])
 
 
+def stopped_arrival_refill():
+    history, prior, draw = partial_arrival_draw()
+    edge, arrival, _ = stopped_arrival_handoff(history, prior, neutral=True)
+    reference, _, band = partial_neutral_draw(draw, edge, arrival, steps=11)
+    refill = stopped_refill()
+    for record in (refill["stop"], refill["exit"]):
+        mmu = record["mmu"]
+        load = mmu["cfs_load"]
+        load.update(arrival=dict(arrival, prior_neutral_mm=11, prior_neutral_band=list(band)))
+        load["cycle"].update(prior_draw_mm=11, prior_neutral_band=list(band), grip_anchor=reference)
+        load["capture"].update(prior_e_mm=23, anchor=reference)
+        load["grip"].update(extruded_mm=23, end_wheel=reference)
+        for row in load["grip_samples"]:
+            row.update(e=23, t=row["t"] + 40.)
+        for row in load["nozzle"]["samples"]:
+            row["t"] += 40.
+        record["state"]["toolhead"]["position"][3] = 12.
+        mmu["cfs_gates"].update(wheel=reference-23.715, captured_at=98.)
+    for i, row in enumerate(refill["checks"]):
+        row.update(wheel=reference-23.705, captured_at=100. + 2.*i)
+    return history, prior, draw, refill
+
+
 def stopped_after_48(initial_refill, grip, reference):
     origin = reference+.004
     wheel = origin-47.55

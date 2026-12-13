@@ -11,6 +11,22 @@ from klippy.extras.cfs_happy_hare.protocol import CfsError
 
 
 class FlowGuardTests(unittest.TestCase):
+    def test_initial_refill_tracks_the_measured_grip_draw(self):
+        for distance, accepted in ((23.77, True), (18., False), (27.5, False)):
+            with self.subTest(distance=distance):
+                watch = RefillWatch({}, 2, fresh_load=True, initial_draw=23.)
+                watch.observe(dict(t=0., e=0, buffer=2, forward_mm=0.))
+                watch.observe(dict(t=.2, e=0, buffer=0, forward_mm=distance / 2.))
+                watch.observe(dict(t=.4, e=0, buffer=1, forward_mm=distance))
+                sample = dict(t=1., e=0, buffer=1, forward_mm=distance)
+                if accepted:
+                    self.assertTrue(watch.observe(sample))
+                    self.assertEqual(watch.report["refill_count"], 1)
+                else:
+                    with self.assertRaisesRegex(CfsError, "23 mm grip draw"):
+                        watch.observe(sample)
+                    self.assertEqual(watch.report["refill_count"], 0)
+
     def test_neutral_refill_counts_only_stationary_bounded_springback(self):
         for fault in ("none", "strict", "tension", "forward", "reverse", "extruder"):
             with self.subTest(fault=fault):

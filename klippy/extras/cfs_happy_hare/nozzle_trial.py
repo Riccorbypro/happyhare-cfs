@@ -219,9 +219,14 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
     report["previous_mm"] = previous
     prior_refill = getattr(supervisor, "result", {}).get("proved_refill")
     carried = getattr(supervisor, "result", {}).get("partial_purge_refills")
+    grip_draw = supervisor.grip["extruded_mm"]
+    measured_grip = supervisor.grip.get("neutral_to_tension") is True
     watch = (_RefillWatch(report, supervisor.start_buffer, fresh_load=previous == 0 or bool(carried), gate=gate,
-                          neutral_settle=gate == 2 and bool(prior_refill))
+                          neutral_settle=gate == 2 and bool(prior_refill),
+                          initial_draw=grip_draw if measured_grip else 26.)
              if supervisor.refilled else None)
+    if watch and measured_grip and (supervisor.start_buffer == 2 or prior_refill):
+        report["initial_draw_mm"] = grip_draw
     if prior_refill:
         if watch is None or supervisor.start_buffer not in (0, 1) or (previous != 0 and not carried):
             raise CfsError("Prior refill requires a fresh purge window with no tension")
@@ -234,7 +239,7 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
     guard = getattr(supervisor, "flowguard", None)
     show_gates = getattr(supervisor, "show_gates", None)
     total = PRIME_TOTAL if watch else SENSOR_TO_NOZZLE + WITNESS_PRIME
-    budget = total - supervisor.grip["extruded_mm"] - previous
+    budget = total - grip_draw - previous
     best = 0.
 
     def observe(*, first_refill=False):

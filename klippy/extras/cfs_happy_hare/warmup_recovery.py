@@ -9,6 +9,7 @@ import stat
 
 from .arrival_recovery import _number, _sample
 from .arrival_trial import _STAGE6_MAX_POLL_AGE
+from .flowguard import initial_refill_matches
 from .load_operator import DRAW_SPAN_MM, MAX_FEED_MM, SETTLING, WARMUP_SPAN_MM
 from .protocol import CfsError
 from .slot3_rewind import MAX_SAMPLE_GAP, QUIET_SECONDS, STOPPED_SPAN_MM
@@ -366,20 +367,23 @@ def restart_neutral_reference(record, current, reference, *, boot_id):
     return positions[-1]
 
 
-def stopped_first_refill(history, prior_ref, prior_band):
-    """Accept a quiet first refill after the verified 22 mm grip."""
+def stopped_first_refill(history, prior_ref, prior_band, *, prior_steps=16):
+    """Accept a quiet first refill after a verified grip."""
     stop, leave = history["stop"], history["exit"]
     load = stop["mmu"]["cfs_load"]
     _check(leave["mmu"]["cfs_load"] == load and load["trace"] == [])
     cycle, capture, grip, nozzle = (load[part] for part in ("cycle", "capture", "grip", "nozzle"))
+    steps = grip["extruded_mm"]
+    new_handoff = prior_steps == 11
+    _check(type(steps) is int and (prior_steps < steps <= 26 if new_handoff else steps == 22))
     _check(cycle["operation"] == "finish_neutral" and cycle["stage"] == "purge"
            and cycle["target_gate"] == 2 and cycle["neutral_at_cutoff"] is True
-           and cycle["prior_draw_mm"] == 16 and cycle["commands"] == []
+           and cycle["prior_draw_mm"] == prior_steps and cycle["commands"] == []
            and list(cycle["prior_neutral_band"]) == list(prior_band)
            and abs(_number(cycle["grip_anchor"])-prior_ref) <= STOPPED_SPAN_MM
            and capture["kind"] == "nozzle" and capture["phase"] == "prime"
-           and capture["prior_e_mm"] == 22 and capture["attempted_mm"] == capture["completed_mm"] == 0
-           and grip["extruded_mm"] == 22 and grip["neutral"] is False and grip["neutral_to_tension"] is True
+           and capture["prior_e_mm"] == steps and capture["attempted_mm"] == capture["completed_mm"] == 0
+           and grip["neutral"] is False and grip["neutral_to_tension"] is True
            and 258. <= _number(grip["temperature"]) <= 262.
            and 0 <= _number(grip["wheel_span"]) <= STOPPED_SPAN_MM
            and 0 <= _number(grip["draw_span_mm"]) <= DRAW_SPAN_MM
@@ -388,7 +392,7 @@ def stopped_first_refill(history, prior_ref, prior_band):
            and nozzle["idle_ack"] is True and nozzle["idle_verified"] is False
            and nozzle["refill_count"] == 0 and nozzle["refills"] == [])
     tension = load["grip_samples"][-10:]
-    _check(len(tension) == 10 and all(row["buffer"] == 2 and row["e"] == 22 for row in tension))
+    _check(len(tension) == 10 and all(row["buffer"] == 2 and row["e"] == steps for row in tension))
     rows = nozzle["samples"]
     values, times = [_number(row["forward_mm"]) for row in rows], [_number(row["t"]) for row in rows]
     peak = max(values)
@@ -399,14 +403,15 @@ def stopped_first_refill(history, prior_ref, prior_band):
            and rows[0]["buffer"] == 2 and all(row["buffer"] in (2,0) for row in rows[:compression])
            and all(row["buffer"] == 1 for row in rows[compression:])
            and times[-1]-times[compression] >= .5 and times[-1]-times[0] < 1.8
-           and 23.5 <= values[-1] < 24. and peak == values[compression]
+           and values[-1] < 24. and initial_refill_matches(steps, values[-1])
+           and (new_handoff or values[-1] >= 23.5) and peak == values[compression]
            and all(a < b for a,b in zip(values[:compression],values[1:compression+1]))
            and all(a >= b for a,b in zip(values[compression:],values[compression+1:]))
            and peak-values[-1] <= .25)
     for record, y in ((stop, 303.5), (leave, 285.)):
         state, mmu = record["state"], record["mmu"]
         _check(record["watch"] == dict(available=True, level=True, edge_count=0, edges=[])
-               and state["toolhead"]["position"] == [188., y, 40., 6.]
+               and state["toolhead"]["position"] == [188., y, 40., steps-prior_steps]
                and state["extruder"]["target"] == 0
                and mmu["reason_for_pause"] == "Initial refill did not match the prior 26 mm draw"
                and mmu["motion_locked"] is True and mmu["filament"] == "Unknown" and mmu["cfs_faulted"] is True)
@@ -416,12 +421,13 @@ def stopped_first_refill(history, prior_ref, prior_band):
         wheel, when = _number(row["wheel"]), _number(row["captured_at"])
         net = _number(capture["anchor"])-wheel
         _check(when > last and row["hub_mask"] == 4 and row["inlet_mask"] == 14 and row["buffer"] == 1
-               and 23.5 <= net <= values[-1]+STOPPED_SPAN_MM and peak-net <= .25)
+               and initial_refill_matches(steps, net) and (new_handoff or net >= 23.5)
+               and net <= values[-1]+STOPPED_SPAN_MM and peak-net <= .25)
         last = when
         wheels.append(wheel)
     _check(len(history["checks"]) == 2
            and history["checks"][-1]["captured_at"]-history["checks"][0]["captured_at"] >= QUIET_SECONDS
-           and max(wheels)-min(wheels) <= STOPPED_SPAN_MM)
+           and (max(wheels[1:])-min(wheels[1:]) if new_handoff else max(wheels)-min(wheels)) <= STOPPED_SPAN_MM)
     return wheels[-1], last, dict(e=0, forward_mm=capture["anchor"]-wheels[-1], peak_mm=peak), grip
 
 
@@ -495,7 +501,7 @@ def consume(host, reading, *, neutral, purge_only=False):
                and 0 <= host.reactor.monotonic()-current <= 60.)
         marker = None
         if "stopped_arrival_handoff" in data:
-            _check(not purge_only and data["operator"] == "SLOT3_PETG_ARRIVAL_QUIET")
+            _check(data["operator"] == "SLOT3_PETG_ARRIVAL_QUIET")
             if "partial_arrival_draw" in data:
                 _check(neutral)
                 prior_reading = data["arrival_reading"]
@@ -510,12 +516,31 @@ def consume(host, reading, *, neutral, purge_only=False):
                 _check(load["cycle"]["grip_anchor"] == prior
                        and _number(load["grip_samples"][0]["t"]) > _number(prior_reading["captured_at"]))
                 reference, checked, band = partial_neutral_draw(partial, edge, arrival, steps=11)
-                _check(0 < current-checked <= 1800. and 0 < current-edge <= 7200.
-                       and reading["hub_mask"] == 4 and reading["inlet_mask"] == 14 and reading["buffer"] == 0
-                       and abs(_number(reading["wheel"])-reference) <= STOPPED_SPAN_MM)
-                arrival = dict(arrival, prior_neutral_mm=11, prior_neutral_band=band)
+                arrival = dict(arrival, prior_neutral_mm=11, prior_neutral_band=list(band))
                 marker = original.with_name(original.name + "-draw11")
+                _check(0 < current-edge <= 7200. and reading["hub_mask"] == 4 and reading["inlet_mask"] == 14)
+                if purge_only:
+                    meta = marker.lstat()
+                    _check(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid()
+                           and stat.S_IMODE(meta.st_mode) == 0o600)
+                    refill_history = data["stopped_first_refill"]
+                    refill_load = refill_history["stop"]["mmu"]["cfs_load"]
+                    _check(refill_load["arrival"] == arrival
+                           and _number(refill_load["grip_samples"][0]["t"]) > checked)
+                    reference, checked, refill, grip = stopped_first_refill(refill_history, reference, band,
+                                                                            prior_steps=11)
+                    _check(0 < current-checked <= 1800. and reading["buffer"] in (0, 1))
+                    if "neutral_purge_checks" in data:
+                        _check(_number(data["neutral_purge_checks"][0]["captured_at"]) > checked)
+                        reference = neutral_purge_reference(data["neutral_purge_checks"], reading, reference)
+                    _check(abs(_number(reading["wheel"])-reference) <= STOPPED_SPAN_MM)
+                    arrival.update(proved_refill=refill, proved_grip=grip, purge_start_buffer=reading["buffer"])
+                    marker = marker.with_name(marker.name + "-purge")
+                else:
+                    _check(0 < current-checked <= 1800. and reading["buffer"] == 0
+                           and abs(_number(reading["wheel"])-reference) <= STOPPED_SPAN_MM)
             else:
+                _check(not purge_only)
                 edge, arrival, reference = stopped_arrival_handoff(data["stopped_arrival_handoff"], reading,
                                                                   neutral=neutral)
                 if neutral:

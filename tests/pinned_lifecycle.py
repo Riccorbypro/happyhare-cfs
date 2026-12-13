@@ -40,7 +40,7 @@ from test_mmu_cycle import history
 from test_partial_grip import draw_record, partial_grip_record
 from test_warmup_recovery import (
     arrival_handoff_stop, history as warmup_history, neutral_macro_stop, partial_arrival_draw, restart_readings,
-    stopped_after_48, stopped_neutral_draw, stopped_refill,
+    stopped_after_48, stopped_arrival_refill, stopped_neutral_draw, stopped_refill,
 )
 from klippy.extras.cfs_happy_hare import warmup_recovery
 from pinned_print import PrintCases
@@ -2591,6 +2591,39 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
             self.rejected(cmd)
             self.clean()
 
+    def test_native_purge_carries_the_actual_grip_and_the_stopped_initial_refill(self):
+        with TemporaryDirectory() as home, patch.object(warmup_recovery.Path, "home", return_value=Path(home)):
+            self.held_arrival(home, receipt=False)
+            history, prior, draw, refill = stopped_arrival_refill()
+            self.box.inlet_mask, self.box.buffer_state = 14, 1
+            self.box.wheel_position = refill["checks"][-1]["wheel"]
+            self.run_code("MMU_CHECK_GATES")
+            self.payload.pop("history")
+            self.payload.update(stopped_arrival_handoff=history, arrival_reading=prior, partial_arrival_draw=draw,
+                                stopped_first_refill=refill, operator="SLOT3_PETG_ARRIVAL_QUIET",
+                                checked=self.status()["cfs_gates"]["captured_at"])
+            self.receipt.write_text(json.dumps(self.payload))
+            self.receipt.chmod(0o600)
+            cmd = "MMU_LOAD RECOVERY_GATE=2 CONFIRM=PURGE_AT_CUTOFF"
+            original = warmup_recovery.incident_path(self.receipt.parent, 13.5)
+            original.touch(mode=0o600)
+            self.rejected(cmd)
+            self.assertEqual((self.moves, self.writes, self.heat), ([], [], []))
+            marker = original.with_name(original.name + "-draw11")
+            marker.touch(mode=0o600)
+            self.run_code(cmd)
+            status = self.status()
+            self.assertEqual(status["filament"], "Loaded")
+            self.assertEqual(self.pos, [188., 285., 40., 127.])
+            self.assertEqual(self.writes, [(4, 4, 0), (4, 0, 1)])
+            self.assertEqual(self.heat, [260, 0])
+            report = status["cfs_load"]["nozzle"]
+            self.assertEqual(report["initial_draw_mm"], 23)
+            self.assertAlmostEqual(report["refills"][0]["forward_mm"], 23.705)
+            self.assertTrue(marker.with_name(marker.name + "-purge").exists())
+            self.rejected(cmd)
+            self.clean()
+
     def test_native_warmup_recovery_no_feed_and_durable_one_use(self):
         with TemporaryDirectory() as home, patch.object(warmup_recovery.Path, "home", return_value=Path(home)):
             self.held_arrival(home)
@@ -3252,6 +3285,8 @@ class PinnedLifecycleTests(unittest.TestCase):
                     record, previous_mm = arrival_record(), 0
                     names = ("after-stage6-0.json", "after-stage6-1.json", "settled-after-exit.json")
                 grip_mm = 18 if draw else 12
+                first_refill_mm = grip_mm + previous_mm + .75
+                refill_target = first_refill_mm - 5.25 if fault == "first_short" else first_refill_mm
                 final_e = 150. - previous_mm
                 source = Path(home) / "cycle.json"
                 files = [("cycle.json", dict(complete=False, mmu=record["mmu"]))]
@@ -3338,7 +3373,7 @@ class PinnedLifecycleTests(unittest.TestCase):
                         # Four normal draws follow the first stationary refill.
                         interval = 22. if fault == "early_six" else 28.
                         refills, remainder = divmod(pos[3]-grip_mm, interval)
-                        box.wheel_position = print_origin - 26. - interval*refills
+                        box.wheel_position = print_origin - first_refill_mm - interval*refills
                         box.buffer_state = int(remainder == 0.)
                     elif not box.print_enabled:
                         if fault != "no_grip":
@@ -3369,7 +3404,7 @@ class PinnedLifecycleTests(unittest.TestCase):
                         # Stock refill while E is stopped. Read tension, neutral,
                         # then compression with matching signed encoder displacement.
                         if fault != "first_missing" and len(initial_refill) < 3:
-                            distance = (4., 13., 22. if fault == "first_short" else 26.)[len(initial_refill)]
+                            distance = (refill_target / 4, refill_target / 2, refill_target)[len(initial_refill)]
                             box.buffer_state = (2, 0, 1)[len(initial_refill)]
                             box.wheel_position = print_origin - distance
                             initial_refill.append(distance)
@@ -3430,7 +3465,8 @@ class PinnedLifecycleTests(unittest.TestCase):
                                 self.assertAlmostEqual(load["grip"]["draw_span_mm"], .00079 * 18, delta=.00004)
                                 self.assertLessEqual(load["grip"]["draw_span_mm"], .016)
                                 self.assertTrue(0 <= load["grip"]["wheel_span"] <= .003)
-                            self.assertEqual(initial_refill, [4., 13., 26.])
+                            self.assertEqual(initial_refill, [first_refill_mm / 4, first_refill_mm / 2,
+                                                              first_refill_mm])
                             nozzle = load["nozzle"]
                             self.assertEqual((nozzle["start_buffer"], nozzle["commanded_mm"], nozzle["buffer"]),
                                              (2, final_e - grip_mm, 0))
@@ -3438,8 +3474,8 @@ class PinnedLifecycleTests(unittest.TestCase):
                             self.assertIs(nozzle["idle_verified"], True)
                             self.assertEqual(nozzle["refill_count"], 5)
                             self.assertEqual([r["e"] for r in nozzle["refills"]], [0, 28, 56, 84, 112])
-                            self.assertAlmostEqual(nozzle["refills"][0]["forward_mm"], 26.)
-                            self.assertAlmostEqual(nozzle["forward_mm"], 138.)
+                            self.assertAlmostEqual(nozzle["refills"][0]["forward_mm"], first_refill_mm)
+                            self.assertAlmostEqual(nozzle["forward_mm"], first_refill_mm + 112.)
                             self.assertEqual((pos[3], box.buffer_state), (final_e, 0))
                     else:
                         with self.assertRaises(RuntimeError):

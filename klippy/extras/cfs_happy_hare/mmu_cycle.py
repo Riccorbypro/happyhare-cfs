@@ -5,6 +5,7 @@ from math import isfinite
 
 from .arrival_trial import _TOTAL_RECOIL_MM
 from .driver import WireProfile
+from .flowguard import initial_refill_matches
 from .load_operator import DRAW_LIMIT_MM, DRAW_SPAN_MM, MAX_FEED_MM, PROFILE, _CAPTURE_PEAK_MM
 from .nozzle_trial import NozzleDriver, PathSerial, PRIME_TOTAL, REFILL_LIMIT
 from .protocol import CfsError, slot_mask
@@ -40,8 +41,13 @@ def _full_prime(grip, nozzle, *, neutral_start=False, draw=False):
         if not (grip.get("neutral_to_tension") is True and grip["neutral"] is False
                 and 258. <= grip["temperature"] <= 262.
                 and nozzle["start_buffer"] in ((0, 1) if recovered else (2,))
-                and nozzle["refills"] and nozzle["refills"][0]["e"] == 0
-                and (23.5 if recovered else 24.) <= nozzle["refills"][0]["forward_mm"] <= 28.):
+                and nozzle["refills"] and nozzle["refills"][0]["e"] == 0):
+            return False
+        first = nozzle["refills"][0]["forward_mm"]
+        if "initial_draw_mm" in nozzle:
+            if nozzle["initial_draw_mm"] != steps or not initial_refill_matches(steps, first):
+                return False
+        elif not (23.5 if recovered else 24.) <= first <= 28.:
             return False
         if not recovered:
             forward -= nozzle["refills"][0]["forward_mm"]

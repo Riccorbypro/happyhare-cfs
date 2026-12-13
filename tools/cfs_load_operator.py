@@ -234,6 +234,16 @@ def _check_cycle(mmu, *, historical=False):
             travel_ok = (type(steps) is int and 8 <= steps <= 28
                          and 0 <= grip.get("draw_span_mm", -1) <= .016
                          and 0 <= grip.get("wheel_span", -1) <= .003)
+        first_refill_ok = False
+        if isinstance(refills, list) and refills and isinstance(refills[0], dict):
+            forward = refills[0].get("forward_mm")
+            if "initial_draw_mm" in nozzle:
+                if not __package__ and str(Path(__file__).resolve().parents[1]) not in sys.path:
+                    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+                from klippy.extras.cfs_happy_hare.flowguard import initial_refill_matches
+                first_refill_ok = nozzle["initial_draw_mm"] == steps and initial_refill_matches(steps, forward)
+            else:
+                first_refill_ok = type(forward) in (float, int) and 24. <= forward <= 28.
         grip_ok = (loaded and cycle.get("after_arrival") is True and cycle.get("neutral_at_cutoff") is True
                    and grip["neutral"] is False and grip.get("neutral_to_tension") is True
                    and travel_ok
@@ -242,8 +252,7 @@ def _check_cycle(mmu, *, historical=False):
                    and type(nozzle.get("buffer")) is int and nozzle["buffer"] == 0
                    and isinstance(refills, list) and type(nozzle.get("refill_count")) is int
                    and 1 <= len(refills) == nozzle["refill_count"] <= REFILL_LIMIT
-                   and isinstance(refills[0], dict) and refills[0].get("e") == 0
-                   and 24. <= refills[0]["forward_mm"] <= 28.
+                   and first_refill_ok and refills[0].get("e") == 0
                    and nozzle["commanded_mm"] - 32 <= nozzle["forward_mm"] - refills[0]["forward_mm"]
                    <= nozzle["commanded_mm"] + 5)
     else:

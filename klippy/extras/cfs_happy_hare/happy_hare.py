@@ -41,6 +41,8 @@ class ExternalFilamentCommands:
         if set(gcmd.get_command_parameters()) == {"RECOVERY_GATE", "CONFIRM"}:
             finish = getattr(self.unit, "finish_arrival", None)
             confirmation = gcmd.get("CONFIRM")
+            if confirmation == "PURGE_AT_CUTOFF" and hasattr(self.unit, "finish_purge"):
+                return self.unit.finish_purge(gcmd.get_int("RECOVERY_GATE", minval=2, maxval=2))
             if finish is None or confirmation not in ("ARRIVED_AT_CUTOFF", "NEUTRAL_AT_CUTOFF"):
                 raise gcmd.error("Warmup continuation needs the supervised arrival confirmation")
             finish(gcmd.get_int("RECOVERY_GATE", minval=2, maxval=2), neutral=confirmation == "NEUTRAL_AT_CUTOFF")

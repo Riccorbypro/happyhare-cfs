@@ -315,7 +315,66 @@ def restart_neutral_reference(record, current, reference, *, boot_id):
     return positions[-1]
 
 
-def consume(host, reading, *, neutral):
+def stopped_first_refill(history, prior_ref, prior_band):
+    """Accept a quiet first refill after the verified 22 mm grip."""
+    stop, leave = history["stop"], history["exit"]
+    load = stop["mmu"]["cfs_load"]
+    _check(leave["mmu"]["cfs_load"] == load and load["trace"] == [])
+    cycle, capture, grip, nozzle = (load[part] for part in ("cycle", "capture", "grip", "nozzle"))
+    _check(cycle["operation"] == "finish_neutral" and cycle["stage"] == "purge"
+           and cycle["target_gate"] == 2 and cycle["neutral_at_cutoff"] is True
+           and cycle["prior_draw_mm"] == 16 and cycle["commands"] == []
+           and list(cycle["prior_neutral_band"]) == list(prior_band)
+           and abs(_number(cycle["grip_anchor"])-prior_ref) <= STOPPED_SPAN_MM
+           and capture["kind"] == "nozzle" and capture["phase"] == "prime"
+           and capture["prior_e_mm"] == 22 and capture["attempted_mm"] == capture["completed_mm"] == 0
+           and grip["extruded_mm"] == 22 and grip["neutral"] is False and grip["neutral_to_tension"] is True
+           and 258. <= _number(grip["temperature"]) <= 262.
+           and 0 <= _number(grip["wheel_span"]) <= STOPPED_SPAN_MM
+           and 0 <= _number(grip["draw_span_mm"]) <= DRAW_SPAN_MM
+           and abs(_number(grip["end_wheel"])-_number(capture["anchor"])) <= STOPPED_SPAN_MM
+           and nozzle["start_buffer"] == 2 and nozzle["previous_mm"] == nozzle["commanded_mm"] == 0
+           and nozzle["idle_ack"] is True and nozzle["idle_verified"] is False
+           and nozzle["refill_count"] == 0 and nozzle["refills"] == [])
+    tension = load["grip_samples"][-10:]
+    _check(len(tension) == 10 and all(row["buffer"] == 2 and row["e"] == 22 for row in tension))
+    rows = nozzle["samples"]
+    values, times = [_number(row["forward_mm"]) for row in rows], [_number(row["t"]) for row in rows]
+    peak = max(values)
+    compression = next((i for i, row in enumerate(rows) if row["buffer"] == 1), -1)
+    _check(len(rows) >= 5 and compression >= 1 and times[0] > tension[-1]["t"]
+           and all(0 < b-a <= MAX_SAMPLE_GAP for a,b in zip(times,times[1:]))
+           and all(row["e"] == 0 for row in rows)
+           and rows[0]["buffer"] == 2 and all(row["buffer"] in (2,0) for row in rows[:compression])
+           and all(row["buffer"] == 1 for row in rows[compression:])
+           and times[-1]-times[compression] >= .5 and times[-1]-times[0] < 1.8
+           and 23.5 <= values[-1] < 24. and peak == values[compression]
+           and all(a < b for a,b in zip(values[:compression],values[1:compression+1]))
+           and all(a >= b for a,b in zip(values[compression:],values[compression+1:]))
+           and peak-values[-1] <= .25)
+    for record, y in ((stop, 303.5), (leave, 285.)):
+        state, mmu = record["state"], record["mmu"]
+        _check(record["watch"] == dict(available=True, level=True, edge_count=0, edges=[])
+               and state["toolhead"]["position"] == [188., y, 40., 6.]
+               and state["extruder"]["target"] == 0
+               and mmu["reason_for_pause"] == "Initial refill did not match the prior 26 mm draw"
+               and mmu["motion_locked"] is True and mmu["filament"] == "Unknown" and mmu["cfs_faulted"] is True)
+    last = times[-1]
+    wheels = []
+    for row in [leave["mmu"]["cfs_gates"], *history["checks"]]:
+        wheel, when = _number(row["wheel"]), _number(row["captured_at"])
+        net = _number(capture["anchor"])-wheel
+        _check(when > last and row["hub_mask"] == 4 and row["inlet_mask"] == 14 and row["buffer"] == 1
+               and 23.5 <= net <= values[-1]+STOPPED_SPAN_MM and peak-net <= .25)
+        last = when
+        wheels.append(wheel)
+    _check(len(history["checks"]) == 2
+           and history["checks"][-1]["captured_at"]-history["checks"][0]["captured_at"] >= QUIET_SECONDS
+           and max(wheels)-min(wheels) <= STOPPED_SPAN_MM)
+    return wheels[-1], last, dict(e=0, forward_mm=capture["anchor"]-wheels[-1], peak_mm=peak), grip
+
+
+def consume(host, reading, *, neutral, purge_only=False):
     """Only the local supervisor can provision the private startup receipt."""
     directory = Path.home() / ".cfs-happy-hare"
     path = directory / "warmup.json"
@@ -341,17 +400,31 @@ def consume(host, reading, *, neutral):
                 reference, checked, band = partial_neutral_draw(data["partial_neutral_draw"], edge, arrival)
                 arrival.update(prior_neutral_mm=16, prior_neutral_band=band)
                 marker = original.with_name(original.name + "-draw16")
-            if restarted:
+            if purge_only:
+                _check(restarted and marker is not None)
+                meta = marker.lstat()
+                _check(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid() and stat.S_IMODE(meta.st_mode) == 0o600)
+                boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+                history = data["stopped_first_refill"]
+                refill_start = _number(history["stop"]["mmu"]["cfs_load"]["nozzle"]["samples"][0]["t"])
+                restart_ref = restart_neutral_reference(data["host_reboot"], refill_start, reference, boot_id=boot_id)
+                reference, checked, refill, grip = stopped_first_refill(history, restart_ref, band)
+                _check(0 < current-checked <= 1800.)
+                arrival.update(proved_refill=refill, proved_grip=grip)
+                marker = marker.with_name(marker.name + "-purge")
+            elif restarted:
                 _check(marker is not None and current < edge)
                 boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
                 reference = restart_neutral_reference(data["host_reboot"], current, reference, boot_id=boot_id)
             else:
                 _check(0 < current-edge <= 7200. and 0 < current-checked <= 1800.)
             _check(neutral and data["operator"] == "SLOT3_PETG_NEUTRAL_QUIET"
-                   and reading["hub_mask"] == 4 and reading["inlet_mask"] == 14 and reading["buffer"] == 0
+                   and reading["hub_mask"] == 4 and reading["inlet_mask"] == 14
+                   and reading["buffer"] == (1 if purge_only else 0)
                    and abs(reading["wheel"]-reference) <= STOPPED_SPAN_MM)
             anchor = reference
         else:
+            _check(not purge_only)
             edge, anchor, cold = validate(data["history"])
             _check(data["history"]["cold"]["captured_at"] < current and 0 < current-edge <= 7200.
                    and reading["hub_mask"] == 4 and reading["inlet_mask"] == 15)
@@ -376,5 +449,5 @@ def consume(host, reading, *, neutral):
         finally:
             os.close(fd)
         return arrival, anchor, reference
-    except (OSError, AttributeError, ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
+    except (OSError, AttributeError, ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError) as exc:
         raise CfsError("Missing, invalid or already spent local slot 3 warmup receipt") from exc

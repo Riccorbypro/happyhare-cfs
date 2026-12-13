@@ -459,6 +459,28 @@ def _grip_and_purge(owner, adapter, deadline, *, check_boundary, neutral_grip=Fa
     adapter.leave_purge(deadline)
 
 
+def _purge_held(owner, adapter, deadline, check_boundary):
+    """Resume after a verified initial refill, preserving grip and refill budgets."""
+    owner._active()
+    adapter._require_parked(deadline)
+    hw, clock = owner.host.hardware, owner.clock
+    link = NozzleSerial(hw.path, clock, owner._active, hw.opener, gate=owner.gate)
+    with _connected(owner, link) as session:
+        driver = NozzleDriver(session, PROFILE, air=owner.host.air)
+        check_boundary(Observation.ARRIVAL, driver, owner.starting_wheel)
+        owner.anchor = _steady_wheel(driver, clock, STOPPED_SPAN_MM)
+        if abs(owner.anchor - owner.starting_wheel) > STOPPED_SPAN_MM:
+            raise CfsError("Wheel moved before the held purge")
+        owner.grip = owner.result["proved_grip"].copy()
+        owner.start_buffer = 1
+        owner.refilled = True
+        owner.cycle["stage"] = "purge"
+        owner._capture(driver, adapter, deadline, nozzle=link)
+    owner._active()
+    owner.parked = None
+    adapter.leave_purge(deadline)
+
+
 def round_trip(owner, adapter, deadline):
     owner.host.commit(Selection(Path.UNKNOWN))
     with _print_job_runout(owner):

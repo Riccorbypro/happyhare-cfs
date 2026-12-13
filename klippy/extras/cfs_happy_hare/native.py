@@ -11,7 +11,7 @@ from .klippy_backend import KlippyToolhead
 from .load_operator import AttendedLoad, PETG_TARGET, WARMUP_SPAN_MM
 from .mmu_cycle import SupervisedCycle
 from .protocol import CfsError, slot_mask
-from .roundtrip import _grip_and_purge, _print_job_runout, _reload
+from .roundtrip import _grip_and_purge, _print_job_runout, _purge_held, _reload
 from .slot3_rewind import STOPPED_SPAN_MM
 from .unit import Path, Selection
 from .warmup_recovery import consume
@@ -216,7 +216,10 @@ class NativeCommands:
             raise CfsError("Unload requires a verified loaded CFS path")
         self._run("unload", None, True, restore)
 
-    def finish_arrival(self, gate, *, neutral):
+    def finish_purge(self, gate):
+        return self.finish_arrival(gate, neutral=True, purge_only=True)
+
+    def finish_arrival(self, gate, *, neutral, purge_only=False):
         """Private, single-use continuation of an interrupted slot 3 load."""
         host = self.host
         host.panel._require_idle()
@@ -229,10 +232,10 @@ class NativeCommands:
                 or self.current or self.last or self.anchor or self.failed or self.empty_prompt
                 or host.panel.target not in (-1, 2) or not host.flowguard.enabled
                 or not reading or not reading["inlet_mask"] & 4 or reading["hub_mask"] != 4
-                or reading["buffer"] != (0 if neutral else 1) or sensor.level is not True
+                or reading["buffer"] != (0 if neutral and not purge_only else 1) or sensor.level is not True
                 or self.recovery_edge != 0 or sensor.edges_after(0)):
             raise CfsError("Need continuous startup presence and matching slot 3 buffer and route")
-        self._run("finish_neutral" if neutral else "finish_arrival", 2)
+        self._run("finish_purge" if purge_only else "finish_neutral" if neutral else "finish_arrival", 2)
 
     def rewind_gripped(self, gate):
         """An operator identified the strand in the gears after a restart.
@@ -267,7 +270,7 @@ class NativeCommands:
         if operation == "recover":
             if old.path != Path.UNKNOWN or self.failed:
                 raise CfsError("Recovery cannot overwrite a known path or reset a fault")
-        elif operation in ("finish_arrival", "finish_neutral"):
+        elif operation in ("finish_arrival", "finish_neutral", "finish_purge"):
             if old.path != Path.UNKNOWN or self.last or tool != 2:
                 raise CfsError("Warmup continuation cannot replace a tool or repeat a move")
         elif operation == "rewind_gripped":
@@ -284,8 +287,9 @@ class NativeCommands:
         move = _NativeMove(self, operation, old, tool, target)
         move.precheck()
         if move.finishing:
+            options = {"purge_only": True} if move.purge_only else {}
             move.result, move.cycle["original_anchor"], move.held_reference = consume(
-                host, move.prior_reading, neutral=move.neutral)
+                host, move.prior_reading, neutral=move.neutral, **options)
             move.cycle.update(neutral_at_cutoff=move.neutral, held_reference=move.held_reference)
             if move.result.get("prior_neutral_mm") == 16:
                 move.cycle.update(prior_draw_mm=16, prior_neutral_band=move.result["prior_neutral_band"])
@@ -378,7 +382,8 @@ class _NativeMove(AttendedLoad):
         self.filament = self.host.cfs_inputs["toolhead_runout_pin"]
         self.interrupted = False
         self.recovery = operation == "rewind_gripped"
-        self.neutral = operation == "finish_neutral"
+        self.purge_only = operation == "finish_purge"
+        self.neutral = operation in ("finish_neutral", "finish_purge")
         self.finishing = operation == "finish_arrival" or self.neutral
         self.loaded = old.path == Path.LOADED or self.recovery
         self.occupied = self.loaded or self.finishing
@@ -614,7 +619,7 @@ class _NativeMove(AttendedLoad):
         self.expected_inlets = reading["inlet_mask"]
         buffers = (0, 2)
         if self.occupied:
-            buffers = (1,) if self.finishing and not self.neutral else (0,)
+            buffers = (1,) if self.finishing and (not self.neutral or self.purge_only) else (0,)
         if (reading["hub_mask"] != (slot_mask(self.gate) if self.occupied else 0)
                 or reading["buffer"] not in buffers):
             raise CfsError("Hub or buffer disagrees with the expected CFS path")
@@ -656,8 +661,11 @@ class _NativeMove(AttendedLoad):
                 adapter.park_for_load(self.deadline)
                 self.parked = tuple(self.head.get_position()[:3])
                 cycle._read_loaded("held", self.starting_wheel, buffer=cycle.held_buffer)
-                _grip_and_purge(self, adapter, self.deadline, check_boundary=cycle._boundary,
-                                neutral_grip=self.neutral)
+                if self.purge_only:
+                    _purge_held(self, adapter, self.deadline, cycle._boundary)
+                else:
+                    _grip_and_purge(self, adapter, self.deadline, check_boundary=cycle._boundary,
+                                    neutral_grip=self.neutral)
             elif self.rewind:
                 cycle.cut_and_rewind()
                 self._clear()

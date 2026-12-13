@@ -219,6 +219,11 @@ def prime(supervisor, driver, serial, adapter, heater, deadline):
     report["previous_mm"] = previous
     watch = (_RefillWatch(report, supervisor.start_buffer, fresh_load=previous == 0, gate=gate)
              if supervisor.refilled else None)
+    prior_refill = getattr(supervisor, "result", {}).get("proved_refill")
+    if prior_refill:
+        if watch is None or supervisor.start_buffer != 1 or previous != 0:
+            raise CfsError("Prior refill requires a fresh, compressed purge window")
+        report.update(refill_count=1, refills=[prior_refill.copy()], recovered_initial_refill=True)
     guard = getattr(supervisor, "flowguard", None)
     show_gates = getattr(supervisor, "show_gates", None)
     total = PRIME_TOTAL if watch else SENSOR_TO_NOZZLE + WITNESS_PRIME

@@ -8,7 +8,7 @@ import unittest
 
 from klippy.extras.cfs_happy_hare.protocol import CfsError
 from klippy.extras.cfs_happy_hare.warmup_recovery import (
-    partial_neutral_draw, restart_neutral_reference, settled_neutral_arrival, validate,
+    partial_neutral_draw, restart_neutral_reference, settled_neutral_arrival, stopped_first_refill, validate,
 )
 from test_arrival_handoff import _record as _arrival_record
 
@@ -126,7 +126,60 @@ def restart_readings(boot_id):
     return dict(boot_id=boot_id, operator="CFS_POWERED_PATH_UNTOUCHED", checks=checks)
 
 
+def stopped_refill():
+    origin = -530.004
+    wheel = origin-23.6
+    points = [(2, 4.5), (0, 13.), (0, 20.), (1, 23.75)] + [(1, 23.72)] * 6
+    load = dict(trace=[], cycle=dict(operation="finish_neutral", stage="purge", target_gate=2, neutral_at_cutoff=True,
+                                      prior_draw_mm=16, prior_neutral_band=[-530.003173828125, -530.], commands=[],
+                                      grip_anchor=origin),
+                capture=dict(kind="nozzle", phase="prime", prior_e_mm=22, attempted_mm=0, completed_mm=0, anchor=origin),
+                grip=dict(extruded_mm=22, neutral=False, neutral_to_tension=True, temperature=260., wheel_span=0.,
+                          end_wheel=origin, draw_span_mm=.004),
+                grip_samples=[dict(buffer=2, e=22, t=50.+.1*i) for i in range(10)],
+                nozzle=dict(start_buffer=2, previous_mm=0, commanded_mm=0, idle_ack=True, idle_verified=False,
+                            refill_count=0, refills=[],
+                            samples=[dict(t=52.+.11*i, e=0, buffer=state, forward_mm=delta)
+                                     for i, (state, delta) in enumerate(points)]))
+
+    def snapshot(y):
+        return dict(state=dict(toolhead=dict(position=[188., y, 40., 6.]), extruder=dict(target=0)),
+                    mmu=dict(cfs_load=deepcopy(load), motion_locked=True, filament="Unknown", cfs_faulted=True,
+                             reason_for_pause="Initial refill did not match the prior 26 mm draw",
+                             cfs_gates=dict(hub_mask=4, inlet_mask=14, buffer=1, wheel=wheel, captured_at=55.)),
+                    watch=dict(available=True, level=True, edge_count=0, edges=[]))
+
+    return dict(stop=snapshot(303.5), exit=snapshot(285.),
+                checks=[dict(hub_mask=4, inlet_mask=14, buffer=1, wheel=wheel, captured_at=t) for t in (57., 59.)])
+
+
 class WarmupRecoveryTests(unittest.TestCase):
+    def test_short_initial_refill_recovery_requires_an_unmoved_e_and_a_stopped_compressed_path(self):
+        record = stopped_refill()
+        origin = record["stop"]["mmu"]["cfs_load"]["capture"]["anchor"]
+        band = (-530.003173828125, -530.)
+        wheel, checked, refill, grip = stopped_first_refill(record, origin, band)
+        self.assertEqual((wheel, checked, refill["e"], grip["extruded_mm"]), (origin-23.6, 59., 0, 22))
+        self.assertAlmostEqual(refill["forward_mm"], 23.6)
+        for fault in ("purged", "not_still", "no_tension", "changed_route", "moving", "short"):
+            with self.subTest(fault=fault):
+                changed = deepcopy(record)
+                load = changed["stop"]["mmu"]["cfs_load"]
+                changed["exit"]["mmu"]["cfs_load"] = load
+                if fault == "purged":
+                    load["nozzle"]["commanded_mm"] = 2
+                elif fault == "not_still":
+                    changed["exit"]["state"]["toolhead"]["position"][3] = 7.
+                elif fault == "no_tension":
+                    load["grip_samples"][-5]["buffer"] = 0
+                elif fault == "changed_route":
+                    changed["checks"][1]["hub_mask"] = 2
+                elif fault == "moving":
+                    changed["checks"][1]["wheel"] += .004
+                elif fault == "short":
+                    load["nozzle"]["samples"] = load["nozzle"]["samples"][:-3]
+                with self.assertRaises(CfsError):
+                    stopped_first_refill(changed, origin, band)
     def test_host_restart_requires_a_witness_and_two_unchanged_cold_checks(self):
         record = restart_readings("boot")
         wheel = record["checks"][-1]["reading"]["wheel"]

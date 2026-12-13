@@ -31,12 +31,14 @@ def _full_prime(grip, nozzle, *, neutral_start=False, draw=False):
         # The first refill replaces the buffer draw made during grip, before
         # the PRINT phase's E counter begins. Count it once for the six-burst
         # limit, but compare only the later travel to the PRINT-phase draw.
+        recovered = nozzle.get("recovered_initial_refill") is True
         if not (grip.get("neutral_to_tension") is True and grip["neutral"] is False
-                and 258. <= grip["temperature"] <= 262. and nozzle["start_buffer"] == 2
+                and 258. <= grip["temperature"] <= 262. and nozzle["start_buffer"] == (1 if recovered else 2)
                 and nozzle["refills"] and nozzle["refills"][0]["e"] == 0
-                and 24. <= nozzle["refills"][0]["forward_mm"] <= 28.):
+                and (23.5 if recovered else 24.) <= nozzle["refills"][0]["forward_mm"] <= 28.):
             return False
-        forward -= nozzle["refills"][0]["forward_mm"]
+        if not recovered:
+            forward -= nozzle["refills"][0]["forward_mm"]
     elif grip["neutral"] is not True or "neutral_to_tension" in grip or nozzle.get("start_buffer", 0) != 0:
         return False
     return (type(steps) is int and 1 <= steps <= limit

@@ -38,7 +38,9 @@ from test_arrival_recovery import arrival_record
 from test_gate_snapshot import AIR_READ, AIR_REPLY, GatePort, REQUESTS as GATE_REQUESTS, RFID_READS, TAG
 from test_mmu_cycle import history
 from test_partial_grip import draw_record, partial_grip_record
-from test_warmup_recovery import history as warmup_history, neutral_macro_stop, restart_readings, stopped_neutral_draw
+from test_warmup_recovery import (
+    history as warmup_history, neutral_macro_stop, restart_readings, stopped_neutral_draw, stopped_refill,
+)
 from klippy.extras.cfs_happy_hare import warmup_recovery
 from pinned_print import PrintCases
 from test_read_first import Clock, Endpoint, REPLIES, TX, UID, VERSION
@@ -2230,6 +2232,54 @@ class NativeCommandTests(PrintCases, unittest.TestCase):
                 self.assertTrue(marker.with_name(marker.name+"-draw16").exists())
                 self.rejected(cmd)
                 self.clean()
+
+    def test_held_purge_counts_the_previous_refill_and_skips_feed_and_grip(self):
+        with TemporaryDirectory() as home, patch.object(warmup_recovery.Path, "home", return_value=Path(home)):
+            self.held_arrival(home, receipt=False, gates="0, 1, 2, 3")
+            prior = neutral_macro_stop()
+            edge, _, _, arrival = warmup_recovery.settled_neutral_arrival(prior)
+            earlier = stopped_neutral_draw(arrival)
+            finished_refill = stopped_refill()
+            self.box.wheel_position = finished_refill["checks"][-1]["wheel"]
+            self.box.inlet_mask = 14
+            self.run_code("MMU_CHECK_GATES")
+            boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            self.payload.pop("history")
+            self.payload.update(checked=self.status()["cfs_gates"]["captured_at"],
+                                operator="SLOT3_PETG_NEUTRAL_QUIET", settled_neutral=prior,
+                                partial_neutral_draw=earlier, host_reboot=restart_readings(boot_id),
+                                stopped_first_refill=finished_refill)
+            self.receipt.write_text(json.dumps(self.payload))
+            self.receipt.chmod(0o600)
+            marker = warmup_recovery.incident_path(self.receipt.parent, edge)
+            marker.touch(mode=0o600)
+            command = "MMU_LOAD RECOVERY_GATE=2 CONFIRM=PURGE_AT_CUTOFF"
+            self.rejected(command)  # The completed-grip marker is mandatory.
+            self.assertEqual(self.writes, [])
+            marker = marker.with_name(marker.name + "-draw16")
+            marker.touch(mode=0o600)
+            respond = self.port.respond
+
+            def wire(frame):
+                self.assertNotIn(frame.function, (Command.FEED, Command.RETRACT))
+                if frame.function == Command.BOX_MODE and frame.data[1] == 0:
+                    self.assertEqual(self.pos[3], 0.)
+                return respond(frame)
+
+            self.port.respond = wire
+            self.run_code(command)
+            self.rejected(command)
+            status = self.status()
+            self.assertTrue(marker.with_name(marker.name+"-purge").exists())
+            self.assertEqual(status["filament"], "Loaded")
+            self.assertEqual(self.pos[3], 128.)
+            self.assertEqual(self.heat, [260, 0])
+            report = status["cfs_load"]["nozzle"]
+            self.assertTrue(report["recovered_initial_refill"])
+            self.assertEqual(report["refill_count"], len(report["refills"]))
+            self.assertAlmostEqual(report["refills"][0]["forward_mm"], 23.6)
+            self.assertEqual(self.writes, [(4, 4, 0), (4, 0, 1)])
+            self.clean()
 
     def test_resume_settled_neutral_slot_three_without_dispatching_feed(self):
         with TemporaryDirectory() as home, patch.object(warmup_recovery.Path, "home", return_value=Path(home)):
